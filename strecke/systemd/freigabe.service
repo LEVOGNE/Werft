@@ -1,0 +1,28 @@
+[Unit]
+Description=Briefträger: Vorschläge auf GitHub ablegen, nach Freigabe veröffentlichen
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=freigabe
+Group=freigabe
+SupplementaryGroups=pruef
+WorkingDirectory=/srv/freigabe
+Environment=HOME=/srv/freigabe
+Environment=PATH=/srv/freigabe/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -B /opt/strecke/strecke.py freigabe
+TimeoutStartSec=2h
+Nice=5
+CPUQuota=800%
+MemoryMax=8G
+ReadWritePaths=/srv/freigabe /srv/auftrag
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

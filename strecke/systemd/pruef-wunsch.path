@@ -1,0 +1,9 @@
+[Unit]
+Description=Prüfung sofort starten, wenn der Nutzer es auf der Seite anstößt
+
+[Path]
+DirectoryNotEmpty=/srv/auftrag/wunsch
+Unit=pruef-lauf.service
+
+[Install]
+WantedBy=multi-user.target

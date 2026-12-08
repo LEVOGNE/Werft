@@ -1,0 +1,29 @@
+[Unit]
+Description=Prüfstrecke: fällige Prüfungen aller Projekte
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=pruef
+Group=pruef
+WorkingDirectory=/srv/pruef
+Environment=HOME=/srv/pruef
+Environment=PATH=/srv/pruef/.cargo/bin:/srv/pruef/.local/bin:/srv/pruef/.nvm/versions/node/v24.20.0/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -B /opt/strecke/strecke.py lauf
+TimeoutStartSec=12h
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=1200%
+MemoryMax=32G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/pruef /srv/auftrag/vorschlag /srv/auftrag/wunsch
+InaccessiblePaths=/srv/freigabe /srv/auftrag/entscheidung
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

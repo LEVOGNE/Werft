@@ -1,0 +1,6 @@
+[project]
+name = "werft"
+version = "0.1.0"
+description = "Werft: baut, prüft und veröffentlicht Projekte selbstständig mit KI"
+requires-python = ">=3.12"
+dependencies = []

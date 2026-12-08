@@ -1,0 +1,32 @@
+# Werft
+
+**Eine KI-Produktionsstraße: durchdacht und ein völlig neuer Ansatz.**
+
+Werft ist eigens für Claude von Anthropic gebaut und arbeitet mit API-Guthaben. Sie lässt Projekte automatisch arbeiten, entstehen und wachsen.
+
+## Die Grundphilosophie: vier Karten
+
+Die ganze Produktionsstraße steckt in vier Karten. Darum ist sie abgespeckt und völlig einfach gehalten.
+
+1. **Projekt**: was gebaut wird, mit Sprache, Budget und dem Stand der Prüfungen.
+2. **Regeln**: wie gebaut wird. Die Gesetze des Projekts, an die sich jede KI hält.
+3. **Momentaufnahme**: wo das Projekt gerade steht und welche Version aktuell ist.
+4. **Auftrag**: was als Nächstes entstehen soll. Werft zerlegt den Auftrag, baut, prüft, repariert, bis alles grün ist, und veröffentlicht selbst.
+
+## So einfach ist der Start
+
+**Einen alten Computer nehmen, Ubuntu Server installieren, Werft draufgeben. Der Rest passiert von selbst.**
+
+```sh
+sudo apt-get install -y git
+git clone https://github.com/LEVOGNE/Werft.git
+sudo python3 Werft/strecke/strecke.py installieren
+```
+
+Die Werft richtet alles selbst ein: Benutzer, Ordner und Rechte, Rust, uv, Node, Claude Code, das Startpaket mit Gesetzen und Riegeln, die Dienste und die Firewall fürs Heimnetz. Adresse und Netz erkennt sie selbst. Danach öffnest du die Seite der Werft im Browser und legst im Tresor deinen Claude-Schlüssel und deinen GitHub-Token ab.
+
+Mit `--pruefen` am Ende zeigt der Installer nur, was noch fehlt, und ändert nichts.
+
+## Für alle
+
+Eine neue Alternative, um KI-Projekte in Hülle und Fülle zu erstellen.

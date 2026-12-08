@@ -1,0 +1,10 @@
+[Unit]
+Description=Werft: Vorschau als Benutzer vorschau bauen und starten, bei Fehlern alte Fassung behalten
+
+[Service]
+Type=oneshot
+User=root
+Environment=HOME=/srv/freigabe
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+ExecStart=/usr/bin/python3 -B /opt/strecke/strecke.py vorschau
+TimeoutStartSec=3600

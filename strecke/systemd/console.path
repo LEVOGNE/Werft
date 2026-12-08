@@ -1,0 +1,9 @@
+[Unit]
+Description=Console-Abfrage, wenn sich im Tresor etwas ändert
+
+[Path]
+PathChanged=/srv/auftrag/tresor.json
+Unit=console.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Nacharbeit starten, wenn sich der Freigabe-Stand ändert
+
+[Path]
+PathChanged=/srv/auftrag/stand.json
+Unit=pruef-nacharbeit.service
+
+[Install]
+WantedBy=multi-user.target

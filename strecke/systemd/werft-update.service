@@ -1,0 +1,10 @@
+[Unit]
+Description=Werft: neue Fassung probeweise starten, scharf schalten oder zurückspringen
+
+[Service]
+Type=oneshot
+User=root
+Environment=HOME=/srv/freigabe
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+ExecStart=/usr/bin/python3 -B /opt/strecke/strecke.py aktualisieren
+TimeoutStartSec=600

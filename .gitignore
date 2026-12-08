@@ -1,0 +1,14 @@
+CLAUDE.md
+strecke/tower-pruef
+ZUGANG.md
+ssh/
+zertifikat/
+berichte/
+archiv/
+tasks/
+target/
+__pycache__/
+.venv/
+.DS_Store
+daten.sqlite
+daten.sqlite-*

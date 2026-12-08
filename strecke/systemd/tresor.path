@@ -1,0 +1,9 @@
+[Unit]
+Description=Tresor: Schlüssel von der Seite einlagern
+
+[Path]
+DirectoryNotEmpty=/srv/auftrag/schluessel
+Unit=tresor.service
+
+[Install]
+WantedBy=multi-user.target

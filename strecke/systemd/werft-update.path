@@ -1,0 +1,9 @@
+[Unit]
+Description=Werft: neue eigene Fassung einspielen, sobald ein Paket bereitliegt
+
+[Path]
+DirectoryNotEmpty=/srv/auftrag/aktualisierung
+Unit=werft-update.service
+
+[Install]
+WantedBy=multi-user.target

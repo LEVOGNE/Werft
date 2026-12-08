@@ -1,0 +1,10 @@
+[Unit]
+Description=Briefträger wecken, wenn ein Vorschlag oder eine Entscheidung ankommt
+
+[Path]
+DirectoryNotEmpty=/srv/auftrag/vorschlag
+DirectoryNotEmpty=/srv/auftrag/entscheidung
+Unit=freigabe.service
+
+[Install]
+WantedBy=multi-user.target

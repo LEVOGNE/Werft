@@ -1,0 +1,9 @@
+[Unit]
+Description=Werft: Vorschau neu bauen, sobald ein Brief bereitliegt
+
+[Path]
+DirectoryNotEmpty=/srv/auftrag/vorschau
+Unit=werft-vorschau-bau.service
+
+[Install]
+WantedBy=multi-user.target
