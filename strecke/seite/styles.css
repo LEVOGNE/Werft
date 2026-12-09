@@ -1472,44 +1472,58 @@ html[data-form="tv"] :focus-visible {
 
 .cost__setup {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
-  gap: var(--space-2);
-  padding-bottom: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: var(--space-cozy);
+  padding-bottom: var(--space-2);
   border-bottom: 1px solid var(--glass-edge);
 }
 
 .cost__setup .cost__stat {
-  gap: var(--space-cozy);
+  gap: var(--space-snug);
+  padding: var(--space-cozy) var(--space-2);
   background: var(--glass-bg);
 }
 
 .cost__input {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-cozy);
+}
+
+.cost__input .input,
+.cost__input .btn--icon {
+  min-height: 0;
+  height: 1.6rem;
+  padding: 0 var(--space-cozy);
+  font-size: var(--text-xs);
+}
+
+.cost__input .btn--icon {
+  width: 1.6rem;
+  padding: 0;
+}
+
+.cost__input .date-field {
+  flex: 1;
+  min-width: 0;
+  gap: var(--space-snug);
 }
 
 .cost__field {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--text-2xl);
+  width: 4.5rem;
   font-weight: var(--weight-semibold);
   font-variant-numeric: tabular-nums;
 }
 
 .cost__unit {
   flex: none;
+  font-size: var(--text-xs);
   color: var(--color-text-muted);
-}
-
-.cost__input .date-field {
-  flex: 1;
-  min-width: 0;
 }
 
 .cost__time {
   flex: none;
-  width: 4.5rem;
+  width: 3.2rem;
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
