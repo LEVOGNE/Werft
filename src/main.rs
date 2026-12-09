@@ -2,12 +2,13 @@ use std::{
     any::Any,
     collections::{BTreeMap, HashMap},
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fmt::Write as _,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, IsTerminal, Write as _},
     net::SocketAddr,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -724,10 +725,19 @@ impl Uhr {
         if ganz < Self::ERSTE as f64 || ganz > Self::LETZTE as f64 {
             return Self::LEER.into();
         }
-        let lokal = ganz as i64 + Self::versatz(ganz as i64);
-        let (_, monat, tag) = Self::datum(lokal.div_euclid(Self::TAG));
-        let rest = lokal.rem_euclid(Self::TAG);
+        let (_, monat, tag, rest) = Self::ortszeit(ganz as i64);
         format!("{tag:02}.{monat:02}. {:02}:{:02}", rest / 3_600, rest % 3_600 / 60)
+    }
+
+    fn stempel(sekunden: i64) -> String {
+        let (jahr, monat, tag, rest) = Self::ortszeit(sekunden.clamp(Self::ERSTE, Self::LETZTE));
+        format!("{jahr:04}{monat:02}{tag:02}-{:02}{:02}{:02}", rest / 3_600, rest % 3_600 / 60, rest % 60)
+    }
+
+    fn ortszeit(utc: i64) -> (i64, i64, i64, i64) {
+        let lokal = utc + Self::versatz(utc);
+        let (jahr, monat, tag) = Self::datum(lokal.div_euclid(Self::TAG));
+        (jahr, monat, tag, lokal.rem_euclid(Self::TAG))
     }
 
     fn dauer(sekunden: i64) -> String {
@@ -1714,7 +1724,104 @@ impl Tagebuch {
     }
 }
 
-parts!(Storage = 2: Database, Zustand, Tagebuch);
+struct Briefkasten {
+    ordner: PathBuf,
+}
+
+impl Briefkasten {
+    const ENDUNG: &'static [u8] = b".json";
+    const NANOREST: u64 = 1_000_000;
+    const VERSUCHE: u64 = 1_000;
+
+    fn neu(ordner: impl Into<PathBuf>) -> Self {
+        Self { ordner: ordner.into() }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn einwerfen(&self, daten: &JsonWert) -> io::Result<PathBuf> {
+        self.einwerfen_um(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default(), daten)
+    }
+
+    fn einwerfen_um(&self, zeit: Duration, daten: &JsonWert) -> io::Result<PathBuf> {
+        let text = JsonSchreiber::ZEILE.text(daten);
+        let stempel = Uhr::stempel(i64::try_from(zeit.as_secs()).unwrap_or(i64::MAX));
+        let rest = u64::from(zeit.subsec_nanos()) % Self::NANOREST;
+        for versuch in 0..Self::VERSUCHE {
+            let name = format!("{stempel}-{}-{}.json", std::process::id(), (rest + versuch) % Self::NANOREST);
+            let zwischen = self.ordner.join(format!(".{name}"));
+            let mut datei = match fs::OpenOptions::new().write(true).create_new(true).open(&zwischen) {
+                Err(fehler) if fehler.kind() == io::ErrorKind::AlreadyExists => continue,
+                anders => anders?,
+            };
+            let ziel = self.ordner.join(&name);
+            let ergebnis = datei.write_all(text.as_bytes()).and_then(|()| datei.sync_all()).and_then(|()| fs::hard_link(&zwischen, &ziel));
+            drop(datei);
+            if let Err(fehler) = fs::remove_file(&zwischen) {
+                Self::log("zwischendatei_bleibt", &[("datei", &zwischen.to_string_lossy()), ("grund", &fehler.to_string())]);
+            }
+            match ergebnis {
+                Ok(()) => return Ok(ziel),
+                Err(fehler) if fehler.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(fehler) => return Err(fehler),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "kein freier Briefname"))
+    }
+
+    fn briefe(&self) -> io::Result<Vec<Brief>> {
+        let eintraege = match fs::read_dir(&self.ordner) {
+            Err(fehler) if fehler.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            anders => anders?,
+        };
+        let mut namen = Vec::new();
+        for eintrag in eintraege {
+            let name = eintrag?.file_name();
+            if Self::sichtbar(&name) {
+                namen.push(name);
+            }
+        }
+        namen.sort();
+        Ok(namen.into_iter().map(|name| Brief::lesen(self.ordner.join(name))).collect())
+    }
+
+    fn sichtbar(name: &OsStr) -> bool {
+        let roh = name.as_bytes();
+        !roh.starts_with(b".") && roh.ends_with(Self::ENDUNG)
+    }
+}
+
+struct Brief {
+    pfad: PathBuf,
+    inhalt: Result<Vec<(String, JsonWert)>, String>,
+}
+
+impl Brief {
+    fn lesen(pfad: PathBuf) -> Self {
+        let inhalt = match fs::read(&pfad) {
+            Err(fehler) => Err(fehler.to_string()),
+            Ok(roh) => match JsonLeser::lesen(&roh) {
+                Ok(JsonWert::Tafel(paare)) => Ok(paare),
+                Ok(_) => Err("kein JSON-Objekt".into()),
+                Err(fehler) => Err(fehler),
+            },
+        };
+        Self { pfad, inhalt }
+    }
+
+    fn name(&self) -> String {
+        let roh = self.pfad.file_name().map(OsStr::to_string_lossy).unwrap_or_default();
+        roh.chars().map(|zeichen| if zeichen.is_control() { zeichen.escape_default().collect() } else { zeichen.to_string() }).collect()
+    }
+
+    fn zeile(&self) -> String {
+        match &self.inhalt {
+            Ok(paare) => format!("{}  {}", self.name(), JsonSchreiber::ZEILE.text(&JsonWert::Tafel(paare.clone()))),
+            Err(grund) => format!("{}  Lesefehler: {grund}", self.name()),
+        }
+    }
+}
+
+parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief);
 
 #[derive(Clone)]
 struct Account {
@@ -2788,7 +2895,22 @@ impl EinstellungenBefehl {
     }
 }
 
-parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl);
+struct BriefeBefehl;
+
+impl BriefeBefehl {
+    const USAGE: &'static str = "Aufruf: werft briefe <Ordner>";
+
+    fn run(args: &[String]) -> Result<String, String> {
+        let [ordner] = args else { return Err(Self::USAGE.into()) };
+        let briefe = Briefkasten::neu(ordner).briefe().map_err(|fehler| format!("Ordner nicht lesbar ({ordner}): {fehler}"))?;
+        if briefe.is_empty() {
+            return Ok(format!("Keine Briefe in {ordner}"));
+        }
+        Ok(briefe.iter().map(Brief::zeile).collect::<Vec<_>>().join("\n"))
+    }
+}
+
+parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl);
 
 struct Server;
 
@@ -2843,6 +2965,7 @@ async fn main() {
     let result = match args.split_first() {
         Some((first, rest)) if first == "admin" => AdminCommand::run(rest).map(|message| println!("{message}")),
         Some((first, rest)) if first == "einstellungen" => EinstellungenBefehl::run(rest).map(|message| println!("{message}")),
+        Some((first, rest)) if first == "briefe" => BriefeBefehl::run(rest).map(|message| println!("{message}")),
         _ => Server::run().await,
     };
     if let Err(message) = result {
@@ -3522,10 +3645,15 @@ mod tests {
     }
 
     mod speicher {
-        use std::{env, fs, path::Path};
+        use std::{
+            env, fs,
+            path::Path,
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
 
         use super::{BEISPIELE, TAGEBUCH, ordner};
-        use crate::{JsonLeser, JsonSchreiber, JsonWert, Ort, Tagebuch, Uhr, Zustand};
+        use crate::{Brief, BriefeBefehl, Briefkasten, JsonLeser, JsonSchreiber, JsonWert, Ort, Tagebuch, Uhr, Zustand};
 
         fn tafel(paare: &[(&str, JsonWert)]) -> JsonWert {
             JsonWert::Tafel(paare.iter().map(|(name, wert)| ((*name).to_owned(), wert.clone())).collect())
@@ -3819,13 +3947,195 @@ mod tests {
             assert_eq!(fs::read(&tagebuch).expect("lesen"), TAGEBUCH);
             fs::remove_dir_all(&ordner).expect("aufräumen");
         }
+
+        fn briefnamen(briefe: &[Brief]) -> Vec<String> {
+            briefe.iter().map(Brief::name).collect()
+        }
+
+        #[test]
+        fn uhr_stempelt_briefnamen_wie_pythons_strftime() {
+            assert_eq!(Uhr::stempel(1_765_262_165), "20251209-073605");
+            assert_eq!(Uhr::stempel(1_751_328_000), "20250701-020000");
+            assert_eq!(Uhr::stempel(1_743_296_399), "20250330-015959");
+            assert_eq!(Uhr::stempel(1_743_296_400), "20250330-030000");
+            assert_eq!(Uhr::stempel(0), "19700101-010000");
+            assert_eq!(Uhr::stempel(-1), "19700101-005959");
+            assert_eq!(Uhr::stempel(i64::MIN), "00010101-010000");
+            assert_eq!(Uhr::stempel(i64::MAX).len(), "100000101-005959".len());
+        }
+
+        #[test]
+        fn briefkasten_wirft_ein_wie_python() {
+            let ordner = ordner("briefe-einwerfen");
+            let kasten = Briefkasten::neu(&ordner);
+            let brief = JsonLeser::lesen(BEISPIELE[1].1).expect("Beispielbrief");
+            let vorher = Uhr::stempel(Uhr::jetzt() as i64);
+            let pfad = kasten.einwerfen(&brief).expect("einwerfen");
+            let nachher = Uhr::stempel(Uhr::jetzt() as i64);
+            assert_eq!(fs::read(&pfad).expect("lesen"), BEISPIELE[1].1, "Inhalt wie json.dumps(ensure_ascii=False)");
+            let name = pfad.file_name().expect("Name").to_string_lossy().into_owned();
+            let teile: Vec<&str> = name.strip_suffix(".json").expect("Endung").split('-').collect();
+            assert_eq!(teile.len(), 4, "{name}");
+            let stempel = format!("{}-{}", teile[0], teile[1]);
+            assert!(stempel == vorher || stempel == nachher, "{stempel} {vorher} {nachher}");
+            assert_eq!(teile[2], std::process::id().to_string());
+            let rest: u64 = teile[3].parse().expect("Nanorest");
+            assert!(rest < 1_000_000 && rest.to_string() == teile[3], "Nanorest ohne führende Nullen: {name}");
+            assert_eq!(eintraege(&ordner), std::slice::from_ref(&name), "keine Zwischendatei bleibt liegen");
+            let gelesen = kasten.briefe().expect("lesen");
+            assert_eq!(briefnamen(&gelesen), [name]);
+            assert_eq!(gelesen[0].pfad, pfad);
+            assert_eq!(JsonSchreiber::ZEILE.text(&JsonWert::Tafel(gelesen[0].inhalt.clone().expect("Tafel"))).as_bytes(), BEISPIELE[1].1);
+            assert!(Briefkasten::neu(ordner.join("fehlt")).einwerfen(&brief).is_err(), "fehlender Ordner ist ein Fehler");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn briefkasten_ueberschreibt_nie_und_weicht_belegten_namen_aus() {
+            let ordner = ordner("briefe-kollision");
+            let kasten = Briefkasten::neu(&ordner);
+            let zeit = Duration::new(1_765_262_165, 123_999_999);
+            let id = std::process::id();
+            let eins = kasten.einwerfen_um(zeit, &tafel(&[("nummer", JsonWert::Ganz("1".into()))])).expect("eins");
+            let zwei = kasten.einwerfen_um(zeit, &tafel(&[("nummer", JsonWert::Ganz("2".into()))])).expect("zwei");
+            fs::write(ordner.join(format!(".20251209-073605-{id}-1.json")), "halb").expect("verwaiste Zwischendatei");
+            let drei = kasten.einwerfen_um(zeit, &tafel(&[("nummer", JsonWert::Ganz("3".into()))])).expect("drei");
+            let namen = [&eins, &zwei, &drei].map(|pfad| pfad.file_name().expect("Name").to_string_lossy().into_owned());
+            assert_eq!(namen, [0, 1, 3].map(|rest| format!("20251209-073605-{id}-{}.json", 999_999_u64.wrapping_add(rest) % 1_000_000)));
+            assert_eq!(inhalt(&eins), "{\"nummer\": 1}");
+            assert_eq!(inhalt(&zwei), "{\"nummer\": 2}");
+            assert_eq!(inhalt(&drei), "{\"nummer\": 3}");
+            let gelesen = kasten.briefe().expect("lesen");
+            assert_eq!(briefnamen(&gelesen), [&namen[1], &namen[2], &namen[0]].map(String::clone), "sortiert nach Namen");
+            assert_eq!(eintraege(&ordner).iter().filter(|name| name.starts_with('.')).count(), 1, "nur die fremde Zwischendatei bleibt");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn briefkasten_liest_sortiert_und_meldet_unlesbares_leer() {
+            let ordner = ordner("briefe-lesen");
+            for (name, roh) in [
+                ("b.json", &b"{\"b\": 2}"[..]),
+                ("a.json", b"{\"a\": 1}"),
+                (".versteckt.json", b"{\"x\": 1}"),
+                (".json", b"{\"x\": 1}"),
+                ("c.txt", b"{\"x\": 1}"),
+                ("g.JSON", b"{\"x\": 1}"),
+                ("json", b"{\"x\": 1}"),
+                ("d.json", b"[1, 2]"),
+                ("e.json", b"{\"e\": \xff}"),
+                ("h.json", b"\xef\xbb\xbf{}"),
+                ("i.json", b"{\"i\": 1} x"),
+                ("j.json", b""),
+                ("k.json", b"{}"),
+                ("ä.json", b"{\"umlaut\": \"\xc3\xa4\"}"),
+            ] {
+                fs::write(ordner.join(name), roh).expect("schreiben");
+            }
+            fs::create_dir(ordner.join("f.json")).expect("Ordner als Brief");
+            let briefe = Briefkasten::neu(&ordner).briefe().expect("lesen");
+            assert_eq!(briefnamen(&briefe), ["a.json", "b.json", "d.json", "e.json", "f.json", "h.json", "i.json", "j.json", "k.json", "ä.json"]);
+            let lesbar: Vec<String> = briefe.iter().filter_map(|brief| brief.inhalt.as_ref().ok()).map(|paare| JsonSchreiber::ZEILE.text(&JsonWert::Tafel(paare.clone()))).collect();
+            assert_eq!(lesbar, ["{\"a\": 1}", "{\"b\": 2}", "{}", "{\"umlaut\": \"ä\"}"]);
+            assert_eq!(briefe[2].inhalt.as_ref().err().map(String::as_str), Some("kein JSON-Objekt"));
+            assert!(briefe[3].inhalt.as_ref().is_err_and(|grund| grund.starts_with("kein UTF-8")));
+            assert!(briefe[4].inhalt.is_err(), "Ordner ist unlesbar");
+            assert!(Briefkasten::neu(ordner.join("fehlt")).briefe().expect("fehlender Ordner wie Python leer").is_empty());
+            assert!(Briefkasten::neu(ordner.join("a.json")).briefe().is_err(), "Datei statt Ordner ist ein Fehler");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn briefkasten_rundreise_des_beispielbriefs() {
+            let ordner = ordner("briefe-beispiel");
+            let (pfad, roh) = BEISPIELE[1];
+            let name = pfad.strip_prefix("briefe/").expect("Briefname");
+            fs::write(ordner.join(name), roh).expect("schreiben");
+            let gelesen = Briefkasten::neu(&ordner).briefe().expect("lesen");
+            assert_eq!(briefnamen(&gelesen), [name]);
+            let neu = ordner.join("neu");
+            fs::create_dir(&neu).expect("Ordner");
+            let eingeworfen = Briefkasten::neu(&neu).einwerfen(&JsonWert::Tafel(gelesen[0].inhalt.clone().expect("Tafel"))).expect("einwerfen");
+            assert_eq!(fs::read(eingeworfen).expect("lesen"), roh);
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn briefkasten_nebeneinander_verliert_nichts_und_zeigt_keine_zwischendatei() {
+            let ordner = ordner("briefe-nebeneinander");
+            let fertig = AtomicBool::new(false);
+            let (schreiber, runden) = (8_u64, 40_u64);
+            std::thread::scope(|bereich| {
+                let leser = bereich.spawn(|| {
+                    let mut blicke = 0;
+                    while !fertig.load(Ordering::Acquire) || blicke == 0 {
+                        for brief in Briefkasten::neu(&ordner).briefe().expect("lesen") {
+                            assert!(!brief.name().starts_with('.'), "{}", brief.name());
+                            assert!(brief.inhalt.is_ok(), "halber Brief sichtbar: {}", brief.name());
+                        }
+                        blicke += 1;
+                    }
+                });
+                let werfer: Vec<_> = (0..schreiber)
+                    .map(|nummer| {
+                        let ordner = &ordner;
+                        bereich.spawn(move || {
+                            let kasten = Briefkasten::neu(ordner);
+                            for runde in 0..runden {
+                                kasten
+                                    .einwerfen(&tafel(&[("schreiber", JsonWert::Ganz(nummer.to_string())), ("runde", JsonWert::Ganz(runde.to_string())), ("text", text(&"ä".repeat(500)))]))
+                                    .expect("einwerfen");
+                            }
+                        })
+                    })
+                    .collect();
+                for werfer in werfer {
+                    werfer.join().expect("Schreiber");
+                }
+                fertig.store(true, Ordering::Release);
+                leser.join().expect("Leser");
+            });
+            let briefe = Briefkasten::neu(&ordner).briefe().expect("lesen");
+            let mut gesehen: Vec<String> = briefe
+                .iter()
+                .map(|brief| {
+                    let paare = brief.inhalt.as_ref().expect("lesbar");
+                    format!("{}/{}", json(paare.iter().find(|(name, _)| name == "schreiber").map(|(_, wert)| wert)), json(paare.iter().find(|(name, _)| name == "runde").map(|(_, wert)| wert)))
+                })
+                .collect();
+            gesehen.sort();
+            gesehen.dedup();
+            assert_eq!(gesehen.len() as u64, schreiber * runden, "jeder Brief genau einmal");
+            assert_eq!(eintraege(&ordner).len() as u64, schreiber * runden, "keine Zwischendatei bleibt liegen");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn briefe_befehl_listet_namen_und_inhalt_oder_lesefehler() {
+            let ordner = ordner("briefe-befehl");
+            let pfad = ordner.to_string_lossy().into_owned();
+            assert_eq!(BriefeBefehl::run(std::slice::from_ref(&pfad)).expect("leer"), format!("Keine Briefe in {pfad}"));
+            fs::write(ordner.join("1.json"), "{\"art\": \"moment\", \"projekt\": \"p\"}").expect("schreiben");
+            fs::write(ordner.join("2.json"), "[]").expect("schreiben");
+            fs::write(ordner.join("3\nzeile.json"), "kaputt").expect("schreiben");
+            fs::write(ordner.join(".4.json"), "{}").expect("schreiben");
+            assert_eq!(
+                BriefeBefehl::run(std::slice::from_ref(&pfad)).expect("Ausgabe"),
+                "1.json  {\"art\": \"moment\", \"projekt\": \"p\"}\n2.json  Lesefehler: kein JSON-Objekt\n3\\nzeile.json  Lesefehler: Wert erwartet an Byte 0"
+            );
+            assert_eq!(BriefeBefehl::run(&[]).err().as_deref(), Some(BriefeBefehl::USAGE));
+            assert_eq!(BriefeBefehl::run(&[pfad.clone(), pfad.clone()]).err().as_deref(), Some(BriefeBefehl::USAGE));
+            let datei = format!("{pfad}/1.json");
+            assert!(BriefeBefehl::run(&[datei]).is_err_and(|fehler| fehler.starts_with("Ordner nicht lesbar")));
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
     }
 
     mod leser {
-        use std::{fs, io::Write as _};
+        use std::{collections::BTreeMap, ffi::OsStr, fs, io::Write as _, os::unix::ffi::OsStrExt};
 
         use super::{BEISPIELE, TAGEBUCH};
-        use crate::{Dice, Einstellungen, JsonLeser, JsonSchreiber, JsonWert, Netz, Part, Tagebuch};
+        use crate::{Briefkasten, Dice, Einstellungen, JsonLeser, JsonSchreiber, JsonWert, Netz, Part, Tagebuch};
 
         const FORMEN: [JsonSchreiber; 3] = [JsonSchreiber::DATEI, JsonSchreiber::ZEILE, JsonSchreiber::KASSE];
         const BAUSTEINE: &[&[u8]] = &[
@@ -4191,6 +4501,81 @@ mod tests {
                 }
                 assert!(JsonLeser::lesen(&roh).is_err());
             }
+        }
+
+        fn briefname(dice: &mut Dice) -> Vec<u8> {
+            const ZEICHEN: &[u8] = b"a0-. \n\t\x01\x7f\xff\xc3\xa4J";
+            let mut name: Vec<u8> = if dice.bis(4) == 0 { b".".to_vec() } else { Vec::new() };
+            name.extend((0..dice.bis(16)).map(|_| ZEICHEN[dice.bis(ZEICHEN.len() as u64) as usize]));
+            name.extend_from_slice([&b".json"[..], b".json", b".JSON", b".json.tmp", b""][dice.bis(5) as usize]);
+            if name.is_empty() || name == b"." || name == b".." {
+                name.push(b'x');
+            }
+            name
+        }
+
+        fn brieftafel(dice: &mut Dice) -> JsonWert {
+            match wert(dice, 0) {
+                tafel @ JsonWert::Tafel(_) => tafel,
+                anders => JsonWert::Tafel(vec![("wert".into(), anders)]),
+            }
+        }
+
+        #[test]
+        fn zufaellige_briefkaesten_zeigen_nur_sichtbare_briefe_und_nie_panik() {
+            let mut dice = Dice::new(0x5EED_0108);
+            let ordner = super::ordner("briefe-zufall");
+            let (mut lesbar, mut unlesbar) = (0_u64, 0_u64);
+            for runde in 0..Dice::rounds(60) {
+                let kasten_ordner = ordner.join(runde.to_string());
+                fs::create_dir(&kasten_ordner).expect("Ordner");
+                let kasten = Briefkasten::neu(&kasten_ordner);
+                let mut erwartet: BTreeMap<Vec<u8>, Option<String>> = BTreeMap::new();
+                for _ in 0..dice.bis(12) {
+                    let name = briefname(&mut dice);
+                    let roh = match dice.bis(4) {
+                        0 => (0..dice.bis(64)).map(|_| dice.zahl() as u8).collect(),
+                        1 => verderben(&mut dice, BEISPIELE[1].1.to_vec()),
+                        2 => FORMEN[dice.bis(3) as usize].text(&wert(&mut dice, 0)).into_bytes(),
+                        _ => JsonSchreiber::ZEILE.text(&brieftafel(&mut dice)).into_bytes(),
+                    };
+                    fs::write(kasten_ordner.join(OsStr::from_bytes(&name)), &roh).expect("schreiben");
+                    let inhalt = match JsonLeser::lesen(&roh) {
+                        Ok(tafel @ JsonWert::Tafel(_)) => Some(JsonSchreiber::ZEILE.text(&tafel)),
+                        _ => None,
+                    };
+                    erwartet.insert(name, inhalt);
+                }
+                for _ in 0..dice.bis(4) {
+                    let tafel = brieftafel(&mut dice);
+                    let pfad = kasten.einwerfen(&tafel).expect("einwerfen");
+                    erwartet.insert(pfad.file_name().expect("Name").as_bytes().to_vec(), Some(JsonSchreiber::ZEILE.text(&tafel)));
+                }
+                let versteckt = erwartet.keys().filter(|name| name.starts_with(b".")).count();
+                let soll: Vec<(Vec<u8>, Option<String>)> = erwartet.into_iter().filter(|(name, _)| !name.starts_with(b".") && name.ends_with(b".json")).collect();
+                let briefe = kasten.briefe().expect("lesen");
+                let ist: Vec<(Vec<u8>, Option<String>)> = briefe
+                    .iter()
+                    .map(|brief| {
+                        assert_eq!(brief.pfad.parent(), Some(kasten_ordner.as_path()));
+                        (brief.pfad.file_name().expect("Name").as_bytes().to_vec(), brief.inhalt.as_ref().ok().map(|paare| JsonSchreiber::ZEILE.text(&JsonWert::Tafel(paare.clone()))))
+                    })
+                    .collect();
+                assert_eq!(ist, soll, "Runde {runde}");
+                assert!(ist.iter().all(|(name, _)| !name.starts_with(b".")), "versteckte Datei in der Liste");
+                let liegen = fs::read_dir(&kasten_ordner).expect("Ordner").filter(|eintrag| eintrag.as_ref().expect("Eintrag").file_name().as_bytes().starts_with(b".")).count();
+                assert_eq!(liegen, versteckt, "einwerfen hinterlässt keine Zwischendatei");
+                for brief in &briefe {
+                    if brief.inhalt.is_ok() {
+                        lesbar += 1
+                    } else {
+                        unlesbar += 1
+                    }
+                    assert!(!brief.zeile().contains('\n'), "eine Zeile je Brief");
+                }
+            }
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+            assert!(lesbar > 0 && unlesbar > 0, "{lesbar} lesbar, {unlesbar} unlesbar");
         }
     }
 }
