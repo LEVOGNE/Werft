@@ -7,6 +7,9 @@ berichte/
 archiv/
 tasks/
 target/
+pruefstand/
+pruefstand/laufstatus.json
+pruefstand/sperre
 __pycache__/
 .venv/
 .DS_Store

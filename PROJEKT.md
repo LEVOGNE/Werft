@@ -65,7 +65,7 @@ Die Werft baut sich selbst nach Rust um. Am Ende ersetzt Rust Python vollständi
 
 - **Ziel:** Ein Rust-Programm `werft` (`src/main.rs`) ersetzt `strecke/strecke.py`. Es hat dieselben Befehle (`werft lauf`, `werft seite`, `werft freigabe`, `werft tresor`, `werft console`, `werft standard`, `werft startpaket`, `werft aktualisieren`, `werft vorschau`, `werft zeigen`). Es nutzt dieselben Dateien und Briefkästen unter `/srv`, dieselben Benutzer und Rechte und dieselbe Oberfläche (`strecke/seite`). Fachlich bleibt alles gleich, nur die Sprache wechselt.
 - **Grundlage:** `src/main.rs` stammt aus dem Startpaket (Weg 2, `server-rust`): Wurzel `Part`, Schicht-Traits, die der Compiler prüft, Sicherheitskopf, CSRF, Fehlerformat. Es wird erweitert, nie neu geschrieben. Ab etwa 8 000 Zeilen gilt der Multi-Monolith nach Bereichen.
-- **Prüfen:** Teststeuerung nach RUST-TESTSTEUERUNG (`TESTPLAN.md`, Laufstatus, `quick`, `nightly`, `full`). Leser von JSON, Briefen und HTTP bekommen Eigenschafts- und Fuzz-Tests, jedes `unsafe` bekommt Miri. Der Vertragstest `tests/vertrag.test.mjs` läuft gegen den Rust-Server. Bis zum Umschalten prüft die Werft beide Sprachen.
+- **Prüfen:** Teststeuerung nach RUST-TESTSTEUERUNG: Plan in [`TESTPLAN.md`](TESTPLAN.md), Steuerung `uv run --no-project pruefen.py quick|nightly|full`, Laufstatus in `pruefstand/` (nicht im Git). Leser von JSON, Briefen und HTTP bekommen Eigenschafts- und Fuzz-Tests, jedes `unsafe` bekommt Miri. Der Vertragstest `tests/vertrag.test.mjs` läuft gegen den Rust-Server. Bis zum Umschalten prüft die Werft beide Sprachen.
 - **Übergang:** Python läuft auf dem Tower weiter, bis Rust alles kann und grün ist. Umgeschaltet wird über `Aktualisierung`: erst probeweise starten, bei Fehlern zurück. Dafür lernt die Aktualisierung, ein Rust-Programm statt `strecke.py` einzuspielen.
 - **Einstellbar statt fest:** Nichts über einen bestimmten Rechner, ein Netz oder einen Menschen steht im Code. Adressen, Netze, Pfade, Autor, zusätzliche Dienste, gesperrte Ordner und Werkzeuge für den eigenen Rechner (etwa ein Hilfsprogramm, das vom Arbeitsrechner aus Projekte schickt) kommen aus `/etc/werft/einstellungen.json` oder werden beim Einrichten erkannt. Das öffentliche Repo bleibt allgemein, jeder kann es unverändert benutzen.
 - **Danach:** `strecke/strecke.py` und `pyproject.toml` werden gelöscht, die systemd-Units rufen `werft` auf. Die Projektsprache der Werft ist dann nur noch Rust.
@@ -78,6 +78,7 @@ Die Werft baut sich selbst nach Rust um. Am Ende ersetzt Rust Python vollständi
 
 | Zweck | Befehl (aus dem Repo) |
 | --- | --- |
+| Prüfen nach jeder Änderung (Format, Clippy, Rust-Tests, Ordnung), Plan in `TESTPLAN.md` | `uv run --no-project pruefen.py quick` |
 | Wächtertest Ordnung, nach jeder Änderung | `node tests/ordnung.test.mjs` |
 | Syntax prüfen | `python3 -m py_compile strecke/strecke.py && node --check strecke/seite/app.js` |
 | Einrichtung prüfen, ohne etwas zu ändern (zeigt, ob der Rechner vollständig eingerichtet ist) | `sudo python3 /opt/strecke/strecke.py installieren --pruefen` |
