@@ -38,6 +38,14 @@ werft einstellungen <Datei>    # liest eine andere Datei
 
 Ausgegeben wird JSON. Fehlt die Datei, ist sie kaputt oder verletzt sie eine Regel (Adresse ist keine IP, Netze fehlen oder sind ungültig), gelten vollständig die Standardwerte.
 
+Briefe in einem Briefkasten-Ordner zeigt:
+
+```sh
+werft briefe <Ordner>          # z. B. /srv/auftrag/wunsch
+```
+
+Je Brief erscheint eine Zeile: Dateiname, dann der Inhalt als JSON oder der Lesefehler. Gelesen werden alle `*.json` sortiert nach Namen, versteckte Zwischendateien nie. Ein fehlender Ordner hat keine Briefe.
+
 ## Für alle
 
 Eine neue Alternative, um KI-Projekte in Hülle und Fülle zu erstellen.

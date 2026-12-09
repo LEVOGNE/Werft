@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7 (2026-12-09)
+
+- Der Briefkasten läuft jetzt in Rust: Briefe werden vollständig geschrieben, bevor sie erscheinen, und ein bestehender Brief wird nie überschrieben.
+- `werft briefe <ordner>` zeigt je Brief den Dateinamen und den Inhalt als JSON. Ein leerer Ordner meldet „Keine Briefe“.
+- Unlesbare oder fehlerhafte Briefe werden mit Grund angezeigt, statt still übergangen zu werden.
+
 ## 0.1.6 (2026-12-09)
 
 - Neu in Rust: Der Zustand merkt sich Projekte (lesen, setzen, streichen) in `zustand.json`. Ist die Datei kaputt oder fehlt sie, startet er leer.
