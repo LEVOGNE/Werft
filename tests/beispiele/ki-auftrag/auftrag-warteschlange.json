@@ -1,0 +1,15 @@
+{
+ "chat": [
+  {
+   "id": "zz99",
+   "text": "Zweiter Auftrag für später",
+   "zeit": 1796807731.0,
+   "sofort": true
+  },
+  {
+   "id": "yy88",
+   "text": "Dritter, mit Umlauten: äöüß",
+   "zeit": 1796807732.5
+  }
+ ]
+}
