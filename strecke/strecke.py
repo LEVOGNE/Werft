@@ -1085,11 +1085,30 @@ class Projekt(Domain):
     def holen(self):
         if self.repo:
             Git(self.ordner).holen(self.repo)
+            self.regeln_sichern()
             self.regeln_einspielen()
 
     @property
     def regelwerk(self):
         return Ort.REGELN / f"{self.kennung}.md"
+
+    def regeln_sichern(self):
+        try:
+            if self.regelwerk.is_file() and self.regelwerk.read_text(errors="replace").strip():
+                return True
+            quelle = self.ordner / "CLAUDE.md"
+            if not quelle.is_file() or not quelle.read_text(errors="replace").strip():
+                return False
+            self.regelwerk.parent.mkdir(parents=True, exist_ok=True)
+            zwischen = self.regelwerk.with_suffix(".tmp")
+            shutil.copyfile(quelle, zwischen)
+            zwischen.chmod(0o644)
+            os.replace(zwischen, self.regelwerk)
+        except OSError as fehler:
+            self.log(f"Regelwerk {self.kennung} nicht gesichert: {fehler}")
+            return False
+        self.log(f"Regelwerk {self.kennung} aus der CLAUDE.md des Projekts übernommen")
+        return True
 
     def regeln_lesen(self):
         for pfad in (self.regelwerk, self.ordner / "CLAUDE.md"):
@@ -1751,13 +1770,20 @@ class KiHilfe(Domain):
         return {"art": urteil.get("art", "code"), "schwer": schwer,
                 "grund": urteil.get("grund", "Sichtung unklar, wird als Codefehler behandelt."), "kosten": kosten}
 
+    @staticmethod
+    def hindernis(projekt, kasse):
+        if not projekt.regeln_sichern():
+            return (f"Für {projekt.titel} gibt es kein Regelwerk (CLAUDE.md auf dem Tower). Ohne Regeln arbeitet die "
+                    f"KI nicht. Lege es in der Karte Regeln an, danach geht es von selbst weiter.")
+        return kasse.sperre()
+
     def helfen(self, projekt, bericht):
         schluessel = self.schluessel(projekt.kennung)
         if not schluessel:
             self.log("kein API-Schlüssel, KI-Hilfe übersprungen")
             return None
         kasse = KiKasse(projekt.kennung)
-        grund = kasse.sperre()
+        grund = self.hindernis(projekt, kasse)
         if grund:
             return {"status": "aufgeschoben", "grund": grund}
         stempel = time.strftime("%Y%m%d-%H%M%S")
@@ -1791,7 +1817,7 @@ class KiHilfe(Domain):
         if not schluessel:
             return None
         kasse = KiKasse(projekt.kennung)
-        grund = kasse.sperre()
+        grund = self.hindernis(projekt, kasse)
         if grund:
             return {"status": "aufgeschoben", "grund": grund}
         antwort, kosten = self.fragen(Modelltafel.fuer("planen"), "30", self.PLANEN.format(
@@ -1844,7 +1870,7 @@ class KiHilfe(Domain):
         if not schluessel:
             return None
         kasse = KiKasse(projekt.kennung)
-        sperre = kasse.sperre()
+        sperre = self.hindernis(projekt, kasse)
         if sperre:
             return {"status": "aufgeschoben", "grund": sperre}
         stempel = time.strftime("%Y%m%d-%H%M%S")
@@ -1933,7 +1959,7 @@ class KiHilfe(Domain):
         if not schluessel:
             return None
         kasse = KiKasse(projekt.kennung)
-        grund = kasse.sperre()
+        grund = self.hindernis(projekt, kasse)
         if grund:
             return {"status": "aufgeschoben", "grund": grund}
         stempel = time.strftime("%Y%m%d-%H%M%S")
