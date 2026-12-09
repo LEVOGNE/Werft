@@ -1,0 +1,10 @@
+[Unit]
+Description=Freigabe nach Neustart und alle 30 Minuten: wartende Pull Requests wieder aufnehmen
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=30min
+Unit=freigabe.service
+
+[Install]
+WantedBy=timers.target

@@ -3,6 +3,7 @@ Description=Prüfstrecke alle 2 Stunden
 
 [Timer]
 OnCalendar=*-*-* 00/2:00:00
+OnBootSec=5min
 Persistent=true
 
 [Install]

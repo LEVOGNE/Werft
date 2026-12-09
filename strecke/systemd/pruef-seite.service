@@ -11,6 +11,7 @@ SupplementaryGroups=pruef
 WorkingDirectory=/srv/seite
 Environment=HOME=/srv/seite
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStartPre=+/bin/sh -c 'test -d /opt/strecke || ! test -d /opt/strecke.alt || mv /opt/strecke.alt /opt/strecke'
 ExecStart=/usr/bin/python3 -B /opt/strecke/strecke.py seite
 Restart=on-failure
 RestartSec=5

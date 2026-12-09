@@ -2699,7 +2699,43 @@ class Lauf(Domain):
                                         str(brief.get("projekt", "")))
         return erzwingen, pruefen or briefe == 0
 
+    HEILEN = 60 * 60
+
+    def heilen(self):
+        offen = {str((brief or {}).get("projekt")) for _, brief in Briefkasten(Ort.VORSCHLAEGE).briefe()}
+        for projekt in Projekt.alle():
+            _, laufend = self.auftrag(projekt.kennung)
+            if not laufend or laufend.get("status") != "veröffentlicht gerade" or projekt.kennung in offen:
+                continue
+            teil = laufend["teile"][laufend["aktuell"]]
+            gesendet = float(teil.get("gesendet") or laufend.get("zeit") or 0)
+            stand = Stand().projekt(projekt.kennung)
+            eigen = stand.get("auftrag") == laufend.get("id")
+            if time.time() - gesendet < self.HEILEN or (eigen and stand.get("status") in Stand.OFFEN):
+                continue
+            if eigen and float(stand.get("zeit") or 0) > gesendet:
+                self.tagebuch.schreiben("auftrag", "Rückmeldung der Freigabe fehlte, aus ihrem Stand nachgeholt",
+                                        projekt.kennung)
+                self.melden({"projekt": projekt.kennung, "auftrag": laufend["id"],
+                             "ok": stand.get("status") == "veröffentlicht", "version": stand.get("version", ""),
+                             "grund": stand.get("meldung", "")})
+            elif teil.get("bericht"):
+                teil["gesendet"] = time.time()
+                self.sichern(projekt.kennung, laufend)
+                Briefkasten(Ort.VORSCHLAEGE).einwerfen({"art": "neu", "projekt": projekt.kennung,
+                                                        "bericht": teil["bericht"], "titel": teil.get("titel", ""),
+                                                        "auftrag": laufend["id"]})
+                self.tagebuch.schreiben("auftrag", "Veröffentlichen hing, Vorschlag neu an die Freigabe geschickt",
+                                        projekt.kennung)
+            else:
+                teil["status"] = "wartet"
+                laufend["status"] = "baut"
+                self.sichern(projekt.kennung, laufend)
+                self.tagebuch.schreiben("auftrag", "Veröffentlichen hing ohne Bericht, der Teil wird neu gebaut",
+                                        projekt.kennung)
+
     def pruefen(self):
+        self.heilen()
         erzwingen, voll = self.wuensche()
         for projekt in Projekt.alle():
             fehlt = projekt.broken(projekt.kennung)
@@ -3133,7 +3169,8 @@ class Lauf(Domain):
                 self.sichern(projekt.kennung, auftrag)
                 continue
             if ergebnis["gruen"] and projekt.repo:
-                teil.update(status="wird veröffentlicht", titel=ergebnis["titel"])
+                teil.update(status="wird veröffentlicht", titel=ergebnis["titel"], bericht=ergebnis["name"],
+                            gesendet=time.time())
                 auftrag["status"] = "veröffentlicht gerade"
                 self.sichern(projekt.kennung, auftrag)
                 Briefkasten(Ort.VORSCHLAEGE).einwerfen({"art": "neu", "projekt": projekt.kennung,
@@ -3925,9 +3962,12 @@ class Einrichtung(Domain):
     RUST = {"pruef": ("--profile", "default"), "freigabe": ("--profile", "minimal"),
             "vorschau": ("--profile", "minimal")}
     STARTEN = ("pruef-seite.service", "pruef-lauf.timer", "pruef-nacharbeit.path", "pruef-wunsch.path",
-               "freigabe.path", "tresor.path", "console.path", "console.timer", "werft-update.path",
+               "freigabe.path", "freigabe.timer", "tresor.path", "console.path", "console.timer", "werft-update.path",
                "werft-vorschau-bau.path")
     PORTE = ("22", "443", "9001:9020")
+    UPDATES = Path("/etc/needrestart/conf.d/werft.conf")
+    UPDATEREGEL = ("$nrconf{override_rc}{qr(^(pruef-lauf|pruef-nacharbeit|freigabe|tresor|console|werft-update"
+                   "|werft-vorschau-bau)\\.service$)} = 0;\n")
     GESCHUETZT = ("pruef-lauf.service", "pruef-nacharbeit.service", "pruef-seite.service", "freigabe.service",
                   "tresor.service", "console.service")
     rules = (("Die Einrichtung läuft als root", lambda fall: os.geteuid() == 0),
@@ -3949,6 +3989,8 @@ class Einrichtung(Domain):
             ("Startpaket mit Gesetzen und Riegeln", lambda: not (Startpaket.ZIEL / "CLAUDE.md").is_file(),
              self.startpaket),
             ("Dienste der Werft", self.einheiten_anders, self.einheiten),
+            ("Systemupdates brechen laufende Werft-Arbeit nicht ab",
+             lambda: not self.UPDATES.is_file() or self.UPDATES.read_text() != self.UPDATEREGEL, self.updates),
             ("Firewall für Seite, Vorschau und SSH aus dem Heimnetz", self.firewall_fehlt, self.firewall),
         )
 
@@ -4141,6 +4183,11 @@ class Einrichtung(Domain):
         Vorschau().einrichten()
         self.befehl(["systemctl", "daemon-reload"])
         self.befehl(["systemctl", "enable", "--now", *self.STARTEN])
+
+    def updates(self):
+        self.UPDATES.parent.mkdir(parents=True, exist_ok=True)
+        self.UPDATES.write_text(self.UPDATEREGEL)
+        self.UPDATES.chmod(0o644)
 
     def sperren(self):
         pfade = " ".join(f"-{pfad}" for pfad in Einstellungen.wert("gesperrt"))
