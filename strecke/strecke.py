@@ -74,6 +74,7 @@ class Ort(Foundation):
     SEITE = CODE / "seite"
     CLAUDE = Path("/usr/local/lib/strecke/claude")
     ZUSTAND = STRECKE / "zustand.json"
+    WARTESCHLANGE = STRECKE / "warteschlange.json"
     REGELN = STRECKE / "regeln"
     MOMENT = STRECKE / "moment"
     ROADMAP = STRECKE / "roadmap"
@@ -425,10 +426,44 @@ class Zustand(Storage):
             os.replace(zwischen, Ort.ZUSTAND)
 
     def setzen(self, kennung, eintrag):
-        self.daten[kennung] = eintrag
-        zwischen = Ort.ZUSTAND.with_suffix(".tmp")
-        zwischen.write_text(json.dumps(self.daten, ensure_ascii=False, indent=1))
-        os.replace(zwischen, Ort.ZUSTAND)
+        with Ort.ZUSTAND.with_suffix(".lock").open("w") as sperre:
+            fcntl.flock(sperre, fcntl.LOCK_EX)
+            try:
+                frisch = json.loads(Ort.ZUSTAND.read_text())
+            except (OSError, ValueError):
+                frisch = {}
+            frisch.update({schluessel: wert for schluessel, wert in self.daten.items() if schluessel not in frisch})
+            frisch[kennung] = eintrag
+            self.daten = frisch
+            zwischen = Ort.ZUSTAND.with_suffix(".tmp")
+            zwischen.write_text(json.dumps(self.daten, ensure_ascii=False, indent=1))
+            os.replace(zwischen, Ort.ZUSTAND)
+
+
+class Warteschlange(Storage):
+    name = "warteschlange"
+
+    def lesen(self):
+        try:
+            daten = json.loads(Ort.WARTESCHLANGE.read_text())
+        except (OSError, ValueError):
+            return {}
+        return daten if isinstance(daten, dict) else {}
+
+    def projekt(self, kennung):
+        return list(self.lesen().get(kennung, []))
+
+    def aendern(self, kennung, wie):
+        with Ort.WARTESCHLANGE.with_suffix(".lock").open("w") as sperre:
+            fcntl.flock(sperre, fcntl.LOCK_EX)
+            daten = self.lesen()
+            schlange = list(daten.get(kennung, []))
+            ergebnis = wie(schlange)
+            daten[kennung] = schlange
+            zwischen = Ort.WARTESCHLANGE.with_suffix(".tmp")
+            zwischen.write_text(json.dumps(daten, ensure_ascii=False, indent=1))
+            os.replace(zwischen, Ort.WARTESCHLANGE)
+            return ergebnis
 
 
 class Tagebuch(Storage):
@@ -3019,15 +3054,19 @@ class Lauf(Domain):
             return
         eintrag, laufend = self.auftrag(kennung)
         if laufend and laufend.get("status") in self.BELEGT:
-            schlange = eintrag.get("warteschlange", [])
-            if len(schlange) >= self.WARTESCHLANGE:
+            neu = {"projekt": kennung, "text": text, "sofort": bool(brief.get("sofort")), "zeit": time.time()}
+
+            def anhaengen(schlange):
+                if len(schlange) >= self.WARTESCHLANGE:
+                    return 0
+                schlange.append(neu)
+                return len(schlange)
+            platz = Warteschlange().aendern(kennung, anhaengen)
+            if not platz:
                 self.tagebuch.schreiben("auftrag", f"neuer Auftrag abgelehnt, die Warteschlange ist voll "
                                                    f"({self.WARTESCHLANGE})", kennung)
                 return
-            schlange.append({"projekt": kennung, "text": text, "sofort": bool(brief.get("sofort")), "zeit": time.time()})
-            eintrag["warteschlange"] = schlange
-            self.zustand.setzen(kennung, eintrag)
-            self.tagebuch.schreiben("auftrag", f"in die Warteschlange gestellt (Platz {len(schlange)}): {text[:120]}",
+            self.tagebuch.schreiben("auftrag", f"in die Warteschlange gestellt (Platz {platz}): {text[:120]}",
                                     kennung)
             return
         auftrag = {"id": hashlib.sha256(f"{time.time()}{text}".encode()).hexdigest()[:10], "text": text,
@@ -3143,19 +3182,18 @@ class Lauf(Domain):
         self.naechster(projekt, status)
 
     def naechster(self, projekt, status):
-        eintrag = self.zustand.projekt(projekt.kennung)
-        schlange = eintrag.get("warteschlange", [])
+        schlange = Warteschlange().projekt(projekt.kennung)
         if not schlange:
             return
         if status != "fertig":
             self.tagebuch.schreiben("auftrag", f"Warteschlange angehalten ({len(schlange)} Aufträge), weil der "
                                                f"Auftrag {status} ist", projekt.kennung)
             return
-        brief = schlange.pop(0)
-        eintrag["warteschlange"] = schlange
-        self.zustand.setzen(projekt.kennung, eintrag)
-        self.tagebuch.schreiben("auftrag", f"nächster Auftrag aus der Warteschlange, danach noch {len(schlange)}",
-                                projekt.kennung)
+        brief = Warteschlange().aendern(projekt.kennung, lambda liste: liste.pop(0) if liste else None)
+        if not brief:
+            return
+        self.tagebuch.schreiben("auftrag", f"nächster Auftrag aus der Warteschlange, danach noch "
+                                           f"{len(Warteschlange().projekt(projekt.kennung))}", projekt.kennung)
         self.annehmen(brief)
         self.roadmap_pflegen(projekt)
 
@@ -5194,7 +5232,7 @@ class Seite(Interface):
                 "gruendung": Projektliste.WEGE.get((projekt.eintrag.get("gruendung") or {}).get("weg"), ""),
                 "erledigt": [self.auftrag_sicht(item) for item in eintrag.get("erledigt", [])],
                 "warteschlange": [{"text": str(item.get("text", ""))[:300], "zeit": self.uhr.text(item.get("zeit"))}
-                                  for item in eintrag.get("warteschlange", [])],
+                                  for item in Warteschlange().projekt(projekt.kennung)],
             })
         chat = KiKasse("chat")
         heute = chat.heute()
