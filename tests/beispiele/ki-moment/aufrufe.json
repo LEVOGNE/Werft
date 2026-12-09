@@ -1,0 +1,44 @@
+[
+ {
+  "modell": "sonnet",
+  "runden": "25",
+  "auftrag": "Mach eine Momentaufnahme dieses Projekts für einen Menschen ohne Programmierkenntnisse. Lies zuerst die CLAUDE.md, dann README, Cargo.toml bzw. package.json und die wichtigsten Quelldateien. Ändere nichts. Schreibe auf Deutsch in sehr einfachen, kurzen Sätzen, ohne Fachwörter, wo es geht. Antworte am Ende genau mit diesem Block und sonst nichts danach:\n<moment>{{\"kurz\": \"ein Satz: was das Projekt ist\", \"kann\": [\"3 bis 6 kurze Punkte: was es heute schon kann\"], \"teile\": [{{\"name\": \"Name eines Bausteins\", \"was\": \"ein kurzer Satz\"}}], \"stand\": \"ein bis zwei Sätze: wo das Projekt gerade steht\", \"offen\": [\"bis zu 4 kurze Punkte: was fehlt oder als Nächstes kommt\"]}}</moment>\nHöchstens 6 Teile. Nichts erfinden, was nicht im Code oder in der CLAUDE.md steht. Prüfläufe, Zeitpläne und Veröffentlichung macht der Tower, nicht das Projekt: nenne sie nicht als offen.",
+  "werkzeuge": "Read,Glob,Grep",
+  "verboten": "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task"
+ },
+ {
+  "modell": "sonnet",
+  "runden": "1",
+  "auftrag": "Du führst die Roadmap eines Softwareprojekts für einen Menschen ohne Programmierkenntnisse. Du hast keine Werkzeuge, alles Nötige steht hier.\n\nMomentaufnahme:\n{\"kurz\": \"Ein Chat.\", \"kann\": [\"Senden\", \"Lesen\"], \"teile\": [{\"name\": \"Kern\", \"was\": \"Logik\"}, {\"name\": \"Seite\", \"was\": \"Oberfläche\"}], \"stand\": \"Läuft.\", \"offen\": [\"Gruppen\"]}\n\nZahlen: {\"sprachen\": [[\"Rust\", 10], [\"Markdown\", 8], [\"TOML\", 4], [\"JavaScript\", 2], [\"CSS\", 1]], \"dateien\": 6, \"tests\": 3, \"unsafe\": 2}\n\nVersionen:\n- 0.3.1 (2026-12-01): Neu: Nachrichten.; Repariert: Senden.\n- 0.3.0 (2026-11-20): Erste Fassung.\n\nAufträge bisher:\n- Erster Auftrag (fertig)\n- Dritter (fertig)\n\nRegeln (CLAUDE.md, gekürzt):\n# Regeln\n\n- Immer testen.\n\n\nBisherige Roadmap:\nnoch keine\n\nBehalte, was noch stimmt, und passe an, was sich geändert hat. Antworte auf Deutsch in einfachen, kurzen Sätzen, am Ende genau mit diesem Block:\n<roadmap>{\"einschaetzung\": \"zwei bis drei Sätze: wo das Projekt steht und wie gut es ist\", \"reife\": Zahl von 0 bis 100, \"staerken\": [\"bis 4 Punkte\"], \"schwaechen\": [\"bis 4 Punkte\"], \"gabelungen\": [{\"titel\": \"Richtung in 2 bis 5 Wörtern\", \"weg\": \"ein Satz: wohin es geht\", \"dafuer\": \"ein Satz\", \"dagegen\": \"ein Satz\", \"auftrag\": \"erster konkreter Auftrag in ein bis zwei Sätzen\"}], \"naechste\": [\"bis 5 nächste Schritte in sinnvoller Reihenfolge\"]}</roadmap>\nZwei bis drei Gabelungen, echte Alternativen, die zu den Regeln passen. Prüfläufe und Veröffentlichung macht der Tower. Nichts erfinden.",
+  "werkzeuge": "",
+  "verboten": "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Read,Glob,Grep,TodoWrite"
+ },
+ {
+  "modell": "sonnet",
+  "runden": "8",
+  "auftrag": "Du pflegst die Momentaufnahme dieses Projekts. Das ganze Projekt wurde schon gelesen, das Ergebnis steht unten. Lies es nicht noch einmal. Ändere nichts.\n\nBisherige Aufnahme:\n{\n \"kurz\": \"Ein Chat.\",\n \"kann\": [\n  \"Senden\",\n  \"Lesen\"\n ],\n \"teile\": [\n  {\n   \"name\": \"Kern\",\n   \"was\": \"Logik\"\n  },\n  {\n   \"name\": \"Seite\",\n   \"was\": \"Oberfläche\"\n  }\n ],\n \"stand\": \"Läuft.\",\n \"offen\": [\n  \"Gruppen\"\n ]\n}\n\nSeitdem geänderte Dateien (1):\nsrc/main.rs\n\nÄnderungen im Code:\ndiff --git a/src/main.rs b/src/main.rs\n+fn neu() {}\n\nÄnderungen an der CLAUDE.md:\nkeine\n\nÖffne höchstens die geänderten Dateien, und nur, wenn die Änderungen oben nicht reichen. Behalte alles, was noch stimmt, und passe nur an, was die Änderungen betreffen. Schreibe auf Deutsch in sehr einfachen, kurzen Sätzen, ohne Fachwörter, wo es geht. Antworte am Ende genau mit diesem Block und sonst nichts danach:\n<moment>{\"kurz\": \"ein Satz: was das Projekt ist\", \"kann\": [\"3 bis 6 kurze Punkte: was es heute schon kann\"], \"teile\": [{\"name\": \"Name eines Bausteins\", \"was\": \"ein kurzer Satz\"}], \"stand\": \"ein bis zwei Sätze: wo das Projekt gerade steht\", \"offen\": [\"bis zu 4 kurze Punkte: was fehlt oder als Nächstes kommt\"]}</moment>\nHöchstens 6 Teile. Nichts erfinden, was nicht im Code oder in der CLAUDE.md steht. Prüfläufe, Zeitpläne und Veröffentlichung macht der Tower, nicht das Projekt: nenne sie nicht als offen.",
+  "werkzeuge": "Read,Glob,Grep",
+  "verboten": "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task"
+ },
+ {
+  "modell": "sonnet",
+  "runden": "2",
+  "auftrag": "Du pflegst die Momentaufnahme dieses Projekts. Das ganze Projekt wurde schon gelesen, das Ergebnis steht unten. Lies es nicht noch einmal. Ändere nichts.\n\nBisherige Aufnahme:\n{\n \"kurz\": \"Ein Chat mit Gruppen.\",\n \"kann\": [\n  \"Senden\"\n ],\n \"teile\": [],\n \"stand\": \"Besser.\",\n \"offen\": []\n}\n\nSeitdem geänderte Dateien (0):\nkeine\n\nÄnderungen im Code:\nkeine\n\nÄnderungen an der CLAUDE.md:\n--- vorher\n+++ jetzt\n@@ -3 +3,2 @@\n - Immer testen.\n+- Nie raten.\n\nÖffne höchstens die geänderten Dateien, und nur, wenn die Änderungen oben nicht reichen. Behalte alles, was noch stimmt, und passe nur an, was die Änderungen betreffen. Schreibe auf Deutsch in sehr einfachen, kurzen Sätzen, ohne Fachwörter, wo es geht. Antworte am Ende genau mit diesem Block und sonst nichts danach:\n<moment>{\"kurz\": \"ein Satz: was das Projekt ist\", \"kann\": [\"3 bis 6 kurze Punkte: was es heute schon kann\"], \"teile\": [{\"name\": \"Name eines Bausteins\", \"was\": \"ein kurzer Satz\"}], \"stand\": \"ein bis zwei Sätze: wo das Projekt gerade steht\", \"offen\": [\"bis zu 4 kurze Punkte: was fehlt oder als Nächstes kommt\"]}</moment>\nHöchstens 6 Teile. Nichts erfinden, was nicht im Code oder in der CLAUDE.md steht. Prüfläufe, Zeitpläne und Veröffentlichung macht der Tower, nicht das Projekt: nenne sie nicht als offen.",
+  "werkzeuge": "",
+  "verboten": "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Read,Glob,Grep,TodoWrite"
+ },
+ {
+  "modell": "haiku",
+  "runden": "1",
+  "auftrag": "Schreibe den CHANGELOG.md eines Softwareprojekts aus seiner Git-Geschichte. Commits, neueste zuerst, je Zeile Datum und Betreff:\n2026-12-02 Chat 0.3.2: Neu\n2026-12-01 Chat 0.3.1: Alt\n\nJede Version erkennst du an \"Name x.y.z:\" im Betreff. Schreibe je Version einen Abschnitt \"## x.y.z (JJJJ-MM-TT)\" mit 1 bis 4 Zeilen, die mit \"- \" beginnen, neueste Version oben. Commits ohne Version gehören zur nächsthöheren Version darüber; gibt es keine, kommen sie unter \"## Unveröffentlicht\" ganz oben. Erste Zeile genau \"# Changelog\". Kurze, klare Sätze auf Deutsch für Nutzer des Projekts. Antworte nur mit dem Markdown.",
+  "werkzeuge": "",
+  "verboten": "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Read,Glob,Grep,TodoWrite"
+ },
+ {
+  "modell": "haiku",
+  "runden": "1",
+  "auftrag": "Schreibe für den CHANGELOG eines Softwareprojekts die Punkte zu einer neuen Version.\nTitel: Titel\n\nGeänderte Dateien:\na.rs\n\nBericht der KI:\nBericht\n\nAntworte nur mit 1 bis 4 Zeilen, jede beginnt mit \"- \". Jede Zeile ist ein kurzer, klarer Satz auf Deutsch für Nutzer des Projekts: was neu ist, was repariert wurde, was sich ändert. Nichts über den Tower, die KI oder Tests der Prüfstrecke.",
+  "werkzeuge": "",
+  "verboten": "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Read,Glob,Grep,TodoWrite"
+ }
+]

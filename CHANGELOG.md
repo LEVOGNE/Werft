@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.22 (2026-12-09)
+
+- Neu: Momentaufnahme, Chronist und Roadmap laufen jetzt vollständig in Rust und nutzen dieselben Prompts, Modelle, Grenzen und Dateien wie bisher.
+- Neu: Die Momentaufnahme liest beim ersten Lauf alles und danach nur noch Neues.
+- Neu: `ueberblick` und `kurz` liefern den Text, den `KiHilfe.mitgeben` anhängt.
+- Geändert: Die Befehle `werft lauf`, `werft nacharbeit` und `werft console` folgen in einer späteren Version.
+
 ## 0.1.21 (2026-12-09)
 
 - Neu: Gespräch mit der KI, das den Verlauf speichert und den letzten Bericht einbezieht.
