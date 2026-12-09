@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.21 (2026-12-09)
+
+- Neu: Gespräch mit der KI, das den Verlauf speichert und den letzten Bericht einbezieht.
+- Neu: Regelhelfer beantwortet Fragen zu den Projektregeln und liefert passende Bausteine.
+- Neu: Einschätzung prüft Aufträge auf Konflikte mit den Projektregeln und schlägt das Ergebnis vor, ohne Regeln oder Dateien zu ändern.
+- Neu: Tagebuch und Bericht werden geschrieben, Fehler werden protokolliert, ohne dass die Anwendung abbricht.
+
 ## 0.1.20 (2026-12-09)
 
 - Die KI-Hilfe läuft jetzt in Rust und bietet alle Aufträge: Sichten, Reparieren, Vorher, Nacharbeit, Planen, Bauen, Nochmal, Neu anfangen, Weitermachen und Regeln.
