@@ -90,6 +90,34 @@ class Dom extends Foundation {
     return node;
   }
 
+  static morph(parent, next) {
+    const items = next.filter((item) => item !== null && item !== undefined).map((item) => (typeof item === 'string' ? document.createTextNode(item) : item));
+    items.forEach((item, index) => {
+      const old = parent.childNodes[index];
+      if (!old) parent.append(item);
+      else if (Dom.alike(old, item)) Dom.adopt(old, item);
+      else old.replaceWith(item);
+    });
+    while (parent.childNodes.length > items.length) parent.lastChild.remove();
+    return parent;
+  }
+
+  static alike(old, item) {
+    if (old.nodeType !== item.nodeType) return false;
+    if (old.nodeType !== Node.ELEMENT_NODE) return true;
+    return old.namespaceURI === item.namespaceURI && old.tagName === item.tagName && old.getAttribute('data-hold') === item.getAttribute('data-hold');
+  }
+
+  static adopt(old, item) {
+    if (old.nodeType !== Node.ELEMENT_NODE) {
+      if (old.nodeValue !== item.nodeValue) old.nodeValue = item.nodeValue;
+      return;
+    }
+    for (const { name } of Array.from(old.attributes)) if (!item.hasAttribute(name)) old.removeAttribute(name);
+    for (const { name, value } of Array.from(item.attributes)) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
+    Dom.morph(old, Array.from(item.childNodes));
+  }
+
   static closest(event, selector = '[data-action]') {
     return event.target instanceof Element ? event.target.closest(selector) : null;
   }
@@ -2130,6 +2158,7 @@ class TowerView extends View {
     this.waiting = new Map();
     this.current = null;
     this.rulesNode = null;
+    this.shown = null;
     this.live = new Live('/api/live', () => this.load());
     this.onVisible = () => {
       if (document.visibilityState !== 'visible') {
@@ -2281,7 +2310,7 @@ class TowerView extends View {
       return;
     }
     this.drawn = stamp;
-    Dom.clear(this.rail).append(
+    Dom.morph(this.rail, [
       Dom.el('button', { class: 'rail__total', type: 'button', dataset: { action: 'console.zeigen' }, 'aria-label': 'Kosten aus der Claude Console' }, [
         Dom.el('span', { class: 'rail__money' }, [Dom.el('strong', { text: Format.number(gesamt.rest, 2) }), Dom.el('span', { class: 'setup__meta', text: ` / ${Format.number(gesamt.budget, 0)} $` })]),
         Dom.el('span', { class: 'rail__source' }, [
@@ -2299,11 +2328,16 @@ class TowerView extends View {
       }),
       Dom.el('button', { class: 'rail__item rail__vault', type: 'button', dataset: { action: 'tresor.oeffnen' }, text: `Tresor${tresor.allgemein.every((item) => item.vorhanden && item.ok !== false) ? '' : ' !'}` }),
       this.health(this.data.tower)
-    );
+    ]);
     this.current = project;
     this.rulesNode = project ? this.ruleCard(project) : null;
     const reading = project && project.moment && project.moment.status === 'läuft' && project.moment.modus === 'voll' ? project.moment : null;
-    Dom.clear(this.box).append(...(project ? [this.setup(project, keys, tresor.allgemein), this.rulesNode, this.snapshot(project), this.order(project), reading ? this.intake(project, reading) : null].filter(Boolean) : [Dom.el('p', { class: 'hint', text: 'Noch kein Projekt. Links auf „+ Projekt“ tippen.' })]));
+    const cards = project ? [this.setup(project, keys, tresor.allgemein), this.rulesNode, this.snapshot(project), this.order(project), reading ? this.intake(project, reading) : null] : [Dom.el('p', { class: 'hint', text: 'Noch kein Projekt. Links auf „+ Projekt“ tippen.' })];
+    const shown = project ? project.kennung : '';
+    if (this.shown === shown) Dom.morph(this.box, cards);
+    else Dom.clear(this.box).append(...cards.filter(Boolean));
+    this.shown = shown;
+    this.rulesNode = project ? this.box.querySelector(':scope > .rules') : null;
     if (this.box.classList.contains('board--locked') !== Boolean(reading)) this.box.classList.toggle('board--locked', Boolean(reading));
     this.box.inert = Boolean(reading);
   }
