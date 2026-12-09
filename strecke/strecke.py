@@ -5206,10 +5206,11 @@ class Seite(Interface):
         fertig = min(auftrag.get("aktuell", 0), len(teile))
         jetzt = time.time()
         laufend = jetzt - beginn if beginn else 0
-        if fertig and auftrag.get("zeit") and beginn:
-            schnitt = max(60.0, (beginn - float(auftrag["zeit"])) / fertig)
-        elif fertig and auftrag.get("zeit"):
-            schnitt = max(60.0, (jetzt - float(auftrag["zeit"])) / (fertig + 0.5))
+        start = float(teile[0].get("beginn") or auftrag.get("zeit") or 0)
+        if fertig and start and beginn:
+            schnitt = max(60.0, (beginn - start) / fertig)
+        elif fertig and start:
+            schnitt = max(60.0, (jetzt - start) / (fertig + 0.5))
             laufend = schnitt / 2
         else:
             schnitt = None
@@ -5220,12 +5221,17 @@ class Seite(Interface):
         rest = max(60.0, schnitt * (len(teile) - fertig) - laufend)
         return {"fortschritt": fortschritt, "rest": f"ca. {self.uhr.dauer(rest)}", "fertig_um": self.uhr.text(jetzt + rest)}
 
+    def grob(self, sekunden):
+        if sekunden < 60:
+            return "weniger als 1 min"
+        return f"{int(sekunden // 60)} min" if sekunden < 7200 else self.uhr.dauer(sekunden)
+
     def jetzt_live(self, kennung, auftrag):
         if auftrag.get("status") not in ("baut", "veröffentlicht gerade") or not auftrag.get("teile"):
             return None
         teil = auftrag["teile"][min(auftrag.get("aktuell", 0), len(auftrag["teile"]) - 1)]
         beginn = float(teil.get("beginn") or 0)
-        sicht = {"seit": self.uhr.dauer(time.time() - beginn) if beginn else "", "modell": "", "art": "", "text": "",
+        sicht = {"seit": self.grob(time.time() - beginn) if beginn else "", "modell": "", "art": "", "text": "",
                  "vor": "", "teil": min(auftrag.get("aktuell", 0) + 1, len(auftrag["teile"])),
                  "teile": len(auftrag["teile"]), **self.schaetzung(auftrag, beginn)}
         if teil.get("status") != "in Arbeit":
@@ -5247,7 +5253,7 @@ class Seite(Interface):
                 if isinstance(letzter, dict) and letzter.get("art") in ("tut", "denkt", "start", "ende"):
                     sicht.update(modell=str(letzter.get("modell", "")), art=str(letzter.get("art", "")),
                                  text=str(letzter.get("text", ""))[:240],
-                                 vor=self.uhr.dauer(time.time() - float(letzter.get("zeit") or time.time())))
+                                 vor=self.grob(time.time() - float(letzter.get("zeit") or time.time())))
                     break
         except OSError as fehler:
             self.log(f"Live-Verlauf {kennung} nicht lesbar: {fehler}")

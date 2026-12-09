@@ -2311,8 +2311,8 @@ class TowerView extends View {
     const project = projekte.find((item) => item.kennung === this.selected) || projekte[0] || null;
     const keys = project ? (tresor.projekte.find((item) => item.kennung === project.kennung) || { schluessel: [] }).schluessel : [];
     const gesamt = this.data.gesamt;
-    const stamp = JSON.stringify([projekte.map((item) => [item.kennung, item.titel]), project, keys, tresor.allgemein, gesamt]);
-    if (stamp === this.drawn) return;
+    const stamp = JSON.stringify([projekte.map((item) => [item.kennung, item.titel]), project, keys, tresor.allgemein, gesamt], (key, value) => (key === 'live' ? undefined : value));
+    if (stamp === this.drawn && this.pulse(project)) return;
     const typing = document.activeElement;
     if ((typing instanceof HTMLInputElement || typing instanceof HTMLTextAreaElement) && this.shell.contains(typing)) {
       if (!typing.dataset.waiting) {
@@ -3321,6 +3321,15 @@ class TowerView extends View {
       ]),
       Dom.el('span', { class: 'setup__meta', text: `Sonnet · ${TowerView.money(result.kosten)}` })
     ]);
+  }
+
+  pulse(project) {
+    const state = project && project.auftrag ? project.auftrag.live : null;
+    const node = this.box.querySelector('.live');
+    if (!state && !node) return true;
+    if (!state || !node) return false;
+    Dom.adopt(node, this.progress(state));
+    return true;
   }
 
   progress(state) {
