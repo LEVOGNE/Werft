@@ -23132,7 +23132,8 @@ mod tests {
 
             use super::super::{Kiattrappe, Netzattrappe, ordner};
             use crate::{
-                Ausgabe, Befehl, Briefkasten, Fehlschlag, Foundation, JsonLeser, JsonSchreiber, JsonWert, KiHilfe, Kiorte, Lauf, LaufBefehl, Melder, Part, Prozess, Tagebuch, Tier, Uhr, Werft,
+                Ausgabe, Befehl, Briefkasten, Fehlschlag, Foundation, JsonLeser, JsonSchreiber, JsonWert, KiHilfe, Kiorte, Lauf, LaufBefehl, Melder, Part, Prozess, Roadmap, Tagebuch, Tier, Uhr,
+                Warteschlange, Werft,
             };
 
             const JETZT: f64 = 1_796_807_730.5;
@@ -23288,6 +23289,129 @@ mod tests {
                 a.lauf.auftrag_verwerfen(&json("{\"projekt\": \"chat\"}"));
                 assert_eq!(lesen(&a, "srv/pruef/strecke/zustand.json"), GOLD_VERWORFEN);
                 assert_eq!(tagebuch(&a), GOLD_TAGEBUCH);
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            const PY_ZUSTAND: &[u8] = include_bytes!("../tests/beispiele/ki-auftrag/auftrag-zustand.json");
+            const PY_SCHLANGE: &[u8] = include_bytes!("../tests/beispiele/ki-auftrag/auftrag-warteschlange.json");
+            const PY_REGELN: &[u8] = include_bytes!("../tests/beispiele/ki-auftrag/regeln-vorschlag.json");
+            const PY_VERLAUF: &[u8] = include_bytes!("../tests/beispiele/ki-auftrag/verlauf.jsonl");
+            const PY_ROADMAP: &[u8] = include_bytes!("../tests/beispiele/ki-moment/roadmap.json");
+            const PY_ROADMAP_MD: &[u8] = include_bytes!("../tests/beispiele/ki-moment/roadmap.md");
+
+            fn gelesen(roh: &[u8]) -> JsonWert {
+                JsonLeser::lesen(roh).expect("Beispiel lesbar")
+            }
+
+            #[test]
+            fn python_beispiele_ueberstehen_leser_und_schreiber_byte_fuer_byte() {
+                for (name, roh, schreiber) in [
+                    ("auftrag-zustand", PY_ZUSTAND, JsonSchreiber::DATEI),
+                    ("auftrag-warteschlange", PY_SCHLANGE, JsonSchreiber::DATEI),
+                    ("regeln-vorschlag", PY_REGELN, JsonSchreiber::DATEI),
+                    ("roadmap", PY_ROADMAP, JsonSchreiber::ZEILE),
+                ] {
+                    assert_eq!(schreiber.text(&gelesen(roh)).as_bytes(), roh, "{name}");
+                }
+                let mut neu = String::new();
+                for zeile in PY_VERLAUF.split_inclusive(|&byte| byte == b'\n') {
+                    neu.push_str(&JsonSchreiber::ZEILE.text(&gelesen(zeile.strip_suffix(b"\n").expect("Zeilenende"))));
+                    neu.push('\n');
+                }
+                assert_eq!(neu.as_bytes(), PY_VERLAUF, "Verlauf");
+                let anders = String::from_utf8_lossy(PY_ZUSTAND).replacen("\"versuche\": 2", "\"versuche\": 3", 1);
+                assert_ne!(JsonSchreiber::DATEI.text(&gelesen(anders.as_bytes())).as_bytes(), PY_ZUSTAND, "Gegenprobe: eine Änderung bleibt nicht unbemerkt");
+            }
+
+            #[test]
+            fn lauf_schreibt_auftrag_schlange_regeln_verlauf_und_roadmap_wie_python() {
+                let mut a = aufbau("lauf-python", &[], &String::from_utf8_lossy(PY_ZUSTAND));
+                let zustand_vorher = lesen(&a, "srv/pruef/strecke/zustand.json");
+                let eintrag = zustand(&a, "chat");
+                a.lauf.speichern("chat", eintrag);
+                assert_eq!(lesen(&a, "srv/pruef/strecke/zustand.json").as_bytes(), PY_ZUSTAND);
+                assert_eq!(zustand_vorher.as_bytes(), PY_ZUSTAND);
+
+                let schlange = Warteschlange::oeffnen(&a.wurzel.join("srv/pruef/strecke/warteschlange.json"));
+                for brief in gelesen(PY_SCHLANGE).feld("chat").map_or(Vec::new(), |liste| Warteschlange::liste(Some(liste))) {
+                    schlange.anhaengen("chat", brief).expect("anhängen");
+                }
+                assert_eq!(lesen(&a, "srv/pruef/strecke/warteschlange.json").as_bytes(), PY_SCHLANGE);
+                assert_eq!(schlange.nehmen("chat").expect("nehmen").map(|brief| feld(&brief, "id")), Some("\"zz99\"".to_owned()));
+
+                let mut vorschlag = gelesen(PY_REGELN);
+                if let JsonWert::Tafel(paare) = &mut vorschlag {
+                    paare.retain(|(name, _)| name != "zeit");
+                }
+                a.lauf.regeln_merken("chat", vorschlag).expect("Vorschlag ablegen");
+                assert_eq!(lesen(&a, "srv/pruef/strecke/regeln/chat.json").as_bytes(), PY_REGELN);
+
+                let verlauf = a.wurzel.join("srv/pruef/strecke/verlauf.jsonl");
+                for zeile in PY_VERLAUF.split(|&byte| byte == b'\n').filter(|zeile| !zeile.is_empty()) {
+                    JsonSchreiber::anhaengen(&verlauf, &gelesen(zeile)).expect("anhängen");
+                }
+                assert_eq!(fs::read(&verlauf).expect("Verlauf"), PY_VERLAUF);
+                let tagebuch = Tagebuch { ziel: None, quellen: vec![verlauf] };
+                assert_eq!(tagebuch.lesen(10, Some(&["du", "antwort", "neu"])).len(), 3);
+                assert_eq!(tagebuch.lesen(10, Some(&["antwort"])).len(), 1);
+
+                let roadmap = Roadmap { ordner: a.wurzel.join("srv/pruef/strecke/roadmap") };
+                roadmap.merken("chat", &gelesen(PY_ROADMAP)).expect("Roadmap");
+                assert_eq!(lesen(&a, "srv/pruef/strecke/roadmap/chat.json").as_bytes(), PY_ROADMAP);
+                assert_eq!(lesen(&a, "srv/pruef/strecke/roadmap/chat.md").as_bytes(), PY_ROADMAP_MD);
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn auftrag_ueber_teile_bis_zur_rueckmeldung_der_freigabe() {
+                let plan = "Plan:\n{\"teile\": [\"Erster Teil\", \"Zweiter Teil\"], \"weggelassen\": [\"Später\"]}";
+                let eins = "Fertig.\nTITEL: Erster Teil\nERGEBNIS: GRÜN";
+                let zwei = "Fertig.\nTITEL: Zweiter Teil\nERGEBNIS: GRÜN";
+                let aufnahme = ("keine Aufnahme", 0.0);
+                let antworten = [(EINSCHAETZUNG, 0.1), (plan, 0.2), (eins, 0.3), ("Punkte:\n- Eins.", 0.0), aufnahme, aufnahme, (zwei, 0.3), ("Punkte:\n- Zwei.", 0.0), aufnahme, aufnahme];
+                let mut a = aufbau("lauf-kette", &antworten, "{\"rep\": {\"code\": 0}}");
+                nur_rep(&a, "1000");
+                a.git.setzen(&["diff", "--cached", "--binary", "HEAD"], "diff --git a/x b/x\n+neu\n");
+                pruefung(&a, &[(0, "grün"), (0, "grün")]);
+                einwerfen(&a, 1, "{\"art\": \"bauen\", \"projekt\": \"rep\", \"text\": \"Baue eine Suche für das Repo bitte\"}");
+                a.lauf.wuensche(false);
+                assert!(feld(&zustand(&a, "rep"), "auftrag").contains("\"status\": \"eingeschätzt\""));
+                einwerfen(&a, 2, "{\"art\": \"auftrag-bauen\", \"projekt\": \"rep\"}");
+                a.lauf.wuensche(false);
+                assert!(feld(&zustand(&a, "rep"), "auftrag").contains("\"status\": \"neu\""));
+                let projekt = a.lauf.projekt("rep");
+                a.lauf.bauen(&projekt);
+                let erster = feld(&zustand(&a, "rep"), "auftrag");
+                assert!(erster.contains("\"status\": \"veröffentlicht gerade\"") && erster.contains("\"weggelassen\": [\"Später\"]") && erster.contains("\"aktuell\": 0"), "{erster}");
+                assert_eq!(vorschlaege(&a).len(), 1, "Teil 1 geht als Vorschlag an die Freigabe");
+                a.lauf.melden(&json("{\"projekt\": \"rep\", \"auftrag\": \"fremd\", \"ok\": true, \"version\": \"0.2.0\"}"));
+                assert!(feld(&zustand(&a, "rep"), "auftrag").contains("\"aktuell\": 0"), "Gegenprobe: fremde Auftragsnummer ändert nichts");
+                let id = feld(&json(&erster), "id").trim_matches('"').to_owned();
+                a.lauf.melden(&json(&format!("{{\"projekt\": \"rep\", \"auftrag\": \"{id}\", \"ok\": true, \"version\": \"0.2.0\"}}")));
+                let zweiter = feld(&zustand(&a, "rep"), "auftrag");
+                assert!(zweiter.contains("\"aktuell\": 1") && zweiter.contains("\"version\": \"0.2.0\"") && zweiter.contains("\"status\": \"baut\""), "{zweiter}");
+                a.lauf.bauen(&projekt);
+                assert_eq!(vorschlaege(&a).len(), 2, "Teil 2 geht als zweiter Vorschlag an die Freigabe");
+                a.lauf.melden(&json(&format!("{{\"projekt\": \"rep\", \"auftrag\": \"{id}\", \"ok\": true, \"version\": \"0.3.0\"}}")));
+                a.lauf.bauen(&projekt);
+                let eintrag = zustand(&a, "rep");
+                let ende = feld(&eintrag, "erledigt");
+                assert_eq!(feld(&eintrag, "auftrag"), "fehlt");
+                assert!(ende.contains("\"status\": \"fertig\"") && ende.contains("\"aktuell\": 2") && ende.contains("\"version\": \"0.3.0\""), "{ende}");
+                let fragen = a.lauf.ki.ki.fragen();
+                let modelle: Vec<&str> = fragen.iter().map(|frage| frage.0.as_str()).collect();
+                assert_eq!(
+                    modelle,
+                    ["sonnet", "opus", "haiku", "haiku", "sonnet", "sonnet", "haiku", "haiku", "sonnet", "haiku"],
+                    "Einschätzung, Plan, je Teil Bauen und Chronik, nach jeder Rückmeldung die Momentaufnahme, am Ende die Roadmap"
+                );
+                assert!(fragen.iter().all(|frage| frage.3 == SCHLUESSEL), "jeder Aufruf mit dem Schlüssel aus dem Tresor");
+                let protokoll = tagebuch(&a);
+                for stelle in ["geplant: 2 Teile", "Teil 1 ist grün und wird veröffentlicht", "Teil 1 veröffentlicht als 0.2.0", "Teil 2 veröffentlicht als 0.3.0"] {
+                    assert!(protokoll.contains(stelle), "{stelle}: {protokoll}");
+                }
+                assert!(a.lauf.melder.anfrage.gesuche().is_empty(), "ein glatter Durchlauf ist keine Eilmeldung");
+                assert!(!protokoll.contains(SCHLUESSEL));
                 fs::remove_dir_all(&a.wurzel).expect("aufräumen");
             }
 

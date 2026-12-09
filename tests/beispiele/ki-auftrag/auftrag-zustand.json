@@ -1,0 +1,80 @@
+{
+ "chat": {
+  "auftrag": {
+   "id": "eca2960265",
+   "text": "Baue eine Suche für den Chat – schnell & sauber",
+   "zeit": 1796807730.5,
+   "status": "baut",
+   "teile": [
+    {
+     "text": "Suchfeld mit Treffern",
+     "status": "fertig",
+     "versuche": 1,
+     "bericht": "chat-20261208-101500",
+     "titel": "Suchfeld mit Treffer",
+     "gesendet": 1796807800.25,
+     "version": "0.4.1"
+    },
+    {
+     "text": "Treffer hervorheben",
+     "status": "wird veröffentlicht",
+     "versuche": 2,
+     "bericht": "chat-20261209-080000",
+     "titel": "Treffer hervorheben",
+     "gesendet": 1796808000.0
+    },
+    {
+     "text": "Tests für die Suche",
+     "status": "offen",
+     "versuche": 0,
+     "bericht": "",
+     "titel": "Tests für die Suche"
+    }
+   ],
+   "aktuell": 1,
+   "weggelassen": [
+    "Verlauf der Suche"
+   ],
+   "grund": "",
+   "ziel": {
+    "name": "Suche",
+    "abschnitt": 2,
+    "von": 5,
+    "titel": "Teil zwei"
+   },
+   "einschaetzung": {
+    "vorhanden": "nein",
+    "aufwand": "mittel",
+    "empfehlung": "bauen",
+    "titel": "Suche",
+    "wo": "",
+    "nutzen": "Finden.",
+    "risiko": "Gering.",
+    "grund": "Nützlich.",
+    "besser": "",
+    "konflikte": [
+     {
+      "regel": "Immer **testen**.",
+      "warum": "x",
+      "neu": "Meistens testen."
+     }
+    ],
+    "status": "fertig",
+    "kosten": 0.123
+   }
+  },
+  "erledigt": [
+   {
+    "id": "aa11bb22cc",
+    "text": "Alter Auftrag",
+    "zeit": 1796000000.0,
+    "status": "veröffentlicht",
+    "teile": [],
+    "weggelassen": [],
+    "grund": "",
+    "version": "0.4.0",
+    "ende": 1796100000.125
+   }
+  ]
+ }
+}

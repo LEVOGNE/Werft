@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.25 (2026-12-09)
+
+- Die KI-Auftragsdateien (Auftrag, Warteschlange, Regel-Vorschlag, Verlauf) liegen jetzt als Beispiele bei und entsprechen dem aktuellen Python-Format.
+- Der Ablauf von Auftrag über Einschätzung und Plan bis zum Bau ist durchgehend beschrieben: Jeder Teil geht zur Freigabe, und der Auftrag gilt als erledigt, sobald alle Teile freigegeben sind.
+- Die Projektbeschreibung nennt jetzt auch den Befehl `werft nacharbeit`.
+
 ## 0.1.24 (2026-12-09)
 
 - Neu: `werft lauf` führt Prüfen, Reparatur, Bauen und Nacharbeit in einem Durchgang aus, und `werft nacharbeit` startet die Nacharbeit gesondert.
