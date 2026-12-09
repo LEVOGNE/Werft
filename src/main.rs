@@ -14374,6 +14374,217 @@ impl LaufBefehl {
 
 parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, ConsoleBefehl, StartpaketBefehl, VorschauBefehl, FreigabeBefehl, AktualisierungBefehl, LaufBefehl);
 
+struct Seite {
+    wurzel: PathBuf,
+    zertifikate: PathBuf,
+}
+
+impl Part for Seite {
+    type Level = Tier<5>;
+    const NAME: &'static str = "Seite";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Der Seitenordner ist ein Ordner", holds: |seite| seite.wurzel.is_dir() },
+        Rule { text: "Der Seitenordner enthält index.html", holds: |seite| seite.wurzel.join(Seite::START).is_file() },
+    ];
+}
+
+impl Interface for Seite {}
+
+type Teile = (StatusCode, &'static str, Vec<u8>, &'static str);
+
+impl Seite {
+    const JSON: &'static str = "application/json; charset=utf-8";
+    const HTML: &'static str = "text/html; charset=utf-8";
+    const START: &'static str = "index.html";
+    const DATEI_CACHE: &'static str = "no-cache";
+    const API_CACHE: &'static str = "no-store";
+    const DATEIEN: &'static [(&'static str, &'static str, &'static str)] = &[
+        ("/app.js", "app.js", "text/javascript; charset=utf-8"),
+        ("/styles.css", "styles.css", "text/css; charset=utf-8"),
+        ("/favicon.svg", "favicon.svg", "image/svg+xml"),
+        ("/sprache/rust.svg", "sprache/rust.svg", "image/svg+xml"),
+        ("/sprache/python.svg", "sprache/python.svg", "image/svg+xml"),
+        ("/favicon.ico", "icons/favicon.ico", "image/x-icon"),
+        ("/icons/apple-touch-icon.png", "icons/apple-touch-icon.png", "image/png"),
+        ("/icons/android-chrome-192x192.png", "icons/android-chrome-192x192.png", "image/png"),
+        ("/icons/android-chrome-512x512.png", "icons/android-chrome-512x512.png", "image/png"),
+        ("/icons/maskable-icon-512x512.png", "icons/maskable-icon-512x512.png", "image/png"),
+        ("/manifest.webmanifest", "manifest.webmanifest", "application/manifest+json"),
+    ];
+    const ZERTIFIKATE: &'static [(&'static str, &'static str, &'static str)] = &[("/tower-ca.crt", "ca.crt", "application/x-x509-ca-cert")];
+    const UNBEKANNT: &'static str = "Unbekannte Anfrage.";
+    const NICHT_LESBAR: &'static str = "Die Daten konnten nicht gelesen werden. Details im Protokoll.";
+    const NICHT_ANGESCHLOSSEN: &'static str = "Diese Anfrage wird von der Rust-Seite noch nicht beantwortet.";
+
+    fn neu(wurzel: PathBuf, zertifikate: PathBuf) -> Self {
+        Self { wurzel, zertifikate }
+    }
+
+    fn fehler(code: &str, text: &str) -> Vec<u8> {
+        let innen = JsonWert::Tafel(vec![("code".into(), JsonWert::Text(code.into())), ("message".into(), JsonWert::Text(text.into()))]);
+        JsonSchreiber::ZEILE.text(&JsonWert::Tafel(vec![("error".into(), innen)])).into_bytes()
+    }
+
+    fn fehlerteile(status: StatusCode, code: &str, text: &str) -> Teile {
+        (status, Self::JSON, Self::fehler(code, text), Self::API_CACHE)
+    }
+
+    fn quelle(&self, pfad: &str) -> Option<(PathBuf, &'static str)> {
+        let finden = |tafel: &'static [(&'static str, &'static str, &'static str)], ordner: &Path| tafel.iter().find(|(url, _, _)| *url == pfad).map(|(_, datei, typ)| (ordner.join(datei), *typ));
+        finden(Self::DATEIEN, &self.wurzel).or_else(|| finden(Self::ZERTIFIKATE, &self.zertifikate))
+    }
+
+    async fn lesen(&self, pfad: &str, datei: PathBuf, typ: &'static str) -> Teile {
+        let gelesen = tokio::task::spawn_blocking(move || fs::read(datei)).await.map_err(|fehler| fehler.to_string()).and_then(|gelesen| gelesen.map_err(|fehler| fehler.to_string()));
+        match gelesen {
+            Ok(inhalt) => (StatusCode::OK, typ, inhalt, Self::DATEI_CACHE),
+            Err(fehler) => {
+                Self::log("fehler", &[("wo", pfad), ("ergebnis", &fehler)]);
+                Self::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Self::NICHT_LESBAR)
+            }
+        }
+    }
+
+    fn bereinigt(pfad: &str) -> &str {
+        if pfad.starts_with("//") { &pfad[pfad.len() - pfad.trim_start_matches('/').len() - 1..] } else { pfad }
+    }
+
+    async fn ausliefern(&self, methode: &Method, pfad: &str) -> Teile {
+        if !matches!(*methode, Method::GET | Method::HEAD) {
+            return Self::fehlerteile(StatusCode::NOT_IMPLEMENTED, "not_implemented", Self::NICHT_ANGESCHLOSSEN);
+        }
+        let pfad = Self::bereinigt(pfad);
+        if let Some((datei, typ)) = self.quelle(pfad) {
+            return self.lesen(pfad, datei, typ).await;
+        }
+        if pfad.starts_with("/api/") {
+            return Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT);
+        }
+        self.lesen(pfad, self.wurzel.join(Self::START), Self::HTML).await
+    }
+}
+
+struct Seitenanfrage;
+
+impl Seitenanfrage {
+    const SERVER: &'static str = "tower";
+    const KOPF: &'static [(&'static str, &'static str)] = &[
+        (
+            "content-security-policy",
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+        ("strict-transport-security", "max-age=31536000"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("x-frame-options", "DENY"),
+        ("x-robots-tag", "noindex, nofollow"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
+    ];
+
+    fn senden(methode: &Method, (status, typ, inhalt, cache): Teile) -> Response {
+        let laenge = inhalt.len();
+        let mut antwort = Response::new(if *methode == Method::HEAD { Body::empty() } else { Body::from(inhalt) });
+        *antwort.status_mut() = status;
+        let kopf = antwort.headers_mut();
+        kopf.insert(header::CONTENT_TYPE, HeaderValue::from_static(typ));
+        kopf.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        kopf.insert(header::CONTENT_LENGTH, HeaderValue::from(laenge));
+        antwort
+    }
+
+    fn abgestuerzt(_: Box<dyn Any + Send + 'static>) -> Response {
+        Self::senden(&Method::GET, Seite::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Seite::NICHT_LESBAR))
+    }
+
+    fn adresse(request: &Request) -> String {
+        request.extensions().get::<ConnectInfo<SocketAddr>>().map_or_else(|| Log::LEER.to_string(), |verbindung| verbindung.0.ip().to_string())
+    }
+
+    async fn anwenden(request: Request, next: Next) -> Response {
+        let beginn = Instant::now();
+        let adresse = Self::adresse(&request);
+        let methode = request.method().clone();
+        let pfad = request.uri().path().to_string();
+        let mut antwort = next.run(request).await;
+        let kopf = antwort.headers_mut();
+        for (name, wert) in Self::KOPF {
+            kopf.insert(HeaderName::from_static(name), HeaderValue::from_static(wert));
+        }
+        kopf.insert(header::SERVER, HeaderValue::from_static(Self::SERVER));
+        Self::log(methode.as_str(), &[("wo", &pfad), ("dauer", &format!("{:.1} ms", beginn.elapsed().as_secs_f64() * 1000.0)), ("ergebnis", antwort.status().as_str()), ("adresse", &adresse)]);
+        antwort
+    }
+}
+
+struct Bedienung;
+
+impl Bedienung {
+    fn router(seite: Seite) -> Router {
+        Self::umhuellen(Router::new().fallback(Self::bedienen).with_state(Arc::new(seite)))
+    }
+
+    fn umhuellen(router: Router) -> Router {
+        router.layer(CatchPanicLayer::custom(Seitenanfrage::abgestuerzt)).layer(middleware::from_fn(Seitenanfrage::anwenden))
+    }
+
+    async fn bedienen(State(seite): State<Arc<Seite>>, request: Request) -> Response {
+        let teile = seite.ausliefern(request.method(), request.uri().path()).await;
+        Seitenanfrage::senden(request.method(), teile)
+    }
+
+    async fn starten(adresse: &str, seite: Seite) -> Result<(), String> {
+        let gebrochen = seite.broken();
+        if !gebrochen.is_empty() {
+            return Err(format!("Seite ungültig: {}.", gebrochen.join("; ")));
+        }
+        let listener = tokio::net::TcpListener::bind(adresse).await.map_err(|fehler| format!("Adresse nicht verfügbar ({adresse}): {fehler}"))?;
+        Self::log("start", &[("wo", adresse), ("ergebnis", "Seite lauscht")]);
+        Self::dienen(listener, Self::router(seite), Self::abschalten()).await
+    }
+
+    async fn dienen(listener: tokio::net::TcpListener, router: Router, ende: impl std::future::Future<Output = ()> + Send + 'static) -> Result<(), String> {
+        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(ende).await.map_err(|fehler| format!("Server beendet mit Fehler: {fehler}"))
+    }
+
+    async fn abschalten() {
+        let terminate = async {
+            match signal(SignalKind::terminate()) {
+                Ok(mut stream) => {
+                    stream.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate => {}
+        }
+    }
+}
+
+struct SeiteBefehl;
+
+impl SeiteBefehl {
+    const USAGE: &'static str = "Aufruf: werft seite";
+    const ADRESSE: &'static str = "0.0.0.0";
+
+    fn run(args: &[String], _: &mut dyn io::Write) -> Result<i32, String> {
+        if !args.is_empty() {
+            return Err(Self::USAGE.into());
+        }
+        let ort = Ort::umgebung()?;
+        let seite = Seite::neu(ort.seite(), PathBuf::from(Ort::TLS));
+        let adresse = format!("{}:{}", Self::ADRESSE, ort.port());
+        let laufzeit = tokio::runtime::Handle::try_current().map_err(|fehler| format!("Keine Laufzeit: {fehler}"))?;
+        tokio::task::block_in_place(|| laufzeit.block_on(Bedienung::starten(&adresse, seite)))?;
+        Ok(0)
+    }
+}
+
+parts!(Interface = 5: Seitenanfrage, Bedienung, SeiteBefehl);
+
 struct Server;
 
 impl Server {
@@ -14396,26 +14607,11 @@ impl Server {
         let address = format!("{}:{}", settings.host, settings.port);
         let listener = tokio::net::TcpListener::bind(&address).await.map_err(|e| format!("Adresse nicht verfügbar ({address}): {e}"))?;
         println!("Server läuft: http://{address}");
-        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(Self::shutdown()).await.map_err(|e| format!("Server beendet mit Fehler: {e}"))
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(Bedienung::abschalten()).await.map_err(|e| format!("Server beendet mit Fehler: {e}"))
     }
 
     fn crashed(_: Box<dyn Any + Send + 'static>) -> Response {
         Problem::internal().into_response()
-    }
-
-    async fn shutdown() {
-        let terminate = async {
-            match signal(SignalKind::terminate()) {
-                Ok(mut stream) => {
-                    stream.recv().await;
-                }
-                Err(_) => std::future::pending::<()>().await,
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate => {}
-        }
     }
 }
 
@@ -14453,6 +14649,7 @@ impl Werft {
         ("werft.vorschau", VorschauBefehl::alle),
         ("werft.zeigen", VorschauBefehl::zeigen),
         ("werft.freigabe", FreigabeBefehl::run),
+        ("werft.seite", SeiteBefehl::run),
         ("werft.lauf", LaufBefehl::lauf),
         ("werft.nacharbeit", LaufBefehl::nacharbeit),
         ("werft.aktualisieren", AktualisierungBefehl::aktualisieren),
@@ -18486,6 +18683,341 @@ mod tests {
                 }
                 assert!(alles(&ziel).is_empty());
             }
+        }
+    }
+
+    mod server {
+        use std::{
+            fs,
+            io::{Read, Write},
+            net::{SocketAddr, TcpStream},
+            path::{Path, PathBuf},
+        };
+
+        use axum::{
+            Router,
+            body::Body,
+            extract::ConnectInfo,
+            http::{HeaderMap, Method, Request, StatusCode},
+            routing::get,
+        };
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        use crate::{Bedienung, Part, Seite, SeiteBefehl, Seitenanfrage, Werft};
+
+        const UNBEKANNT: &str = r#"{"error": {"code": "not_found", "message": "Unbekannte Anfrage."}}"#;
+        const NICHT_LESBAR: &str = r#"{"error": {"code": "server", "message": "Die Daten konnten nicht gelesen werden. Details im Protokoll."}}"#;
+
+        fn inhalt(url: &str) -> Vec<u8> {
+            format!("Inhalt von {url} mit Umlaut ä").into_bytes()
+        }
+
+        fn aufbauen(name: &str) -> (PathBuf, PathBuf) {
+            let wurzel = crate::tests::ordner(name);
+            let zertifikate = wurzel.join("tls");
+            fs::create_dir_all(&zertifikate).expect("TLS");
+            let seite = wurzel.join("seite");
+            for (url, datei, _) in Seite::DATEIEN {
+                let ziel = seite.join(datei);
+                fs::create_dir_all(ziel.parent().expect("Ordner")).expect("Unterordner");
+                fs::write(ziel, inhalt(url)).expect("Datei");
+            }
+            fs::write(seite.join("index.html"), inhalt("index")).expect("Index");
+            fs::write(zertifikate.join("ca.crt"), inhalt("/tower-ca.crt")).expect("Zertifikat");
+            (seite, zertifikate)
+        }
+
+        fn router(name: &str) -> (Router, PathBuf, PathBuf) {
+            let (seite, zertifikate) = aufbauen(name);
+            (Bedienung::router(Seite::neu(seite.clone(), zertifikate.clone())), seite, zertifikate)
+        }
+
+        async fn holen(router: &Router, methode: Method, pfad: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+            let antwort = router.clone().oneshot(Request::builder().method(methode).uri(pfad).body(Body::empty()).expect("Anfrage")).await.expect("Antwort");
+            let (kopf, koerper) = antwort.into_parts();
+            (kopf.status, kopf.headers, koerper.collect().await.expect("Körper").to_bytes().to_vec())
+        }
+
+        fn wert<'a>(kopf: &'a HeaderMap, name: &str) -> &'a str {
+            kopf.get(name).and_then(|wert| wert.to_str().ok()).unwrap_or_else(|| panic!("Kopf {name} fehlt"))
+        }
+
+        fn sicherheitskoepfe(kopf: &HeaderMap) {
+            for (name, soll) in Seitenanfrage::KOPF {
+                assert_eq!(wert(kopf, name), *soll, "{name}");
+            }
+            assert_eq!(wert(kopf, "server"), "tower");
+        }
+
+        #[tokio::test]
+        async fn dateien_kommen_mit_typ_inhalt_und_koepfen() {
+            let (router, _, _) = router("server-dateien");
+            let tafel = Seite::DATEIEN.iter().chain(Seite::ZERTIFIKATE);
+            let mut zahl = 0;
+            for (url, _, typ) in tafel {
+                let (status, kopf, koerper) = holen(&router, Method::GET, url).await;
+                assert_eq!(status, StatusCode::OK, "{url}");
+                assert_eq!(koerper, inhalt(url), "{url}");
+                assert_eq!(wert(&kopf, "content-type"), *typ, "{url}");
+                assert_eq!(wert(&kopf, "cache-control"), "no-cache", "{url}");
+                assert_eq!(wert(&kopf, "content-length"), koerper.len().to_string(), "{url}");
+                sicherheitskoepfe(&kopf);
+                zahl += 1;
+            }
+            assert_eq!(zahl, 12);
+            let (_, _, mit_frage) = holen(&router, Method::GET, "/app.js?v=3").await;
+            assert_eq!(mit_frage, inhalt("/app.js"));
+        }
+
+        #[tokio::test]
+        async fn typen_wie_in_python() {
+            let python = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("strecke/strecke.py")).expect("strecke.py");
+            for (url, datei, typ) in Seite::DATEIEN {
+                assert!(python.contains(&format!("\"{url}\": (\"{datei}\", \"{typ}\")")), "{url} weicht von strecke.py ab");
+            }
+            let (url, _, typ) = Seite::ZERTIFIKATE[0];
+            assert!(python.contains(&format!("\"{url}\": (str(Ort.TLS / \"ca.crt\"), \"{typ}\")")));
+            for (name, wert) in Seitenanfrage::KOPF {
+                let alt = name.split('-').map(|teil| format!("{}{}", teil[..1].to_uppercase(), &teil[1..])).collect::<Vec<_>>().join("-");
+                if *name == "content-security-policy" {
+                    assert!(python.contains(&format!("\"{alt}\": \"default-src 'none'; ")));
+                    for regel in wert.split("; ") {
+                        assert!(python.contains(regel), "{regel} weicht von strecke.py ab");
+                    }
+                } else {
+                    assert!(python.contains(&format!("\"{alt}\": \"{wert}\"")), "{name} weicht von strecke.py ab");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn rueckfall_liefert_index_fuer_jeden_anderen_pfad() {
+            let (router, _, _) = router("server-rueckfall");
+            for pfad in ["/", "/kunden/42", "/kunden/42?x=1", "/api", "/app.js/", "/index.html", "/fehlt.css", "/api?x=1"] {
+                let (status, kopf, koerper) = holen(&router, Method::GET, pfad).await;
+                assert_eq!(status, StatusCode::OK, "{pfad}");
+                assert_eq!(koerper, inhalt("index"), "{pfad}");
+                assert_eq!(wert(&kopf, "content-type"), "text/html; charset=utf-8", "{pfad}");
+                assert_eq!(wert(&kopf, "cache-control"), "no-cache", "{pfad}");
+                sicherheitskoepfe(&kopf);
+            }
+        }
+
+        #[tokio::test]
+        async fn fuehrende_schraegstriche_werden_wie_in_python_zusammengezogen() {
+            let (router, _, _) = router("server-schraegstriche");
+            for (pfad, status, soll) in [
+                ("//app.js", StatusCode::OK, inhalt("/app.js")),
+                ("////app.js?v=1", StatusCode::OK, inhalt("/app.js")),
+                ("//api/x", StatusCode::NOT_FOUND, UNBEKANNT.as_bytes().to_vec()),
+                ("//", StatusCode::OK, inhalt("index")),
+            ] {
+                let (gefunden, _, koerper) = holen(&router, Method::GET, pfad).await;
+                assert_eq!((gefunden, koerper), (status, soll), "{pfad}");
+            }
+            assert_eq!(Seite::bereinigt("/a//b"), "/a//b");
+            assert_eq!(Seite::bereinigt("///"), "/");
+            assert_eq!(Seite::bereinigt("/"), "/");
+        }
+
+        #[tokio::test]
+        async fn unbekannte_api_antwortet_404_im_fehlerformat() {
+            let (router, _, _) = router("server-api");
+            for pfad in ["/api/gibtsnicht", "/api/", "/api/status/x", "/api/live/x?a=b"] {
+                let (status, kopf, koerper) = holen(&router, Method::GET, pfad).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{pfad}");
+                assert_eq!(String::from_utf8(koerper).expect("UTF-8"), UNBEKANNT, "{pfad}");
+                assert_eq!(wert(&kopf, "content-type"), "application/json; charset=utf-8");
+                assert_eq!(wert(&kopf, "cache-control"), "no-store");
+                assert_eq!(wert(&kopf, "content-length"), UNBEKANNT.len().to_string());
+                sicherheitskoepfe(&kopf);
+            }
+        }
+
+        #[tokio::test]
+        async fn head_hat_die_koepfe_von_get_ohne_inhalt() {
+            let (router, _, _) = router("server-head");
+            for pfad in ["/app.js", "/", "/kunden/1", "/api/x", "/tower-ca.crt", "/favicon.ico"] {
+                let (status, kopf, koerper) = holen(&router, Method::GET, pfad).await;
+                let (status_kopf, kopf_kopf, leer) = holen(&router, Method::HEAD, pfad).await;
+                assert_eq!(status_kopf, status, "{pfad}");
+                assert!(leer.is_empty(), "{pfad}");
+                assert_eq!(wert(&kopf_kopf, "content-length"), koerper.len().to_string(), "{pfad}");
+                for name in ["content-type", "cache-control", "content-length"] {
+                    assert_eq!(wert(&kopf_kopf, name), wert(&kopf, name), "{pfad} {name}");
+                }
+                sicherheitskoepfe(&kopf_kopf);
+            }
+        }
+
+        #[tokio::test]
+        async fn nicht_lesbare_datei_gibt_500_im_fehlerformat_mit_gegenprobe() {
+            let (router, seite, zertifikate) = router("server-fehlt");
+            fs::remove_file(seite.join("app.js")).expect("löschen");
+            fs::remove_file(zertifikate.join("ca.crt")).expect("löschen");
+            fs::remove_file(seite.join("index.html")).expect("löschen");
+            for pfad in ["/app.js", "/tower-ca.crt", "/", "/irgendwo"] {
+                let (status, kopf, koerper) = holen(&router, Method::GET, pfad).await;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{pfad}");
+                assert_eq!(String::from_utf8(koerper).expect("UTF-8"), NICHT_LESBAR, "{pfad}");
+                assert_eq!(wert(&kopf, "cache-control"), "no-store");
+                assert_eq!(wert(&kopf, "content-type"), "application/json; charset=utf-8");
+                sicherheitskoepfe(&kopf);
+            }
+            let (status, _, _) = holen(&router, Method::GET, "/styles.css").await;
+            assert_eq!(status, StatusCode::OK);
+            fs::write(seite.join("app.js"), "neu").expect("schreiben");
+            let (status, _, koerper) = holen(&router, Method::GET, "/app.js").await;
+            assert_eq!((status, koerper), (StatusCode::OK, b"neu".to_vec()));
+        }
+
+        #[tokio::test]
+        async fn absturz_gibt_500_im_fehlerformat_und_der_server_lebt_weiter() {
+            let router = Bedienung::umhuellen(Router::new().route("/boese", get(|| async { panic!("Absicht im Test") })).route("/gut", get(|| async { "ok" })));
+            let (status, kopf, koerper) = holen(&router, Method::GET, "/boese").await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(String::from_utf8(koerper).expect("UTF-8"), NICHT_LESBAR);
+            assert_eq!(wert(&kopf, "content-type"), "application/json; charset=utf-8");
+            assert_eq!(wert(&kopf, "cache-control"), "no-store");
+            sicherheitskoepfe(&kopf);
+            let (status, kopf, koerper) = holen(&router, Method::GET, "/gut").await;
+            assert_eq!((status, koerper), (StatusCode::OK, b"ok".to_vec()));
+            sicherheitskoepfe(&kopf);
+        }
+
+        #[tokio::test]
+        async fn andere_methoden_werden_nicht_ausgeliefert() {
+            let (router, _, _) = router("server-methoden");
+            for methode in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH, Method::OPTIONS] {
+                let (status, kopf, koerper) = holen(&router, methode.clone(), "/app.js").await;
+                assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{methode}");
+                assert!(String::from_utf8_lossy(&koerper).contains(r#""code": "not_implemented""#), "{methode}");
+                assert_eq!(wert(&kopf, "cache-control"), "no-store");
+                sicherheitskoepfe(&kopf);
+            }
+        }
+
+        #[test]
+        fn seite_hat_zwei_regeln_je_einmal_gebrochen_und_erfuellt() {
+            let (seite, zertifikate) = aufbauen("server-regeln");
+            assert!(Seite::neu(seite.clone(), zertifikate.clone()).broken().is_empty());
+            fs::remove_file(seite.join("index.html")).expect("löschen");
+            assert_eq!(Seite::neu(seite.clone(), zertifikate.clone()).broken(), vec!["Der Seitenordner enthält index.html"]);
+            let fehlt = seite.join("gibtsnicht");
+            assert_eq!(Seite::neu(fehlt, zertifikate).broken(), vec!["Der Seitenordner ist ein Ordner", "Der Seitenordner enthält index.html"]);
+        }
+
+        #[test]
+        fn ungueltige_seite_startet_nicht() {
+            let laufzeit = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Laufzeit");
+            let (seite, zertifikate) = aufbauen("server-start");
+            let fehlt = seite.join("gibtsnicht");
+            let fehler = laufzeit.block_on(Bedienung::starten("127.0.0.1:0", Seite::neu(fehlt, zertifikate.clone()))).expect_err("muss scheitern");
+            assert!(fehler.starts_with("Seite ungültig: Der Seitenordner ist ein Ordner"), "{fehler}");
+            let belegt = std::net::TcpListener::bind("127.0.0.1:0").expect("Port");
+            let adresse = belegt.local_addr().expect("Adresse").to_string();
+            let fehler = laufzeit.block_on(Bedienung::starten(&adresse, Seite::neu(seite, zertifikate))).expect_err("Port belegt");
+            assert!(fehler.starts_with("Adresse nicht verfügbar"), "{fehler}");
+        }
+
+        #[test]
+        fn befehl_seite_steht_im_register_und_nimmt_keine_argumente() {
+            assert!(Werft::suchen("seite").is_some());
+            let fehler = SeiteBefehl::run(&["x".into()], &mut Vec::new()).expect_err("Argument");
+            assert_eq!(fehler, "Aufruf: werft seite");
+            assert!(Werft.broken().is_empty());
+        }
+
+        #[test]
+        fn jede_anfrage_wird_mit_adresse_methode_pfad_status_und_dauer_protokolliert() {
+            let laufzeit = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Laufzeit");
+            let (router, _, _) = router("server-protokoll");
+            let adresse: SocketAddr = "10.1.2.3:5555".parse().expect("Adresse");
+            let ((), text) = crate::tests::fundament::mitschreiben(|| {
+                laufzeit.block_on(async {
+                    let mut mit = Request::builder().method(Method::GET).uri("/app.js?geheim=1").body(Body::empty()).expect("Anfrage");
+                    mit.extensions_mut().insert(ConnectInfo(adresse));
+                    router.clone().oneshot(mit).await.expect("Antwort");
+                    let ohne = Request::builder().method(Method::HEAD).uri("/api/x").body(Body::empty()).expect("Anfrage");
+                    router.clone().oneshot(ohne).await.expect("Antwort");
+                });
+            });
+            let zeilen: Vec<&str> = text.lines().collect();
+            assert_eq!(zeilen.len(), 2, "{text}");
+            for teil in ["quelle=Seitenanfrage", "was=GET", "wo=/app.js", "ergebnis=200", "dauer=", " ms", "mehr=adresse=10.1.2.3"] {
+                assert!(zeilen[0].contains(teil), "{teil} fehlt in {}", zeilen[0]);
+            }
+            for teil in ["was=HEAD", "wo=/api/x", "ergebnis=404", "mehr=adresse=-"] {
+                assert!(zeilen[1].contains(teil), "{teil} fehlt in {}", zeilen[1]);
+            }
+            assert!(!text.contains("geheim"), "Anfragetext gehört nicht ins Protokoll: {text}");
+        }
+
+        fn roh(adresse: SocketAddr, methode: &str, pfad: &str) -> (String, Vec<u8>) {
+            let mut verbindung = TcpStream::connect(adresse).expect("verbinden");
+            write!(verbindung, "{methode} {pfad} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n").expect("senden");
+            let mut alles = Vec::new();
+            verbindung.read_to_end(&mut alles).expect("lesen");
+            let trenner = alles.windows(4).position(|fenster| fenster == b"\r\n\r\n").expect("Kopfende");
+            (String::from_utf8_lossy(&alles[..trenner]).to_lowercase(), alles[trenner + 4..].to_vec())
+        }
+
+        fn lesen(verbindung: &mut TcpStream, anfrage: &str, laenge: usize) -> (String, Vec<u8>) {
+            verbindung.write_all(anfrage.as_bytes()).expect("senden");
+            let mut alles = Vec::new();
+            let mut stueck = [0u8; 4096];
+            while !alles.windows(4).any(|fenster| fenster == b"\r\n\r\n") {
+                let gelesen = verbindung.read(&mut stueck).expect("Antwort innerhalb von 5 Sekunden");
+                assert!(gelesen > 0, "Verbindung zu früh geschlossen");
+                alles.extend_from_slice(&stueck[..gelesen]);
+            }
+            let trenner = alles.windows(4).position(|fenster| fenster == b"\r\n\r\n").expect("Kopfende") + 4;
+            while alles.len() < trenner + laenge {
+                let gelesen = verbindung.read(&mut stueck).expect("Inhalt innerhalb von 5 Sekunden");
+                assert!(gelesen > 0, "Verbindung zu früh geschlossen");
+                alles.extend_from_slice(&stueck[..gelesen]);
+            }
+            (String::from_utf8_lossy(&alles[..trenner]).to_lowercase(), alles[trenner..].to_vec())
+        }
+
+        #[tokio::test]
+        async fn echter_server_antwortet_ueber_tcp_und_haelt_content_length_bei_head() {
+            let (seite, zertifikate) = aufbauen("server-tcp");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("Port");
+            let adresse = listener.local_addr().expect("Adresse");
+            let (ende, warten) = tokio::sync::oneshot::channel::<()>();
+            let dienst = tokio::spawn(Bedienung::dienen(listener, Bedienung::router(Seite::neu(seite, zertifikate)), async {
+                let _ = warten.await;
+            }));
+            let (get, hol) = tokio::task::spawn_blocking(move || (roh(adresse, "GET", "/app.js"), roh(adresse, "HEAD", "/app.js"))).await.expect("Faden");
+            let laenge = inhalt("/app.js").len();
+            assert!(get.0.starts_with("http/1.1 200"), "{}", get.0);
+            assert_eq!(get.1, inhalt("/app.js"));
+            assert!(get.0.contains(&format!("content-length: {laenge}")), "{}", get.0);
+            assert!(get.0.contains("content-type: text/javascript; charset=utf-8") && get.0.contains("x-frame-options: deny"), "{}", get.0);
+            assert!(hol.0.starts_with("http/1.1 200") && hol.0.contains(&format!("content-length: {laenge}")), "{}", hol.0);
+            assert!(hol.1.is_empty());
+            let faeden: Vec<_> = (0..8)
+                .map(|nummer| {
+                    tokio::task::spawn_blocking(move || {
+                        let mut verbindung = TcpStream::connect(adresse).expect("verbinden");
+                        verbindung.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("Zeitgrenze");
+                        for runde in 0..40 {
+                            let (url, _, _) = Seite::DATEIEN[(nummer + runde) % Seite::DATEIEN.len()];
+                            let kopf = lesen(&mut verbindung, &format!("HEAD {url} HTTP/1.1\r\nHost: test\r\n\r\n"), 0);
+                            assert!(kopf.0.starts_with("http/1.1 200") && kopf.1.is_empty(), "{url}: {}", kopf.0);
+                            let voll = lesen(&mut verbindung, &format!("GET {url} HTTP/1.1\r\nHost: test\r\n\r\n"), inhalt(url).len());
+                            assert_eq!(voll.1, inhalt(url), "{url}: nach HEAD bleibt die Verbindung benutzbar");
+                        }
+                    })
+                })
+                .collect();
+            for faden in faeden {
+                faden.await.expect("Verbindung ohne Hänger und Abbruch");
+            }
+            let _ = ende.send(());
+            dienst.await.expect("Aufgabe").expect("sauber beendet");
         }
     }
 

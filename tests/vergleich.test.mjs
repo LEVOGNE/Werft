@@ -1,0 +1,175 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+class Vergleich {
+  static root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  static pythonPort = 8471;
+  static rustPort = 8472;
+  static ignored = new Set(['date', 'connection', 'keep-alive', 'transfer-encoding']);
+  static extra = ['/', '/index.html', '/kunden/42', '/kunden/42?x=1', '/app.js?v=1', '/app.js/', '//app.js', '/fehlt.css', '/api', '/api?x=1', '/api/', '/api/gibtsnicht', '/api/chat', '/api/auftrag/x', '/a%20b', '/%2e%2e/etc/passwd'];
+  static wrapper = [
+    'import importlib.util, pathlib, sys',
+    'spec = importlib.util.spec_from_file_location("strecke", sys.argv[1])',
+    'modul = importlib.util.module_from_spec(spec)',
+    'sys.modules["strecke"] = modul',
+    'spec.loader.exec_module(modul)',
+    'ordner = pathlib.Path(sys.argv[2])',
+    'modul.Ort.TLS = ordner',
+    'modul.Zertifikat.ORDNER = ordner',
+    'sys.exit(modul.Strecke().ausfuehren("strecke.seite"))'
+  ].join('\n');
+
+  constructor(env) {
+    this.env = env;
+    this.fail = [];
+    this.count = 0;
+    this.children = [];
+    this.temp = mkdtempSync(join(tmpdir(), 'werft-vergleich-'));
+  }
+
+  check(name, ok, detail = '') {
+    this.count += 1;
+    if (!ok) this.fail.push(`${name}${detail ? `: ${detail}` : ''}`);
+  }
+
+  program() {
+    if (this.env.WERFT_PROGRAMM) return this.env.WERFT_PROGRAMM;
+    const built = spawnSync('cargo', ['build', '--quiet', '--message-format=json'], { cwd: Vergleich.root, encoding: 'utf8', maxBuffer: 1 << 28 });
+    if (built.status !== 0) throw new Error(`cargo build gescheitert:\n${built.stderr}`);
+    const lines = built.stdout.split('\n').filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return {}; } });
+    const artifact = lines.filter((line) => line.reason === 'compiler-artifact' && line.target?.name === 'werft' && line.target.kind?.includes('bin') && line.executable).pop();
+    if (!artifact) throw new Error('Programm werft nicht gefunden');
+    return artifact.executable;
+  }
+
+  start(command, args, env, name) {
+    const child = spawn(command, args, { env: { PATH: this.env.PATH, HOME: this.temp, ...env }, stdio: ['ignore', 'ignore', 'pipe'] });
+    child.log = '';
+    child.stderr.on('data', (chunk) => { child.log += chunk; });
+    child.name = name;
+    this.children.push(child);
+    return child;
+  }
+
+  async waitFor(port, child) {
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      if (child.exitCode !== null) throw new Error(`${child.name} beendet (${child.exitCode}):\n${child.log}`);
+      const open = await new Promise((done) => {
+        const socket = net.connect(port, '127.0.0.1');
+        socket.once('connect', () => { socket.destroy(); done(true); });
+        socket.once('error', () => done(false));
+      });
+      if (open) return;
+      await new Promise((done) => setTimeout(done, 100));
+    }
+    throw new Error(`${child.name} antwortet nicht auf Port ${port}:\n${child.log}`);
+  }
+
+  startPython() {
+    const wrapper = join(this.temp, 'python-start.py');
+    writeFileSync(wrapper, Vergleich.wrapper);
+    mkdirSync(join(this.temp, 'python-tls'));
+    return this.start('python3', ['-B', wrapper, join(Vergleich.root, 'strecke', 'strecke.py'), join(this.temp, 'python-tls')], { WERFT_PORT: String(Vergleich.pythonPort) }, 'Python-Seite');
+  }
+
+  startRust(program) {
+    const folder = join(this.temp, 'rust');
+    mkdirSync(folder);
+    const copy = join(folder, 'werft');
+    try { linkSync(program, copy); } catch { copyFileSync(program, copy); }
+    symlinkSync(join(Vergleich.root, 'strecke', 'seite'), join(folder, 'seite'));
+    return this.start(copy, ['seite'], { WERFT_PORT: String(Vergleich.rustPort) }, 'Rust-Seite');
+  }
+
+  paths() {
+    const source = readFileSync(join(Vergleich.root, 'strecke', 'strecke.py'), 'utf8');
+    const block = source.slice(source.indexOf('    DATEIEN = {'), source.indexOf('    JSON = "application/json'));
+    const files = [...block.matchAll(/^\s+"(\/[^"]+)": \(/gm)].map((match) => match[1]);
+    this.check('Python-Tafel DATEIEN gelesen', files.length >= 12, `${files.length}`);
+    return [...new Set([...files, ...Vergleich.extra])];
+  }
+
+  fetch(port, secure, method, path) {
+    return new Promise((done, fail) => {
+      const client = secure ? https : http;
+      const request = client.request({ host: '127.0.0.1', port, method, path, agent: false, rejectUnauthorized: false, headers: { host: 'vergleich' } }, (response) => {
+        const chunks = [];
+        response.on('data', (chunk) => chunks.push(chunk));
+        response.on('end', () => done({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks) }));
+        response.on('error', fail);
+      });
+      request.setTimeout(10000, () => request.destroy(new Error('Zeitüberschreitung')));
+      request.on('error', fail);
+      request.end();
+    });
+  }
+
+  visible(headers) {
+    return Object.fromEntries(Object.entries(headers).filter(([name]) => !Vergleich.ignored.has(name)).sort(([a], [b]) => (a < b ? -1 : 1)));
+  }
+
+  async compare(path, method) {
+    const label = `${method} ${path}`;
+    const python = await this.fetch(Vergleich.pythonPort, true, method, path);
+    const rust = await this.fetch(Vergleich.rustPort, false, method, path);
+    this.check(`${label}: Status`, python.status === rust.status, `Python ${python.status}, Rust ${rust.status}`);
+    const left = JSON.stringify(this.visible(python.headers));
+    const right = JSON.stringify(this.visible(rust.headers));
+    this.check(`${label}: Köpfe`, left === right, `\n  Python ${left}\n  Rust   ${right}`);
+    this.check(`${label}: Inhalt`, python.body.equals(rust.body), `Python ${python.body.length} Bytes, Rust ${rust.body.length} Bytes`);
+    this.check(`${label}: Content-Length stimmt`, Number(rust.headers['content-length']) === (method === 'HEAD' ? Number(python.headers['content-length']) : rust.body.length));
+    if (method === 'HEAD') this.check(`${label}: HEAD ohne Inhalt`, python.body.length === 0 && rust.body.length === 0);
+    return rust;
+  }
+
+  contract() {
+    return new Promise((done) => {
+      const child = spawn(process.execPath, [join(Vergleich.root, 'tests', 'vertrag.test.mjs'), `http://127.0.0.1:${Vergleich.rustPort}`, 'seite'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, VERTRAG_SPUR: '1' } });
+      let output = '';
+      child.stdout.on('data', (chunk) => { output += chunk; });
+      child.stderr.on('data', (chunk) => { output += chunk; });
+      const timer = setTimeout(() => { output += '\nZeitüberschreitung nach 60 Sekunden'; child.kill('SIGKILL'); }, 60000);
+      child.on('close', (status) => { clearTimeout(timer); done({ status: status ?? 1, output }); });
+    });
+  }
+
+  async run() {
+    try {
+      const program = this.program();
+      const python = this.startPython();
+      const rust = this.startRust(program);
+      await Promise.all([this.waitFor(Vergleich.pythonPort, python), this.waitFor(Vergleich.rustPort, rust)]);
+      const paths = this.paths();
+      for (const path of paths) for (const method of ['GET', 'HEAD']) await this.compare(path, method);
+      const vertrag = await this.contract();
+      this.check('Vertragstest, Teil Seite, gegen die Rust-Seite', vertrag.status === 0, vertrag.output.split('\n').slice(-12).join('\n'));
+      const index = await this.fetch(Vergleich.rustPort, false, 'GET', '/');
+      this.check('Rückfall liefert die echte index.html', index.body.equals(readFileSync(join(Vergleich.root, 'strecke', 'seite', 'index.html'))));
+      const script = await this.fetch(Vergleich.rustPort, false, 'GET', '/app.js');
+      this.check('app.js unverändert ausgeliefert', script.body.equals(readFileSync(join(Vergleich.root, 'strecke', 'seite', 'app.js'))));
+    } catch (error) {
+      this.fail.push(`Abbruch: ${error.message}`);
+    } finally {
+      this.stop();
+    }
+    if (this.fail.length) {
+      console.log(`FEHLER ${this.fail.length}/${this.count}:\n- ${this.fail.join('\n- ')}`);
+      return 1;
+    }
+    console.log(`OK: ${this.count}/${this.count} Vergleiche zwischen Python und Rust (Port ${Vergleich.pythonPort} und ${Vergleich.rustPort})`);
+    return 0;
+  }
+
+  stop() {
+    for (const child of this.children) child.kill('SIGTERM');
+    rmSync(this.temp, { recursive: true, force: true });
+  }
+}
+
+process.exitCode = await new Vergleich(process.env).run();
