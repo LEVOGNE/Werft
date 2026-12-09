@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.18 (2026-12-09)
+
+- Neu: Eine Modelltafel legt fest, welches Claude-Modell für welche Aufgabe läuft: kleine Aufgaben mit Haiku, mittlere mit Sonnet, Bauen mit Opus. Unbekannte Aufgaben werden abgewiesen.
+- Neu: Die KI-Anbindung ruft Claude Code auf und wertet Antwort, Kosten und Fehler aus. Runden- und Zeitlimit (45 Minuten) gelten. Jeder Aufruf wird mit Modell, Dauer und Kosten protokolliert, nie mit dem Schlüssel.
+- Neu: Anweisungen und Warteschlange werden im bisherigen Format gespeichert, atomar und mit Sperrdatei. Die Warteschlange fasst höchstens 20 Einträge, eine Anweisung hat 3 bis 500 Zeichen, und es gibt höchstens 30 Anweisu
+- Neu: `werft console` schreibt `console.json` mit dem Admin-Schlüssel aus dem Tresor. Ohne Schlüssel wird die Abfrage übersprungen.
+
 ## 0.1.17 (2026-12-09)
 
 - Neu: `werft aktualisieren` übernimmt nur den neuesten Stand, prüft ihn und kehrt bei Problemen automatisch zur bisherigen Version zurück.

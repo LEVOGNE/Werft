@@ -63,6 +63,14 @@ werft tresor-bestand           # jeden gespeicherten Schlüssel neu prüfen
 
 `werft tresor` liest jeden Brief, legt den Schlüssel ab (Ordner 0700, Datei 0600, Besitzer `freigabe`, `pruef` oder `seite`), prüft ihn bei GitHub oder Anthropic und vermerkt das Ergebnis in `/srv/auftrag/tresor.json` (Recht 0644). Briefe mit `"art": "entfernen"` räumen die Schlüssel eines abgemeldeten Projekts weg, Briefe mit `"nachpruefen": true` prüfen einen gespeicherten Schlüssel erneut. Jeder Brief wird danach gelöscht, auch ein abgelehnter. Schlüssel erscheinen nie im Protokoll.
 
+Die Kosten der Anthropic Console holt man wie bei der Python-Werft:
+
+```sh
+werft console
+```
+
+Der Befehl liest den Admin-Schlüssel aus `/srv/freigabe/.config/freigabe/admin-key`, fragt Kosten und Nutzung des laufenden Monats ab und schreibt das Ergebnis nach `/srv/auftrag/console.json` (Recht 0644, Format wie Python). Ohne Admin-Schlüssel wird die Abfrage übersprungen. Der Rückgabewert ist 0, auch wenn die Console einen Fehler meldet; der Fehler steht dann in `console.json`.
+
 Das Startpaket mit Gesetzen und Riegeln für die KI richtet man als root im Ordner des Startpakets ein:
 
 ```sh
