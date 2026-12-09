@@ -1,0 +1,92 @@
+# TESTPLAN
+
+Teststeuerung der Werft nach RUST-TESTSTEUERUNG (Gesetze) und `ORDNUNG.md` §8. Stand 2026-12-08, gilt für den Umbau nach Rust (siehe `PROJEKT.md` → Umbau nach Rust).
+
+Geprüft wird nur über das Steuerskript, nie von Hand alles erneut:
+
+| Zweck | Befehl |
+| --- | --- |
+| nach jeder Änderung | `uv run --no-project pruefen.py quick` |
+| jede Nacht | `uv run --no-project pruefen.py nightly` |
+| wöchentlich und vor Releases | `uv run --no-project pruefen.py full` |
+| nur planen, nichts ausführen | `uv run --no-project pruefen.py <profil> --trocken` |
+| nur einen Bereich | `uv run --no-project pruefen.py quick --bereich leser` |
+| Selbsttest der Steuerung | `uv run --no-project pruefen.py selbsttest` |
+
+Rückgabe 0 nur ohne Befund (rot, abgebrochen, unsicher, nicht möglich, beschädigt). Rückgabe 2: ein anderer Lauf hält die Sperre.
+
+## Bestand
+
+| Was | Stand |
+| --- | --- |
+| Crates | eine: `werft` (`src/main.rs`, Binärprogramm), keine Features, keine `build.rs`, kein `rust-toolchain.toml` |
+| Plattform | Linux x86_64 (Tower), Toolchain stable über rustup |
+| Modulabhängigkeiten | eine Datei, Kette `Foundation` → `Storage` → `Domain` → `Interface` → `Control`, der Compiler prüft die Schicht-Traits |
+| Vorhandene Tests | Rust: `tests::fundament` (Befehlsnamen, Regeln von `Command`). JavaScript: `tests/ordnung.test.mjs` (Wächter), `tests/vertrag.test.mjs` (Vertrag gegen laufenden Server) |
+| Kritische Bereiche | Leser von JSON, Briefen und Einstellungen (entstehen mit Teil 2), Persistenz (atomares Schreiben von Briefen, Zustand, Tagebuch), Sitzungen und CSRF im Server |
+| `unsafe`, FFI | keines. Mit dem ersten `unsafe` entsteht der Bereich `miri` (`cargo +nightly miri test -- <bereich>::`, nur über diesen Bereich, mit Zeitgrenze) |
+| Eigene Synchronisation | keine eigene; `Throttle` nutzt `Mutex` aus der Standardbibliothek |
+
+## Bereiche
+
+Rust-Tests liegen in `src/main.rs` unter `mod tests` mit je einem Untermodul je Bereich (`tests::fundament`, `tests::speicher`, `tests::leser`, `tests::server`). Der Filter des Bereichs wählt genau dieses Untermodul. Ein Test außerhalb dieser Untermodule wird von keinem Bereich gezählt und ist deshalb verboten. Diese Regel hält noch kein Wächter.
+
+| Bereich | Prüft | Befehle | Eingaben (Abdruck) | Hängt ab von | Höchstalter |
+| --- | --- | --- | --- | --- | --- |
+| `form` | Format und Lint der ganzen Crate | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` | Rust-Eingaben | Toolchain | 7 Tage |
+| `fundament` | `Foundation`: `Command`, `Rule`, ab Teil 2 `Ort`, `Einstellungen`, `Uhr` | `cargo test -- tests::fundament::` | Rust-Eingaben | Toolchain | 7 Tage |
+| `speicher` | `Storage`: ab Teil 2 `Tagebuch`, `Zustand`, `Briefkasten`, `Projektliste`, `KiKasse`, Rundreise schreiben/lesen | `cargo test -- tests::speicher::` | Rust-Eingaben | `fundament` | 7 Tage |
+| `leser` | Leser von JSON, Briefen und Einstellungen: Eigenschafts- und Fuzz-Tests über `Dice`, Beispieldateien gemeinsam mit Python | `cargo test -- tests::leser::` | Rust-Eingaben | `fundament`, `speicher` | **7 Tage** |
+| `server` | Schnittstelle: Sicherheitskopf, CSRF, Fehlerformat, Routen als Befehle | `cargo test -- tests::server::` | Rust-Eingaben | alle darunter | 7 Tage |
+| `ordnung` | Wächter der GOLDENEN REGEL 5 über Rust, Python und JavaScript | `node tests/ordnung.test.mjs` | `tests/ordnung.test.mjs`, `src/main.rs`, `strecke/strecke.py`, `strecke/seite/app.js` | Node | 7 Tage |
+
+Rust-Eingaben: `src/`, `Cargo.toml`, `Cargo.lock`, `rustfmt.toml`, `build.rs`, `rust-toolchain.toml`, `tests/daten/` (Beispieldateien, die Python und Rust gemeinsam lesen). Fehlende Pfade gehen als „fehlt“ in den Abdruck ein, ein neuer Pfad macht den Bereich also fällig.
+
+Konservativ auf Crate-Ebene: Alle Rust-Bereiche teilen dieselben Eingaben. Ändert sich irgendetwas an der Crate, werden alle Rust-Bereiche fällig. Ein funktionsgenauer Analysator ist bewusst nicht vorgesehen.
+
+Ein Bereich ohne Test (Ergebnis `leer`) gilt nie als grün, bleibt fällig und wird im Bericht ausgewiesen. Ein Lauf, in dem insgesamt kein einziger Test grün gezählt ist, ist rot.
+
+## Auslöser
+
+| Änderung | Sofort (`quick`) | Nachts (`nightly`) |
+| --- | --- | --- |
+| jede abgeschlossene Änderung an der Crate | alle Rust-Bereiche, deren Abdruck sich geändert hat, dazu `form` | entfällt, wenn `quick` grün war und der Stand gleich ist |
+| Leser, Decoder, Import (JSON, Briefe, Einstellungen) | `leser` mit Standardrunden | `leser` mit Rundenfaktor 16 und neuem Startwert |
+| neue Klasse, neue Schicht, Modulgrenze | `ordnung` (Abdruck über `src/main.rs`) | entfällt |
+| `strecke/strecke.py` oder `strecke/seite/app.js` | `ordnung` | entfällt |
+| Speicherformat (Briefe, Zustand, Tagebuch) | `speicher` mit einem Datensatz im alten Format aus `tests/daten/` | entfällt |
+| Toolchain oder `Cargo.lock` | alle Rust-Bereiche (Werkzeugversionen und `Cargo.lock` stehen im Abdruck) | alles Fällige |
+| Node-Version | `ordnung` | entfällt |
+| erstes `unsafe` | neuer Bereich `miri` vor dem Zusammenführen | Miri über die Fuzz-Tests des Bereichs |
+
+## Profile und Budgets
+
+| Profil | Auswahl | Budget | Zeitgrenze je Befehl | Ort |
+| --- | --- | --- | --- | --- |
+| `quick` | Bereiche mit geändertem Abdruck, nie grün, zuletzt rot oder leer | Ziel 1 bis 5 Minuten; Überschreitung wird gemeldet | 10 Minuten | Arbeitsordner (mit lokalen Änderungen) |
+| `nightly` | nur Fälliges: zuerst rot, dann geänderter Abdruck, dann abgelaufenes Höchstalter (älteste zuerst). Unverändertes Grünes mit gültigem Alter läuft nicht | höchstens 90 Minuten inklusive Kompilieren; was nicht mehr passt, wird `verdrängt` und bleibt fällig | 30 Minuten | eigener `git worktree` auf `HEAD` |
+| `full` | alle Bereiche, unabhängig vom Status | 180 Minuten | 60 Minuten | eigener `git worktree` auf `HEAD` |
+
+- Alle Läufe bauen in `pruefstand/target`, nie in den `target/` der Entwicklung.
+- Nur ein rechenintensiver Schwerpunkt gleichzeitig: Die Bereiche laufen nacheinander, die Sperre verhindert parallele Läufe.
+- Zufall: Der Bereich `leser` bekommt `WERFT_FUZZ_ROUNDS` (quick 1, nightly 16, full 4). In `nightly` und `full` kommt `WERFT_FUZZ_SEED` dazu; das Skript zählt den Startwert nach jedem grünen Lauf fort, so wird auch unveränderter Code weiter untersucht. `Dice` liest beide Werte (entsteht mit den ersten Eigenschaftstests).
+- Benches gibt es noch nicht. Sie laufen getrennt, nie in diesen Profilen.
+
+## Laufstatus
+
+`pruefstand/laufstatus.json`, atomar geschrieben (Temporärdatei, `fsync`, `rename`), nicht im Git (`.gitignore`). Pro Bereich: letzter Versuch, letzter Erfolg, geprüfter Stand (SHA-256 über Eingaben, Befehle, Konfiguration und Werkzeugversionen), versuchter Stand, Konfiguration, Befehle, Werkzeugversionen, Profil, Zeitpunkt, Laufzeit, Ergebnis, Zahl der Tests, Log (`pruefstand/logs/<bereich>.log`), nächste Fälligkeit. Dazu der fortlaufende Startwert für `leser`.
+
+- Fehlender, beschädigter oder fremder Status: alle Bereiche fällig, der Bericht meldet `beschädigt`.
+- Ändern sich Eingaben während eines Laufs, zählt das Ergebnis als `unsicher`, nie als Erfolg.
+- Sperre: `pruefstand/sperre` mit der Prozessnummer. Eine verwaiste Sperre (Prozess beendet) wird übernommen.
+- Für CI: `pruefstand/laufstatus.json` zwischen Läufen sichern und vor dem Lauf zurücklegen.
+
+## Bericht
+
+Das Skript trennt: `grün` (neu ausgeführt), `übernommen` (mit Zeitpunkt und Stand), `leer` (keine Tests, bleibt fällig), `verdrängt` (Budget, bleibt fällig), `geplant` (Trockenlauf), `budget` (Überschreitung), `rot`, `abgebrochen`, `unsicher`, `nicht möglich` (Werkzeug fehlt), `beschädigt` (Status). Begrenztes Fuzzing heißt „im Budget nichts gefunden“, nicht „korrekt“.
+
+## Offen
+
+- Der Vertragstest `tests/vertrag.test.mjs` braucht einen laufenden Rust-Server mit eigener Datenbank und ist noch kein Bereich. Er kommt in `server`, sobald die Steuerung den Server in `pruefstand/` starten kann.
+- Zeitplan für `nightly` und `full` (systemd-Timer auf dem Tower) ist noch nicht eingerichtet und gilt erst als aktiv, wenn er nachweislich läuft.
+- `speicher`, `leser` und `server` sind noch `leer`; ihre Tests entstehen mit Teil 2 des Umbaus.

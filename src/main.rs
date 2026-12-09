@@ -1772,3 +1772,32 @@ async fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    mod fundament {
+        use crate::{Command, Part};
+
+        fn command(name: &str, path: &str) -> Command {
+            Command { name: name.into(), path: path.into(), route: axum::routing::get(|| async {}) }
+        }
+
+        #[test]
+        fn befehlsnamen_folgen_bereich_verb() {
+            for name in ["auth.login", "projekt_2.lesen", "a.b"] {
+                assert!(Command::named(name), "{name}");
+            }
+            for name in ["", ".", "auth", "auth.", ".login", "Auth.login", "auth.Login", "2auth.login", "auth.log-in", "auth.login.neu", "auth.lögin"] {
+                assert!(!Command::named(name), "{name}");
+            }
+        }
+
+        #[test]
+        fn befehl_meldet_gebrochene_regeln() {
+            assert!(command("auth.login", "/api/login").broken().is_empty());
+            assert_eq!(command("Login", "/api/login").broken(), vec!["Name nach dem Schema bereich.verb"]);
+            assert_eq!(command("auth.login", "api/login").broken(), vec!["Pfad beginnt mit /"]);
+            assert_eq!(command("", "").broken().len(), 2);
+        }
+    }
+}
