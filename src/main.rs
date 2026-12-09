@@ -3321,14 +3321,18 @@ impl Strom {
 
     fn notieren(&self, art: &str, text: &str) {
         if let Some(verlauf) = &self.verlauf {
-            let eintrag = Self::tafel(vec![
-                ("zeit", JsonWert::Komma(Uhr::jetzt())),
-                ("modell", JsonWert::Text(self.modell.to_owned())),
-                ("art", JsonWert::Text(art.to_owned())),
-                ("text", JsonWert::Text(text.to_owned())),
-            ]);
-            let _ = JsonSchreiber::anhaengen(verlauf, &eintrag);
+            Self::eintragen(verlauf, self.modell, art, text);
         }
+    }
+
+    fn eintragen(verlauf: &Path, modell: &str, art: &str, text: &str) {
+        let eintrag = Self::tafel(vec![
+            ("zeit", JsonWert::Komma(Uhr::jetzt())),
+            ("modell", JsonWert::Text(modell.to_owned())),
+            ("art", JsonWert::Text(art.to_owned())),
+            ("text", JsonWert::Text(text.to_owned())),
+        ]);
+        let _ = JsonSchreiber::anhaengen(verlauf, &eintrag);
     }
 
     fn feld(&self, name: &str) -> Option<&JsonWert> {
@@ -3533,7 +3537,88 @@ impl<P: Prozess> Ki for Claude<P> {
     }
 }
 
-parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Benutzerdatenbank, Chown, Fassung, Aenderung, Eintrag, Archiv, Lokal, KiAntwort);
+struct Vorlage;
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Vorlage {
+    fn fuellen(muster: &str, werte: &[(&str, &str)]) -> String {
+        let mut aus = String::with_capacity(muster.len() + werte.iter().map(|(_, wert)| wert.len()).sum::<usize>());
+        let mut rest = muster;
+        while let Some(stelle) = rest.find(['{', '}']) {
+            aus.push_str(&rest[..stelle]);
+            let zeichen = &rest[stelle..];
+            if zeichen.starts_with("{{") || zeichen.starts_with("}}") {
+                aus.push_str(&zeichen[..1]);
+                rest = &zeichen[2..];
+                continue;
+            }
+            let gefunden = zeichen.strip_prefix('{').and_then(|innen| innen.find('}').map(|ende| (&innen[..ende], &innen[ende + 1..])));
+            match gefunden.and_then(|(name, danach)| werte.iter().find(|(eigen, _)| *eigen == name).map(|(_, wert)| (*wert, danach))) {
+                Some((wert, danach)) => {
+                    aus.push_str(wert);
+                    rest = danach;
+                }
+                None => {
+                    aus.push_str(&zeichen[..1]);
+                    rest = &zeichen[1..];
+                }
+            }
+        }
+        aus.push_str(rest);
+        aus
+    }
+
+    fn anfang(text: &str, zeichen: usize) -> String {
+        text.chars().take(zeichen).collect()
+    }
+
+    fn ende(text: &str, zeichen: usize) -> String {
+        let zahl = text.chars().count();
+        text.chars().skip(zahl.saturating_sub(zeichen)).collect()
+    }
+}
+
+struct Kiorte {
+    pruef: PathBuf,
+    berichte: PathBuf,
+    kopien: PathBuf,
+    moment: PathBuf,
+    roadmap: PathBuf,
+    anweisungen: PathBuf,
+    strecke: PathBuf,
+    heim: PathBuf,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Kiorte {
+    fn neu(heim: &Path) -> Self {
+        Self {
+            pruef: PathBuf::from(Ort::PRUEF),
+            berichte: PathBuf::from(Ort::BERICHTE),
+            kopien: PathBuf::from(Ort::KI),
+            moment: PathBuf::from(Ort::MOMENT),
+            roadmap: PathBuf::from(Ort::ROADMAP),
+            anweisungen: PathBuf::from(Ort::ANWEISUNGEN),
+            strecke: PathBuf::from(Ort::STRECKE),
+            heim: heim.to_path_buf(),
+        }
+    }
+
+    fn unter(wurzel: &Path) -> Self {
+        Self {
+            pruef: wurzel.to_path_buf(),
+            berichte: wurzel.join("berichte"),
+            kopien: wurzel.join("ki"),
+            moment: wurzel.join("strecke/moment"),
+            roadmap: wurzel.join("strecke/roadmap"),
+            anweisungen: wurzel.join("anweisungen.json"),
+            strecke: wurzel.join("strecke"),
+            heim: wurzel.to_path_buf(),
+        }
+    }
+}
+
+parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Benutzerdatenbank, Chown, Fassung, Aenderung, Eintrag, Archiv, Lokal, KiAntwort, Vorlage, Kiorte);
 
 #[cfg(test)]
 struct Dice {
@@ -5202,29 +5287,191 @@ impl Projekt {
     }
 }
 
-struct KiHilfe<K: Ki = Claude> {
+struct Momentaufnahme {
+    ordner: PathBuf,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Momentaufnahme {
+    fn lesen(ordner: &Path, kennung: &str) -> JsonWert {
+        fs::read(ordner.join(format!("{kennung}.json"))).ok().and_then(|inhalt| JsonLeser::lesen(&inhalt).ok()).unwrap_or(JsonWert::Tafel(Vec::new()))
+    }
+
+    fn punkte(wert: Option<&JsonWert>, zeile: impl Fn(&JsonWert) -> String) -> String {
+        match wert {
+            Some(JsonWert::Liste(eintraege)) => eintraege.iter().map(|eintrag| format!("- {}", zeile(eintrag))).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        }
+    }
+
+    fn oder(text: String, sonst: &str) -> String {
+        if text.is_empty() { sonst.to_owned() } else { text }
+    }
+
+    fn ueberblick(&self, kennung: &str) -> String {
+        let daten = Self::lesen(&self.ordner, kennung);
+        let Some(bild) = daten.feld("bild").filter(|bild| KiAntwort::wahr(Some(bild))) else { return String::new() };
+        let teile = Self::punkte(bild.feld("teile"), |teil| format!("{}: {}", Strom::wort(teil.feld("name")), Strom::wort(teil.feld("was"))));
+        let offen = Self::punkte(bild.feld("offen"), |punkt| Strom::wort(Some(punkt)));
+        let sha = daten.feld("fakten").and_then(|fakten| fakten.feld("git")).and_then(|git| git.feld("sha"));
+        format!(
+            "\n\nÜberblick über das Projekt (Momentaufnahme, Code-Stand {}): {}\nBausteine:\n{}\nStand: {}\nOffen:\n{}\nNutze diesen Überblick, statt das ganze Projekt zu erkunden. Lies nur, was du für die Aufgabe brauchst.",
+            Strom::wort(sha),
+            Strom::wort(bild.feld("kurz")),
+            Self::oder(teile, "- keine Angabe"),
+            Strom::wort(bild.feld("stand")),
+            Self::oder(offen, "- nichts")
+        )
+    }
+}
+
+struct Roadmap {
+    ordner: PathBuf,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Roadmap {
+    fn kurz(&self, kennung: &str) -> String {
+        let daten = Momentaufnahme::lesen(&self.ordner, kennung);
+        let Some(plan) = daten.feld("plan").filter(|plan| KiAntwort::wahr(Some(plan))) else { return String::new() };
+        let wege: Vec<String> = match plan.feld("gabelungen") {
+            Some(JsonWert::Liste(wege)) => wege.iter().map(|weg| Strom::wort(weg.feld("titel"))).collect(),
+            _ => Vec::new(),
+        };
+        let schritte = Momentaufnahme::punkte(plan.feld("naechste"), |punkt| Strom::wort(Some(punkt)));
+        format!(
+            "\n\nRoadmap: {}\nMögliche Richtungen: {}\nNächste Schritte:\n{}",
+            Strom::wort(plan.feld("einschaetzung")),
+            Momentaufnahme::oder(wege.join("; "), "keine"),
+            Momentaufnahme::oder(schritte, "- keine")
+        )
+    }
+}
+
+struct Chronist;
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Chronist {
+    const EINTRAG: &'static str = concat!(
+        "Schreibe für den CHANGELOG eines Softwareprojekts die Punkte zu einer neuen Version.\nTitel: {titel}\n\n",
+        "Geänderte Dateien:\n{dateien}\n\nBericht der KI:\n{bericht}\n\nAntworte nur mit 1 bis 4 Zeilen, jede ",
+        "beginnt mit \"- \". Jede Zeile ist ein kurzer, klarer Satz auf Deutsch für Nutzer des Projekts: was neu ",
+        "ist, was repariert wurde, was sich ändert. Nichts über den Tower, die KI oder Tests der Prüfstrecke."
+    );
+    const OHNE_WERKZEUGE: &'static str = "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Read,Glob,Grep,TodoWrite";
+    const DATEIEN: usize = 60;
+    const BERICHT: usize = 4000;
+    const PUNKTE: usize = 4;
+    const PUNKT: usize = 220;
+
+    fn auftrag(titel: &str, unterschied: &str, bericht: &str) -> String {
+        let dateien: Vec<&str> = unterschied
+            .lines()
+            .filter_map(|zeile| zeile.strip_prefix("diff --git a/"))
+            .filter_map(|rest| rest.split(char::is_whitespace).next().filter(|datei| !datei.is_empty()))
+            .take(Self::DATEIEN)
+            .collect();
+        let dateien = if dateien.is_empty() { "keine".to_owned() } else { dateien.join("\n") };
+        Vorlage::fuellen(Self::EINTRAG, &[("titel", titel), ("dateien", &dateien), ("bericht", &Vorlage::ende(bericht, Self::BERICHT))])
+    }
+
+    fn punkte(antwort: &str) -> Vec<String> {
+        antwort.lines().map(str::trim).filter(|zeile| zeile.starts_with("- ")).map(|zeile| Vorlage::anfang(zeile[2..].trim(), Self::PUNKT)).take(Self::PUNKTE).collect()
+    }
+}
+
+struct Kassenlage {
+    kasse: KiKasse,
+    liste: Projektliste,
+    console: JsonWert,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Kassenlage {
+    fn sperre(&self, reparatur: bool) -> Option<String> {
+        self.kasse.sperre(&self.liste, &self.console, reparatur)
+    }
+}
+
+struct Bauteil {
+    auftrag: String,
+    teil: String,
+    versuche: u32,
+    grund: String,
+    vorher: String,
+}
+
+struct Kiarbeit {
+    kopie: PathBuf,
+    ziel: PathBuf,
+    stempel: String,
+    verlauf: Option<PathBuf>,
+    stufen: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Sichtung {
+    art: String,
+    schwer: bool,
+    grund: String,
+    kosten: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Abschluss {
+    name: String,
+    gruen: bool,
+    nachpruefung: String,
+    patch: bool,
+    titel: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Kiergebnis {
+    OhneSchluessel,
+    Aufgeschoben { grund: String },
+    Wartet { grund: String },
+    Umgebung { name: String, grund: String },
+    Fertig { abschluss: Abschluss, grund: String },
+    Plan { teile: Vec<String>, weggelassen: Vec<String>, antwort: String },
+    Vorschlag { aenderungen: Vec<String>, text: String, kosten: f64 },
+    Gescheitert { grund: String, kosten: f64 },
+}
+
+parts!(Domain = 3: Momentaufnahme, Roadmap, Chronist, Kassenlage, Bauteil, Kiarbeit, Sichtung, Abschluss, Kiergebnis);
+
+struct KiHilfe<K: Ki = Claude, P: Prozess = Prozesse> {
     ki: K,
     schluessel: PathBuf,
     sperre: PathBuf,
     jetzt: fn() -> f64,
+    prozess: P,
+    orte: Kiorte,
 }
 
-impl<K: Ki> Part for KiHilfe<K> {
+impl<K: Ki, P: Prozess> Part for KiHilfe<K, P> {
     type Level = Tier<3>;
     const NAME: &'static str = "KiHilfe";
 }
 
-impl<K: Ki> Domain for KiHilfe<K> {}
+impl<K: Ki, P: Prozess> Domain for KiHilfe<K, P> {}
 
 #[cfg_attr(not(test), expect(dead_code))]
 impl KiHilfe {
     fn neu(ort: &Ort) -> Self {
-        Self::mit(Claude::neu(), ort.schluessel(), PathBuf::from(Ort::ANTHROPIC_SPERRE), Uhr::jetzt)
+        Self::mit(Claude::neu(), ort.schluessel(), PathBuf::from(Ort::ANTHROPIC_SPERRE), Uhr::jetzt).mit_werkstatt(Prozesse, Kiorte::neu(ort.heim()))
     }
 }
 
 #[cfg_attr(not(test), expect(dead_code))]
 impl<K: Ki> KiHilfe<K> {
+    fn mit(ki: K, schluessel: PathBuf, sperre: PathBuf, jetzt: fn() -> f64) -> Self {
+        Self { ki, schluessel, sperre, jetzt, prozess: Prozesse, orte: Kiorte::neu(Path::new(Ort::STANDARDHEIM)) }
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<K: Ki, P: Prozess> KiHilfe<K, P> {
     const NEUER_TAG: f64 = 86_400.0;
     const WERKZEUGE: &'static str = "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*)";
     const SCHLUESSELDATEI: &'static str = "anthropic-key";
@@ -5233,8 +5480,8 @@ impl<K: Ki> KiHilfe<K> {
     const KURZ: usize = 300;
     const RECHT: u32 = 0o644;
 
-    fn mit(ki: K, schluessel: PathBuf, sperre: PathBuf, jetzt: fn() -> f64) -> Self {
-        Self { ki, schluessel, sperre, jetzt }
+    fn mit_werkstatt<Q: Prozess>(self, prozess: Q, orte: Kiorte) -> KiHilfe<K, Q> {
+        KiHilfe { ki: self.ki, schluessel: self.schluessel, sperre: self.sperre, jetzt: self.jetzt, prozess, orte }
     }
 
     fn schluessel(&self, kennung: Option<&str>) -> Option<String> {
@@ -5318,6 +5565,598 @@ impl<K: Ki> KiHilfe<K> {
             ));
         }
         self.anthropic_gesperrt().or_else(|| kasse.sperre(liste, console, true))
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<K: Ki, P: Prozess + Clone> KiHilfe<K, P> {
+    const SICHTEN: &'static str = concat!(
+        "Du sortierst einen roten Bericht einer automatischen Prüfung. Benutze keine Werkzeuge. Antworte nur mit ",
+        "einer Zeile JSON: {{\"art\": \"code\" oder \"umgebung\", \"schwer\": true oder false, \"grund\": \"ein kurzer ",
+        "deutscher Satz\"}}. \"umgebung\" heißt: Im Projekt gibt es nichts zu reparieren, nur der Tower selbst hat ",
+        "ein Problem (Werkzeug fehlt, Netz, Platte voll). Alles andere ist \"code\", auch Fehler in der ",
+        "Teststeuerung des Projekts. \"schwer\" heißt: Miri meldet wirklich Undefined Behavior, ein Fehler in ",
+        "unsafe-Code, Nebenläufigkeit oder eine völlig unklare Ursache. Ein Abbruch vor dem ersten Test (Aufbau, ",
+        "fehlende Datei, Steuerung) ist nie schwer.\n\nBericht:\n{bericht}"
+    );
+    const REPARIEREN: &'static str = concat!(
+        "Die automatische Prüfung dieses Projekts auf dem Tower ist rot. Bericht der Teststeuerung:\n\n{bericht}\n\n",
+        "Finde die Ursache und behebe sie mit dem kleinsten Eingriff. Schreibe einen Regressionstest, der ohne ",
+        "die Korrektur scheitert, und führe die betroffenen Tests aus. Du hast höchstens 45 Minuten. Ein voller ",
+        "Miri- oder Fuzz-Lauf dauert über eine Stunde, starte ihn nie komplett: prüfe nur den betroffenen Teil ",
+        "(einzelne Tests, ein kurzer Miri-Lauf mit Testfilter, ein Fuzz-Ziel mit wenigen Sekunden). Den vollen ",
+        "Lauf macht danach der Tower selbst. Halte dich an CLAUDE.md und TESTPLAN.md des ",
+        "Projekts. Ändere nie die Versionsnummern und nichts unter .github. Keine Commits, nichts ",
+        "veröffentlichen. Antworte am Ende auf Deutsch in einfachen, kurzen ",
+        "Sätzen: Ursache, Korrektur, Test, offene Punkte. Die letzte Zeile lautet genau \"ERGEBNIS: GRÜN\", wenn ",
+        "deine Tests laufen und grün sind, sonst \"ERGEBNIS: ROT\".{anweisungen}{vorher}"
+    );
+    const VORHER: &'static str = concat!("\n\nEin Vorgänger hat es schon versucht und ist nicht fertig geworden. Seine Änderungen liegen ", "bereits im Ordner. Seine Antwort:\n\n{antwort}");
+    const NACHARBEIT: &'static str = concat!(
+        "Im Ordner liegt dein Vorschlag für Version {version} dieses Projekts. Der Nutzer hat ihn abgelehnt. ",
+        "Seine Gründe:\n{gruende}\n\nDein bisheriger Bericht:\n{vorher}\n\nSchau dir den Vorschlag kritisch an ",
+        "und mach ihn besser, so dass er die Gründe des Nutzers erfüllt. Kleinster sinnvoller Eingriff, ",
+        "Regressionstests behalten oder verbessern, betroffene Tests ausführen. Du hast höchstens 45 Minuten, ",
+        "starte nie einen vollen Miri- oder Fuzz-Lauf, nur gezielte kurze Proben. Halte dich an CLAUDE.md und ",
+        "TESTPLAN.md. Ändere nie die Versionsnummern und nichts unter .github. Keine Commits, nichts ",
+        "veröffentlichen. Antworte am Ende auf Deutsch in einfachen, kurzen Sätzen: was du geändert hast und ",
+        "warum. Die letzte Zeile lautet genau \"ERGEBNIS: GRÜN\", wenn deine Tests laufen und grün sind, sonst ",
+        "\"ERGEBNIS: ROT\".{anweisungen}"
+    );
+    const PLANEN: &'static str = concat!(
+        "Der Nutzer will dieses Projekt weiterentwickeln. Sein Auftrag:\n\n{auftrag}\n\n",
+        "Lies CLAUDE.md, PROJEKT.md, TESTPLAN.md, README.md und so viel Code, wie du zum Planen brauchst. Ändere ",
+        "nichts. Zerlege den Auftrag in Teile, die einzeln in 45 Minuten baubar, testbar und als eigene Version ",
+        "veröffentlichbar sind, in sinnvoller Reihenfolge. Entscheide offene Fragen selbst im Sinne der Regeln des ",
+        "Projekts. Lass Teile weg, die den Regeln des Projekts widersprechen oder etwas außerhalb des GitHub-Repos ",
+        "und crates.io veröffentlichen müssten (zum Beispiel npm oder GitHub Pages), und nenne kurz den Grund. ",
+        "Jeder Teil ist ein klarer Bauauftrag in zwei bis vier deutschen Sätzen. Höchstens {grenze} Teile. ",
+        "Wichtig: Wer einen Teil baut, darf nichts unter .github ändern, keine Versionsnummer ändern, nichts ",
+        "veröffentlichen und keine Werkzeuge installieren. Versionen, CHANGELOG-Eintrag und Veröffentlichen auf ",
+        "GitHub und crates.io macht der Tower nach jedem grünen Teil selbst. Plane also keine Teile dafür und ",
+        "nenne es nicht in den Teilen. Jeder Teil muss eine echte Änderung an Dateien sein, die auf GitHub liegen; ",
+        "eine reine Messung ohne Änderung ist kein Teil, sondern gehört in den Teil, der die Änderung macht. ",
+        "Eine Änderung an .github lässt du weg und nennst sie unter weggelassen. ",
+        "Antworte am Ende mit genau einer Zeile JSON: ",
+        "{{\"teile\": [\"...\"], \"weggelassen\": [\"... – Grund\"]}}"
+    );
+    const BAUEN: &'static str = concat!(
+        "Du entwickelst dieses Projekt weiter. Gesamtauftrag des Nutzers zur Einordnung:\n\n{auftrag}\n\n",
+        "Bau jetzt nur diesen Teil:\n\n{teil}\n\n",
+        "Lies zuerst CLAUDE.md, PROJEKT.md, TESTPLAN.md und README.md, soweit vorhanden, und halte dich an ihre ",
+        "Regeln. Entscheide offene Fragen selbst im Sinne dieser Regeln. Setze den Teil vollständig und sauber um, ",
+        "mit dem kleinsten sinnvollen Eingriff in bestehenden Code. Schreibe Tests, die das neue Verhalten belegen; ",
+        "bestehende Tests dürfen nicht schwächer werden. Führe cargo fmt, Clippy und die betroffenen Tests aus. ",
+        "Berührst du unsafe-Code, prüfe ihn gezielt mit einem kurzen Miri-Lauf mit Testfilter. Starte nie einen ",
+        "vollen Miri- oder Fuzz-Lauf, das macht danach der Tower. Du hast höchstens 45 Minuten. Passe die README ",
+        "an, wenn sich die öffentliche Schnittstelle ändert. Ändere nie Versionsnummern und nichts unter .github. ",
+        "Keine Commits, nichts veröffentlichen. Antworte am Ende auf Deutsch in einfachen, kurzen Sätzen: was du ",
+        "gebaut hast, welche Tests, offene Punkte. Die vorletzte Zeile lautet \"TITEL: \" und dann ein kurzer ",
+        "deutscher Titel für die Version. Die letzte Zeile lautet genau \"ERGEBNIS: GRÜN\", wenn alles gebaut ist ",
+        "und deine Prüfungen grün sind, sonst \"ERGEBNIS: ROT\".{anweisungen}{vorher}"
+    );
+    const NOCHMAL: &'static str = concat!("\n\nDieser Teil wurde schon {versuche}-mal versucht und ist nicht grün geworden. Letzter Stand ", "und Grund:\n\n{grund}\n\n{weiter}");
+    const NEU_ANFANGEN: &'static str = "Fang neu an und mach es diesmal so, dass alles grün wird.";
+    const WEITERMACHEN: &'static str = concat!(
+        "Die Änderungen des letzten Versuchs sind in dieser Arbeitskopie schon eingespielt. Fang nicht neu ",
+        "an: Prüf kurz den Stand (git diff, Tests) und mach dort weiter, bis alles grün ist. Arbeite in ",
+        "kleinen Schritten und prüf zwischendurch, damit du nicht wieder an das Rundenlimit kommst."
+    );
+    const REGELN: &'static str = concat!(
+        "Das ist die CLAUDE.md dieses Projekts, das Regelwerk für jeden KI-Agenten, der hier Aufträge baut:\n\n",
+        "<alt>\n{alt}\n</alt>\n\nHinweis des Nutzers: {hinweis}\n\n",
+        "Prüfe zuerst den Hinweis: Passt er zum echten Code und zu den bestehenden Regeln? Widerspricht er einer ",
+        "früheren Entscheidung, gilt der Hinweis als neue Entscheidung des Nutzers vom {heute}, die alte Regel ",
+        "fällt weg oder wird angepasst; schreib das als Punkt 'Widerspruch gelöst: …' in die Liste. Siehst du eine ",
+        "Lücke oder ein Risiko im Hinweis, schreib einen Punkt 'Achtung: …'. ",
+        "Lies sie und so viel vom Code, README und Cargo.toml, wie du brauchst. Verbessere sie: klar, kurz, ohne ",
+        "Widersprüche, passend zum echten Code, so dass ein Agent einen Auftrag sicher und ohne Rückfrage umsetzen ",
+        "kann. Behalte jede Entscheidung des Nutzers mit Datum, außer der Hinweis ändert sie ausdrücklich; dann ",
+        "schreib die neue Entscheidung mit dem heutigen Datum {heute} hinein. Ordne in Abschnitte mit ## und kurze ",
+        "Regeln als Spiegelstriche. Ändere keine Datei. Antworte in genau zwei Blöcken: zuerst eine kurze deutsche ",
+        "Liste der Änderungen, ein Punkt je Zeile, zwischen <aenderungen> und </aenderungen>, dann die komplette ",
+        "neue CLAUDE.md zwischen <claude> und </claude>."
+    );
+    const BAURUNDEN: &'static str = "100";
+    const LESEN: &'static str = "Read,Glob,Grep";
+    const TEILE: usize = 8;
+    const GROESSE: usize = 60_000;
+    const PRUEFZEIT: Duration = Duration::from_secs(90 * 60);
+    const RUNDEN_SICHTEN: &'static str = "2";
+    const RUNDEN_REPARATUR: &'static str = "40";
+    const RUNDEN_PLANEN: &'static str = "30";
+    const RUNDEN_REGELN: &'static str = "30";
+    const RUNDEN_CHRONIK: &'static str = "1";
+    const GRUEN: &'static str = "ERGEBNIS: GRÜN";
+    const TITEL: &'static str = "TITEL:";
+    const PFEIL: &'static str = "→ ";
+    const LOGENDE: &'static str = ".log";
+    const LOGZEILEN: usize = 30;
+    const TEIL: usize = 1500;
+    const WEG: usize = 300;
+    const PLANANTWORT: usize = 3000;
+    const GRUND: usize = 3000;
+    const BAUGRUND: usize = 1500;
+    const NACHPRUEFUNG: usize = 4000;
+    const VORHER_BERICHT: usize = 8000;
+    const TITELLAENGE: usize = 80;
+    const AENDERUNGEN: usize = 30;
+    const MINDESTFASSUNG: usize = 50;
+    const AUSGELASSEN: &'static [&'static str] = &["target", "node_modules"];
+
+    fn frage(aufgabe: &str, runden: &str, auftrag: String, ordner: &Path) -> Result<KiFrage, String> {
+        KiFrage::neu(aufgabe, runden, auftrag, ordner)
+    }
+
+    fn stellen(&self, frage: Result<KiFrage, String>, schluessel: &str, lage: &mut Kassenlage, reparatur: bool) -> KiAntwort {
+        match frage {
+            Ok(frage) => self.fragen(&frage, schluessel, &mut lage.kasse, reparatur),
+            Err(grund) => KiAntwort::gescheitert(format!("Auftrag an die KI abgelehnt: {grund}")),
+        }
+    }
+
+    fn stempel(&self) -> String {
+        Uhr::stempel((self.jetzt)() as i64)
+    }
+
+    fn mitgeben(&self, kennung: &str) -> String {
+        let anweisungen = Anweisungen::oeffnen(&self.orte.anweisungen).als_text();
+        let mut text = if anweisungen.is_empty() { String::new() } else { format!("\n\n{anweisungen}") };
+        text.push_str(&Momentaufnahme { ordner: self.orte.moment.clone() }.ueberblick(kennung));
+        text.push_str(&Roadmap { ordner: self.orte.roadmap.clone() }.kurz(kennung));
+        text
+    }
+
+    fn auftrag(&self, bericht: &str, vorher: &str, kennung: &str) -> String {
+        Vorlage::fuellen(Self::REPARIEREN, &[("bericht", bericht), ("anweisungen", &self.mitgeben(kennung)), ("vorher", vorher)])
+    }
+
+    fn protokollpfade(&self, bericht: &str) -> Vec<String> {
+        let anfang = format!("{}{}/", Self::PFEIL, self.orte.pruef.to_string_lossy().trim_end_matches('/'));
+        let mut pfade: Vec<String> = Vec::new();
+        for (stelle, _) in bericht.match_indices(&anfang) {
+            let pfad = &bericht[stelle + Self::PFEIL.len()..];
+            let wort = &pfad[..pfad.find(char::is_whitespace).unwrap_or(pfad.len())];
+            let mindest = anfang.len() - Self::PFEIL.len() + 1;
+            let Some(ende) = wort.rfind(Self::LOGENDE).filter(|ende| *ende >= mindest) else { continue };
+            let pfad = wort[..ende + Self::LOGENDE.len()].to_owned();
+            if !pfade.contains(&pfad) {
+                pfade.push(pfad);
+            }
+        }
+        pfade
+    }
+
+    fn protokolle(&self, bericht: &str) -> String {
+        let teile: Vec<String> = self
+            .protokollpfade(bericht)
+            .into_iter()
+            .filter_map(|pfad| {
+                let inhalt = fs::read(&pfad).ok()?;
+                let text = String::from_utf8_lossy(&inhalt);
+                let zeilen: Vec<&str> = text.lines().collect();
+                let name = Path::new(&pfad).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                Some(format!("--- {name}\n{}", zeilen[zeilen.len().saturating_sub(Self::LOGZEILEN)..].join("\n")))
+            })
+            .collect();
+        teile.join("\n\n")
+    }
+
+    fn urteil(antwort: &str) -> JsonWert {
+        let leer = JsonWert::Tafel(Vec::new());
+        let (Some(anfang), Some(ende)) = (antwort.find('{'), antwort.rfind('}')) else { return leer };
+        if ende < anfang {
+            return leer;
+        }
+        match JsonLeser::lesen(&antwort.as_bytes()[anfang..=ende]) {
+            Ok(urteil @ JsonWert::Tafel(_)) => urteil,
+            _ => leer,
+        }
+    }
+
+    fn sichtung(antwort: &str, protokolle: &str, kosten: f64) -> Sichtung {
+        let urteil = Self::urteil(antwort);
+        let text = |name: &str, sonst: &str| urteil.feld(name).map_or_else(|| sonst.to_owned(), |wert| Strom::wort(Some(wert)));
+        Sichtung {
+            art: text("art", "code"),
+            schwer: KiAntwort::wahr(urteil.feld("schwer")) || protokolle.contains("Undefined Behavior"),
+            grund: text("grund", "Sichtung unklar, wird als Codefehler behandelt."),
+            kosten,
+        }
+    }
+
+    fn sichten(&self, bericht: &str, schluessel: &str, lage: &mut Kassenlage) -> Sichtung {
+        let protokolle = self.protokolle(bericht);
+        let mut auftrag = Vorlage::fuellen(Self::SICHTEN, &[("bericht", bericht)]);
+        if !protokolle.is_empty() {
+            auftrag.push_str(&format!("\n\nLetzte Zeilen der roten Protokolle:\n{protokolle}"));
+        }
+        let antwort = self.stellen(Self::frage("sichten", Self::RUNDEN_SICHTEN, auftrag, &self.orte.strecke), schluessel, lage, false);
+        let sichtung = Self::sichtung(&antwort.text, &protokolle, antwort.kosten);
+        Self::log("sichten", &[("art", &sichtung.art), ("schwer", if sichtung.schwer { "ja" } else { "nein" }), ("kosten", &format!("{:.4} $", sichtung.kosten)), ("ergebnis", &sichtung.grund)]);
+        sichtung
+    }
+
+    fn ordner(pfad: &Path) -> Result<(), String> {
+        fs::create_dir_all(pfad).map_err(|grund| format!("{} ließ sich nicht anlegen: {grund}", pfad.to_string_lossy()))
+    }
+
+    fn name(ziel: &Path) -> String {
+        ziel.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    fn verlauf(&self, projekt: &Projekt, art: &str) -> Result<PathBuf, String> {
+        let ziel = self.orte.berichte.join(format!("{}-{}-{art}", projekt.kennung, self.stempel()));
+        Self::ordner(&ziel)?;
+        Ok(ziel.join("verlauf.jsonl"))
+    }
+
+    fn vorbereiten(&self, projekt: &Projekt, lage: &Kassenlage) -> Result<String, Kiergebnis> {
+        let Some(schluessel) = self.schluessel(Some(&projekt.kennung)) else {
+            Self::log("schluessel", &[("projekt", &projekt.kennung), ("ergebnis", "kein API-Schlüssel, KI-Hilfe übersprungen")]);
+            return Err(Kiergebnis::OhneSchluessel);
+        };
+        match self.hindernis(projekt, &lage.kasse, &lage.liste, &lage.console) {
+            Some(grund) => Err(Kiergebnis::Aufgeschoben { grund }),
+            None => Ok(schluessel),
+        }
+    }
+
+    fn protokolliert(was: &str, projekt: &Projekt, lauf: impl FnOnce() -> Result<Kiergebnis, String>) -> Result<Kiergebnis, String> {
+        let beginn = Instant::now();
+        let ergebnis = lauf();
+        let bericht = match &ergebnis {
+            Ok(ergebnis) => ergebnis.kurz(),
+            Err(grund) => format!("Fehler: {grund}"),
+        };
+        Self::log(was, &[("projekt", &projekt.kennung), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &bericht)]);
+        ergebnis
+    }
+
+    fn helfen(&self, projekt: &Projekt, bericht: &str, lage: &mut Kassenlage) -> Result<Kiergebnis, String> {
+        Self::protokolliert("helfen", projekt, || {
+            let schluessel = match self.vorbereiten(projekt, lage) {
+                Ok(schluessel) => schluessel,
+                Err(ergebnis) => return Ok(ergebnis),
+            };
+            let stempel = self.stempel();
+            let ziel = self.orte.berichte.join(format!("{}-{stempel}", projekt.kennung));
+            Self::ordner(&ziel)?;
+            let verlauf = ziel.join("verlauf.jsonl");
+            let urteil = self.sichten(bericht, &schluessel, lage);
+            let schwer = if urteil.schwer { "schwer" } else { "normal" };
+            Strom::eintragen(&verlauf, "haiku", "denkt", &format!("Sichtung: {}, {schwer}. {}", urteil.art, urteil.grund));
+            let mut stufen = vec![format!("### Haiku sichtet ({:.3} $)\n\n{}, {schwer}: {}", urteil.kosten, urteil.art, urteil.grund)];
+            if urteil.art == "umgebung" {
+                Self::schreiben(&ziel, projekt, &stempel, bericht, &stufen)?;
+                return Ok(Kiergebnis::Umgebung { name: Self::name(&ziel), grund: urteil.grund });
+            }
+            let kopie = self.kopieren(projekt, &stempel, None)?;
+            let aufgabe = if urteil.schwer { "reparatur_schwer" } else { "reparatur" };
+            let modell = Modelltafel::fuer(aufgabe)?;
+            let frage = Self::frage(aufgabe, Self::RUNDEN_REPARATUR, self.auftrag(bericht, "", &projekt.kennung), &kopie).map(|frage| frage.mit_werkzeugen(Self::WERKZEUGE, "").mit_verlauf(&verlauf));
+            let mut antwort = self.stellen(frage, &schluessel, lage, true);
+            stufen.push(format!("### {} repariert ({:.2} $)\n\n{}", Claude::<Prozesse>::gross(modell), antwort.kosten, antwort.text));
+            let stark = Modelltafel::fuer("reparatur_schwer")?;
+            if modell != stark && !antwort.text.contains(Self::GRUEN) && lage.sperre(true).is_none() {
+                let vorher = Vorlage::fuellen(Self::VORHER, &[("antwort", &antwort.text)]);
+                let frage = Self::frage("reparatur_schwer", Self::RUNDEN_REPARATUR, self.auftrag(bericht, &vorher, &projekt.kennung), &kopie)
+                    .map(|frage| frage.mit_werkzeugen(Self::WERKZEUGE, "").mit_verlauf(&verlauf));
+                antwort = self.stellen(frage, &schluessel, lage, true);
+                stufen.push(format!("### {} übernimmt ({:.2} $)\n\n{}", Claude::<Prozesse>::gross(stark), antwort.kosten, antwort.text));
+            }
+            let arbeit = Kiarbeit { kopie, ziel, stempel, verlauf: None, stufen };
+            let abschluss = self.abschliessen(projekt, arbeit, bericht, &antwort.text, &urteil.grund, lage)?;
+            Ok(Kiergebnis::Fertig { abschluss, grund: String::new() })
+        })
+    }
+
+    fn plan(antwort: &str) -> (Vec<String>, Vec<String>) {
+        let plan = antwort.trim().lines().rev().find_map(|zeile| JsonLeser::lesen(zeile.trim().trim_matches('`').as_bytes()).ok()).unwrap_or(JsonWert::Nichts);
+        let liste = |name: &str, laenge: usize| -> Vec<String> {
+            match plan.feld(name) {
+                Some(JsonWert::Liste(eintraege)) => {
+                    eintraege.iter().map(|eintrag| Strom::wort(Some(eintrag)).trim().to_owned()).filter(|eintrag| !eintrag.is_empty()).map(|eintrag| Vorlage::anfang(&eintrag, laenge)).collect()
+                }
+                _ => Vec::new(),
+            }
+        };
+        (liste("teile", Self::TEIL).into_iter().take(Self::TEILE).collect(), liste("weggelassen", Self::WEG))
+    }
+
+    fn planen(&self, projekt: &Projekt, auftrag: &str, lage: &mut Kassenlage) -> Result<Kiergebnis, String> {
+        Self::protokolliert("planen", projekt, || {
+            let schluessel = match self.vorbereiten(projekt, lage) {
+                Ok(schluessel) => schluessel,
+                Err(ergebnis) => return Ok(ergebnis),
+            };
+            let text = Vorlage::fuellen(Self::PLANEN, &[("auftrag", &format!("{auftrag}{}", self.mitgeben(&projekt.kennung))), ("grenze", &Self::TEILE.to_string())]);
+            let verlauf = self.verlauf(projekt, "plan")?;
+            let frage = Self::frage("planen", Self::RUNDEN_PLANEN, text, &projekt.ordner).map(|frage| frage.mit_werkzeugen(Self::LESEN, "").mit_verlauf(&verlauf));
+            let antwort = self.stellen(frage, &schluessel, lage, false);
+            let (teile, weggelassen) = Self::plan(&antwort.text);
+            Ok(Kiergebnis::Plan { teile, weggelassen, antwort: Vorlage::ende(&antwort.text, Self::PLANANTWORT) })
+        })
+    }
+
+    fn block<'a>(antwort: &'a str, name: &str) -> Option<&'a str> {
+        let (auf, zu) = (format!("<{name}>"), format!("</{name}>"));
+        let anfang = antwort.find(&auf)? + auf.len();
+        let ende = antwort[anfang..].find(&zu)?;
+        Some(&antwort[anfang..anfang + ende])
+    }
+
+    fn regelvorschlag(antwort: &str, kosten: f64) -> Kiergebnis {
+        let neu = Self::block(antwort, "claude").map(str::trim).filter(|neu| neu.chars().count() >= Self::MINDESTFASSUNG);
+        let Some(neu) = neu else { return Kiergebnis::Gescheitert { grund: "Die KI hat keine neue Fassung geliefert.".into(), kosten } };
+        let aenderungen = Self::block(antwort, "aenderungen")
+            .unwrap_or_default()
+            .lines()
+            .map(|zeile| zeile.trim().trim_start_matches(['-', '*', '•', ' ']).trim().to_owned())
+            .filter(|punkt| !punkt.is_empty())
+            .take(Self::AENDERUNGEN)
+            .collect();
+        Kiergebnis::Vorschlag { aenderungen, text: format!("{}\n", Vorlage::anfang(neu, Self::GROESSE)), kosten: format!("{kosten:.2}").parse().unwrap_or(0.0) }
+    }
+
+    fn regeln(&self, projekt: &Projekt, hinweis: &str, lage: &mut Kassenlage) -> Result<Kiergebnis, String> {
+        Self::protokolliert("regeln", projekt, || {
+            let Some(schluessel) = self.schluessel(Some(&projekt.kennung)) else { return Ok(Kiergebnis::OhneSchluessel) };
+            if let Some(grund) = lage.sperre(true) {
+                return Ok(Kiergebnis::Wartet { grund });
+            }
+            let vorhanden = [projekt.regelwerk(), projekt.ordner.join(Projekt::REGELDATEI)].iter().any(|pfad| fs::read(pfad).is_ok());
+            let alt = if vorhanden { Vorlage::anfang(&projekt.regeln_lesen(), Self::GROESSE) } else { "(es gibt noch keine CLAUDE.md)".to_owned() };
+            let hinweis = format!("{}{}", if hinweis.is_empty() { "kein besonderer Hinweis" } else { hinweis }, Momentaufnahme { ordner: self.orte.moment.clone() }.ueberblick(&projekt.kennung));
+            let heute = Uhr::tagtext(Uhr::ortstag((self.jetzt)() as i64));
+            let text = Vorlage::fuellen(Self::REGELN, &[("alt", &alt), ("hinweis", &hinweis), ("heute", &heute)]);
+            let verlauf = self.verlauf(projekt, "regeln")?;
+            let frage = Self::frage("regeln", Self::RUNDEN_REGELN, text, &projekt.ordner).map(|frage| frage.mit_werkzeugen(Self::LESEN, "").mit_verlauf(&verlauf));
+            let antwort = self.stellen(frage, &schluessel, lage, false);
+            Ok(Self::regelvorschlag(&antwort.text, antwort.kosten))
+        })
+    }
+
+    fn git(&self, ordner: &Path) -> Git<P> {
+        Git::mit(ordner, None, Git::<P>::QUELLE, self.prozess.clone())
+    }
+
+    fn fortsetzen(&self, kopie: &Path, vorher: &str) -> bool {
+        if vorher.is_empty() {
+            return false;
+        }
+        let flicken = self.orte.berichte.join(vorher).join("reparatur.patch");
+        if !flicken.is_file() {
+            return false;
+        }
+        let ergebnis = match self.git(kopie).aufruf(&["apply", "--whitespace=nowarn", &flicken.to_string_lossy()], None) {
+            Ok(_) => format!("vorigen Versuch {vorher} eingespielt, es geht dort weiter"),
+            Err(fehler) => {
+                Self::log("fortsetzen", &[("wo", &kopie.to_string_lossy()), ("ergebnis", &format!("vorigen Versuch {vorher} nicht eingespielt, neuer Anfang: {fehler}"))]);
+                return false;
+            }
+        };
+        Self::log("fortsetzen", &[("wo", &kopie.to_string_lossy()), ("ergebnis", &ergebnis)]);
+        true
+    }
+
+    fn titel(antwort: &str, teil: &str) -> String {
+        let anfaenge = std::iter::once(0).chain(antwort.match_indices('\n').map(|(stelle, _)| stelle + 1));
+        for anfang in anfaenge {
+            let Some(rest) = antwort[anfang..].strip_prefix(Self::TITEL) else { continue };
+            let nach = rest.trim_start();
+            let zeile = &nach[..nach.find('\n').unwrap_or(nach.len())];
+            if !zeile.is_empty() {
+                return zeile.trim().to_owned();
+            }
+            if rest[..rest.len() - nach.len()].chars().any(|zeichen| zeichen != '\n') {
+                return String::new();
+            }
+        }
+        Vorlage::anfang(teil.trim().lines().next().unwrap_or_default(), Self::TITELLAENGE)
+    }
+
+    fn bauen(&self, projekt: &Projekt, bauteil: &Bauteil, lage: &mut Kassenlage) -> Result<Kiergebnis, String> {
+        Self::protokolliert("bauen", projekt, || {
+            let schluessel = match self.vorbereiten(projekt, lage) {
+                Ok(schluessel) => schluessel,
+                Err(ergebnis) => return Ok(ergebnis),
+            };
+            let stempel = self.stempel();
+            let ziel = self.orte.berichte.join(format!("{}-{stempel}", projekt.kennung));
+            Self::ordner(&ziel)?;
+            let verlauf = ziel.join("verlauf.jsonl");
+            let kopie = self.kopieren(projekt, &stempel, None)?;
+            let weiter = bauteil.versuche > 0 && self.fortsetzen(&kopie, &bauteil.vorher);
+            if weiter {
+                Strom::eintragen(&verlauf, "tower", "tut", &format!("spielt den vorigen Versuch {} ein und macht dort weiter", bauteil.vorher));
+            }
+            let vorher = if bauteil.versuche > 0 {
+                Vorlage::fuellen(
+                    Self::NOCHMAL,
+                    &[("versuche", &bauteil.versuche.to_string()), ("grund", &Vorlage::ende(&bauteil.grund, Self::GRUND)), ("weiter", if weiter { Self::WEITERMACHEN } else { Self::NEU_ANFANGEN })],
+                )
+            } else {
+                String::new()
+            };
+            let text = Vorlage::fuellen(Self::BAUEN, &[("auftrag", &bauteil.auftrag), ("teil", &bauteil.teil), ("anweisungen", &self.mitgeben(&projekt.kennung)), ("vorher", &vorher)]);
+            let frage = Self::frage("bauen", Self::BAURUNDEN, text, &kopie).map(|frage| frage.mit_werkzeugen(Self::WERKZEUGE, "").mit_verlauf(&verlauf));
+            let antwort = self.stellen(frage, &schluessel, lage, true);
+            let stufen = vec![format!("### Opus baut ({:.2} $)\n\n{}", antwort.kosten, antwort.text)];
+            let titel = Self::titel(&antwort.text, &bauteil.teil);
+            let arbeit = Kiarbeit { kopie, ziel, stempel, verlauf: Some(verlauf), stufen };
+            let abschluss = self.abschliessen(projekt, arbeit, &format!("Teil des Auftrags:\n\n{}", bauteil.teil), &antwort.text, &titel, lage)?;
+            let grund = if abschluss.nachpruefung.is_empty() { Vorlage::ende(&antwort.text, Self::BAUGRUND) } else { abschluss.nachpruefung.clone() };
+            Ok(Kiergebnis::Fertig { abschluss, grund })
+        })
+    }
+
+    fn abschreiben(quelle: &Path, ziel: &Path) -> io::Result<()> {
+        fs::copy(quelle, ziel)?;
+        let geaendert = fs::metadata(quelle)?.modified()?;
+        fs::File::options().write(true).open(ziel)?.set_modified(geaendert)
+    }
+
+    fn nachpruefen(&self, projekt: &Projekt, kopie: &Path) -> (i32, String) {
+        let status = projekt.statusdatei();
+        if let Ok(relativ) = status.strip_prefix(&projekt.ordner) {
+            let ziel = kopie.join(relativ);
+            let _ = ziel.parent().map(fs::create_dir_all).transpose().and_then(|_| Self::abschreiben(&status, &ziel));
+        }
+        match Befehl::neu(projekt.befehl()).im(kopie).mit_zeit(Self::PRUEFZEIT).roh(&self.prozess) {
+            Ok(ausgabe) => (ausgabe.code, Vorlage::ende(format!("{}{}", ausgabe.aus, ausgabe.fehler).trim(), Self::NACHPRUEFUNG)),
+            Err(Fehlschlag::Zeit { .. }) => (-1, format!("Zeitlimit der Nachprüfung von {} Minuten überschritten.", Self::PRUEFZEIT.as_secs() / 60)),
+            Err(Fehlschlag::Start { grund, .. }) => (-2, format!("Teststeuerung ließ sich nicht starten: {grund}")),
+            Err(anders) => (-2, format!("Teststeuerung ließ sich nicht starten: {anders}")),
+        }
+    }
+
+    fn baum(quelle: &Path, ziel: &Path) -> io::Result<()> {
+        fs::create_dir(ziel)?;
+        for eintrag in fs::read_dir(quelle)? {
+            let eintrag = eintrag?;
+            let name = eintrag.file_name();
+            if Self::AUSGELASSEN.iter().any(|ausgelassen| name == *ausgelassen) {
+                continue;
+            }
+            let (von, nach) = (eintrag.path(), ziel.join(&name));
+            let art = eintrag.file_type()?;
+            if art.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(&von)?, &nach)?;
+            } else if art.is_dir() {
+                Self::baum(&von, &nach)?;
+            } else {
+                Self::abschreiben(&von, &nach)?;
+            }
+        }
+        fs::set_permissions(ziel, fs::metadata(quelle)?.permissions())
+    }
+
+    fn kopieren(&self, projekt: &Projekt, stempel: &str, zweig: Option<&str>) -> Result<PathBuf, String> {
+        let kopie = self.orte.kopien.join(format!("{}-{stempel}", projekt.kennung));
+        if let Some(eltern) = kopie.parent() {
+            Self::ordner(eltern)?;
+        }
+        Self::baum(&projekt.ordner, &kopie).map_err(|grund| format!("Arbeitskopie {} ließ sich nicht anlegen: {grund}", kopie.to_string_lossy()))?;
+        if let Some(zweig) = zweig.filter(|zweig| !zweig.is_empty()) {
+            let git = self.git(&kopie);
+            git.aufruf(&["fetch", "--quiet", "origin", zweig], None)
+                .and_then(|_| git.aufruf(&["reset", "--quiet", "--hard", "FETCH_HEAD"], None))
+                .and_then(|_| git.aufruf(&["clean", "-fdq"], None))
+                .map_err(|fehler| fehler.to_string())?;
+        }
+        Self::log("kopieren", &[("projekt", &projekt.kennung), ("wo", &kopie.to_string_lossy()), ("ergebnis", "Arbeitskopie angelegt")]);
+        Ok(kopie)
+    }
+
+    fn chronik(&self, projekt: &Projekt, titel: &str, unterschied: &str, bericht: &str, lage: &mut Kassenlage) -> Vec<String> {
+        let Some(schluessel) = self.schluessel(Some(&projekt.kennung)) else { return Vec::new() };
+        if lage.sperre(false).is_some() {
+            return Vec::new();
+        }
+        let frage = Self::frage("chronik", Self::RUNDEN_CHRONIK, Chronist::auftrag(titel, unterschied, bericht), &self.orte.heim).map(|frage| frage.mit_werkzeugen("", Chronist::OHNE_WERKZEUGE));
+        Chronist::punkte(&self.stellen(frage, &schluessel, lage, false).text)
+    }
+
+    fn abschliessen(&self, projekt: &Projekt, arbeit: Kiarbeit, bericht: &str, antwort: &str, titel: &str, lage: &mut Kassenlage) -> Result<Abschluss, String> {
+        let Kiarbeit { kopie, ziel, stempel, verlauf, mut stufen } = arbeit;
+        let (mut gruen, mut nachpruefung) = (antwort.contains(Self::GRUEN), String::new());
+        if gruen {
+            if let Some(verlauf) = &verlauf {
+                Strom::eintragen(verlauf, "tower", "tut", "prüft selbst nach: Format, Clippy, Tests, Miri, Fuzz");
+            }
+            let (code, text) = self.nachpruefen(projekt, &kopie);
+            (gruen, nachpruefung) = (code == 0, text);
+            stufen.push(format!("### Tower prüft nach (Miri und Fuzz inklusive): {} (Code {code})\n\n{nachpruefung}", if gruen { "grün" } else { "rot" }));
+            if let Some(verlauf) = &verlauf {
+                Strom::eintragen(verlauf, "tower", "ende", if gruen { "Nachprüfung grün" } else { "Nachprüfung rot" });
+            }
+        }
+        let git = self.git(&kopie);
+        let unterschied = match git.aufruf(&["add", "-A"], None).and_then(|_| git.aufruf(&["diff", "--cached", "--binary", "HEAD"], None)) {
+            Ok(unterschied) => unterschied,
+            Err(fehler) => {
+                stufen.push(format!("### Änderung nicht lesbar\n\n{fehler}"));
+                String::new()
+            }
+        };
+        if !unterschied.is_empty() {
+            fs::write(ziel.join("reparatur.patch"), format!("{unterschied}\n")).map_err(|grund| format!("reparatur.patch nicht geschrieben: {grund}"))?;
+        }
+        if !unterschied.is_empty() && gruen {
+            let punkte = self.chronik(projekt, titel, &unterschied, antwort, lage);
+            if !punkte.is_empty() {
+                let inhalt: String = punkte.iter().map(|punkt| format!("- {punkt}\n")).collect();
+                if let Err(fehler) = fs::write(ziel.join("chronik.md"), inhalt) {
+                    stufen.push(format!("### Changelog nicht geschrieben\n\n{fehler}"));
+                }
+            }
+        } else if unterschied.is_empty() {
+            stufen.push(
+                "### Keine Änderung für GitHub\n\nDie KI hat nichts an Dateien geändert, die auf GitHub liegen. Änderungen an Dateien, die Git ausschließt (zum Beispiel tools/ oder CHANGELOG.md), kommen in keinen Pull Request.".into(),
+            );
+        }
+        let _ = fs::remove_dir_all(&kopie);
+        Self::schreiben(&ziel, projekt, &stempel, bericht, &stufen)?;
+        Self::log(
+            "abschliessen",
+            &[("projekt", &projekt.kennung), ("wo", &ziel.to_string_lossy()), ("patch", if unterschied.is_empty() { "nein" } else { "ja" }), ("ergebnis", if gruen { "grün" } else { "rot" })],
+        );
+        Ok(Abschluss { name: Self::name(&ziel), gruen, nachpruefung, patch: !unterschied.is_empty(), titel: titel.to_owned() })
+    }
+
+    fn nacharbeiten(&self, projekt: &Projekt, stand: &JsonWert, lage: &mut Kassenlage) -> Result<Kiergebnis, String> {
+        Self::protokolliert("nacharbeiten", projekt, || {
+            let schluessel = match self.vorbereiten(projekt, lage) {
+                Ok(schluessel) => schluessel,
+                Err(ergebnis) => return Ok(ergebnis),
+            };
+            let pflicht = |name: &str| stand.feld(name).ok_or_else(|| format!("Stand der Nacharbeit ohne {name}"));
+            let JsonWert::Liste(ablehnungen) = pflicht("ablehnungen")? else { return Err("Stand der Nacharbeit ohne Liste der Ablehnungen".into()) };
+            let (zweig, version) = (Strom::wort(Some(pflicht("zweig")?)), Strom::wort(Some(pflicht("version")?)));
+            let stempel = self.stempel();
+            let ziel = self.orte.berichte.join(format!("{}-{stempel}", projekt.kennung));
+            Self::ordner(&ziel)?;
+            let gruende = ablehnungen
+                .iter()
+                .map(|eintrag| format!("- {}", eintrag.feld("grund").filter(|grund| KiAntwort::wahr(Some(grund))).map_or_else(|| "kein Grund genannt".to_owned(), |grund| Strom::wort(Some(grund)))))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let vorher = stand
+                .feld("bericht")
+                .and_then(|bericht| fs::read(self.orte.berichte.join(Strom::wort(Some(bericht))).join("bericht.md")).ok())
+                .map_or_else(|| "nicht mehr vorhanden".to_owned(), |inhalt| Vorlage::ende(&String::from_utf8_lossy(&inhalt), Self::VORHER_BERICHT));
+            let kopie = self.kopieren(projekt, &stempel, Some(&zweig))?;
+            let text = Vorlage::fuellen(Self::NACHARBEIT, &[("version", &version), ("gruende", &gruende), ("vorher", &vorher), ("anweisungen", &self.mitgeben(&projekt.kennung))]);
+            let frage = Self::frage("nacharbeit", Self::RUNDEN_REPARATUR, text, &kopie).map(|frage| frage.mit_werkzeugen(Self::WERKZEUGE, "").mit_verlauf(ziel.join("verlauf.jsonl")));
+            let antwort = self.stellen(frage, &schluessel, lage, true);
+            let stufen = vec![format!("### Opus arbeitet nach Ablehnung weiter ({:.2} $)\n\nGründe des Nutzers:\n{gruende}\n\n{}", antwort.kosten, antwort.text)];
+            let titel = Strom::wort(stand.feld("titel"));
+            let arbeit = Kiarbeit { kopie, ziel, stempel, verlauf: None, stufen };
+            let abschluss = self.abschliessen(projekt, arbeit, &format!("Nacharbeit an Version {version}"), &antwort.text, &titel, lage)?;
+            Ok(Kiergebnis::Fertig { abschluss, grund: String::new() })
+        })
+    }
+
+    fn schreiben(ziel: &Path, projekt: &Projekt, stempel: &str, bericht: &str, stufen: &[String]) -> Result<(), String> {
+        let inhalt = format!("# {} {stempel}\n\n## Prüfung\n\n{bericht}\n\n## KI\n\n{}\n", projekt.titel(), stufen.join("\n\n"));
+        fs::write(ziel.join("bericht.md"), inhalt).map_err(|grund| format!("bericht.md nicht geschrieben: {grund}"))
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Kiergebnis {
+    fn kurz(&self) -> String {
+        match self {
+            Self::OhneSchluessel => "kein API-Schlüssel, übersprungen".into(),
+            Self::Aufgeschoben { grund } => format!("aufgeschoben: {grund}"),
+            Self::Wartet { grund } => format!("wartet: {grund}"),
+            Self::Umgebung { name, grund } => format!("umgebung {name}: {grund}"),
+            Self::Fertig { abschluss, .. } => format!("fertig {}: {}, Patch {}", abschluss.name, if abschluss.gruen { "grün" } else { "rot" }, if abschluss.patch { "ja" } else { "nein" }),
+            Self::Plan { teile, weggelassen, .. } => format!("Plan mit {} Teilen, {} weggelassen", teile.len(), weggelassen.len()),
+            Self::Vorschlag { aenderungen, kosten, .. } => format!("Vorschlag mit {} Änderungen ({kosten:.2} $)", aenderungen.len()),
+            Self::Gescheitert { grund, kosten } => format!("gescheitert ({kosten:.2} $): {grund}"),
+        }
     }
 }
 
@@ -12660,6 +13499,133 @@ mod tests {
             Tagebuch, Warteschlange,
         };
 
+        mod kihilfe {
+            use crate::{Chronist, Claude, Dice, KiHilfe, Kiergebnis, Kiorte, Prozesse, Vorlage};
+
+            type Hilfe = KiHilfe<Claude, Prozesse>;
+
+            const STUECKE: &[&str] = &[
+                "{",
+                "}",
+                "{{",
+                "}}",
+                "\"",
+                ":",
+                ",",
+                "[",
+                "]",
+                "\n",
+                " ",
+                "`",
+                "-",
+                "* ",
+                "• ",
+                "ü",
+                "→ ",
+                "/srv/pruef/",
+                ".log",
+                "TITEL:",
+                "ERGEBNIS: GRÜN",
+                "\"art\"",
+                "\"umgebung\"",
+                "\"schwer\"",
+                "true",
+                "null",
+                "\"teile\"",
+                "\"weggelassen\"",
+                "<claude>",
+                "</claude>",
+                "<aenderungen>",
+                "</aenderungen>",
+                "Undefined Behavior",
+                "diff --git a/",
+                "x",
+                "{bericht}",
+                "{a}",
+                "\t",
+                "\r",
+                "1.5",
+            ];
+
+            fn antwort(dice: &mut Dice) -> String {
+                (0..dice.bis(60)).map(|_| STUECKE[dice.bis(STUECKE.len() as u64) as usize]).collect()
+            }
+
+            #[test]
+            fn vorlage_haelt_auf_beliebigen_mustern() {
+                let mut dice = Dice::new(0x4b69_0001);
+                for _ in 0..Dice::rounds(400) {
+                    let muster = antwort(&mut dice);
+                    let wert = antwort(&mut dice);
+                    let ohne = Vorlage::fuellen(&muster, &[]);
+                    assert!(ohne.len() <= muster.len(), "ohne Werte wird nichts länger: {muster:?}");
+                    let maskiert = muster.replace('{', "{{").replace('}', "}}");
+                    assert_eq!(Vorlage::fuellen(&maskiert, &[("a", &wert)]), muster, "verdoppelte Klammern ergeben das Original");
+                    assert_eq!(Vorlage::fuellen("{a}", &[("a", &wert)]), wert, "Werte werden nie erneut ausgewertet");
+                    let zahl = dice.bis(200) as usize;
+                    assert!(Vorlage::ende(&muster, zahl).chars().count() <= zahl && Vorlage::anfang(&muster, zahl).chars().count() <= zahl);
+                }
+            }
+
+            #[test]
+            fn antwort_leser_halten_auf_zufaelligen_und_verdorbenen_antworten() {
+                let mut dice = Dice::new(0x4b69_0002);
+                let hilfe = Hilfe::mit(Claude::neu(), "/x".into(), "/x".into(), || 0.0).mit_werkstatt(Prozesse, Kiorte::unter(std::path::Path::new("/srv/pruef")));
+                for _ in 0..Dice::rounds(600) {
+                    let text = antwort(&mut dice);
+                    let protokolle = if dice.bis(2) == 0 { "Undefined Behavior" } else { "" };
+                    let sichtung = Hilfe::sichtung(&text, protokolle, 0.5);
+                    assert!(sichtung.kosten == 0.5 && (protokolle.is_empty() || sichtung.schwer));
+                    if !text.contains('{') {
+                        assert_eq!((sichtung.art.as_str(), sichtung.schwer, sichtung.grund.as_str()), ("code", !protokolle.is_empty(), "Sichtung unklar, wird als Codefehler behandelt."));
+                    }
+                    let (teile, weg) = Hilfe::plan(&text);
+                    assert!(teile.len() <= 8 && teile.iter().all(|teil| !teil.is_empty() && teil.chars().count() <= 1500 && teil.trim() == teil));
+                    assert!(weg.iter().all(|punkt| !punkt.is_empty() && punkt.chars().count() <= 300));
+                    match Hilfe::regelvorschlag(&text, 0.125) {
+                        Kiergebnis::Vorschlag { aenderungen, text: neu, kosten } => {
+                            assert!(neu.ends_with('\n') && neu.trim().chars().count() >= 50 && aenderungen.len() <= 30 && aenderungen.iter().all(|punkt| !punkt.is_empty()));
+                            assert!((kosten - 0.13).abs() < 1e-9 || (kosten - 0.12).abs() < 1e-9);
+                        }
+                        Kiergebnis::Gescheitert { grund, .. } => assert_eq!(grund, "Die KI hat keine neue Fassung geliefert."),
+                        anders => panic!("unerwartet: {anders:?}"),
+                    }
+                    let titel = Hilfe::titel(&text, &text);
+                    assert!(!titel.contains('\n'), "{titel:?}");
+                    let pfade = hilfe.protokollpfade(&text);
+                    assert!(
+                        pfade.iter().all(|pfad| pfad.starts_with("/srv/pruef/") && pfad.ends_with(".log") && pfad.len() > "/srv/pruef/.log".len() && !pfad.contains(char::is_whitespace)),
+                        "{pfade:?}"
+                    );
+                    assert!(pfade.iter().enumerate().all(|(stelle, pfad)| !pfade[..stelle].contains(pfad)), "jeder Pfad einmal wie dict.fromkeys");
+                    let punkte = Chronist::punkte(&text);
+                    assert!(punkte.len() <= 4 && punkte.iter().all(|punkt| punkt.chars().count() <= 220));
+                    let auftrag = Chronist::auftrag("T", &text, &text);
+                    assert!(auftrag.starts_with("Schreibe für den CHANGELOG") && !auftrag.contains("{dateien}"));
+                }
+            }
+
+            #[test]
+            fn antwort_leser_treffen_die_python_faelle() {
+                let urteil = Hilfe::sichtung("Mein Urteil: {\"art\": \"umgebung\", \"schwer\": 1, \"grund\": \"Netz weg.\"} fertig", "", 0.01);
+                assert_eq!((urteil.art.as_str(), urteil.schwer, urteil.grund.as_str()), ("umgebung", true, "Netz weg."));
+                let liste = Hilfe::sichtung("[{\"art\": \"umgebung\"}]", "", 0.0);
+                assert_eq!(liste.art, "umgebung", "re.search sucht von der ersten {{ bis zur letzten }}");
+                assert_eq!(Hilfe::sichtung("{\"art\": null}", "", 0.0).art, "None", "Python setzt None ein, das ist nie umgebung");
+                assert_eq!(Hilfe::sichtung("} {", "", 0.0).art, "code");
+                assert_eq!(Hilfe::titel("a\nTITEL:\n  Zweite Zeile\nb", "t"), "Zweite Zeile", "\\s* geht wie Python über Zeilenenden");
+                assert_eq!(Hilfe::titel("TITEL:  \n", "t"), "", "(.+) fängt Leerzeichen, strip macht es leer");
+                assert_eq!(Hilfe::titel("TITEL:  \nx", "t"), "x", "\\s* zuerst gierig über das Zeilenende");
+                assert_eq!(Hilfe::titel("xTITEL: nein\n", " erste\nzweite"), "erste");
+                assert_eq!(Hilfe::titel("", ""), "");
+                let hilfe = Hilfe::mit(Claude::neu(), "/x".into(), "/x".into(), || 0.0).mit_werkstatt(Prozesse, Kiorte::unter(std::path::Path::new("/srv/pruef")));
+                assert_eq!(hilfe.protokollpfade("→ /srv/pruef/a.log, → /srv/pruef/b/c.log.log x → /srv/pruef/.log → /srv/pruef/a.log"), ["/srv/pruef/a.log", "/srv/pruef/b/c.log.log"]);
+                assert_eq!(Chronist::punkte(" - eins \n-zwei\n- \u{a0}drei\n- 4\n- 5\n- 6"), ["eins", "drei", "4", "5"]);
+                assert!(Chronist::auftrag("T", "diff --git a/src/x.rs b/src/x.rs\n diff --git a/nein\n", "B").contains("Geänderte Dateien:\nsrc/x.rs\n\n"));
+                assert!(Chronist::auftrag("T", "", "B").contains("Geänderte Dateien:\nkeine\n\n"));
+            }
+        }
+
         fn kleinname(dice: &mut Dice) -> String {
             (0..1 + dice.bis(6)).map(|_| char::from(b'a' + dice.bis(4) as u8)).collect()
         }
@@ -15080,6 +16046,468 @@ mod tests {
                 assert_eq!(String::from_utf8_lossy(&fs::read(wurzel.join("srv/auftrag/console.json")).expect("console.json")), String::from_utf8_lossy(CONSOLE));
                 assert!(!protokoll.contains("Console0123456789abcdef"), "kein Schlüssel im Protokoll: {protokoll}");
                 fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            type Hilfe = KiHilfe<Claude, crate::Prozesse>;
+
+            fn python_text(klasse: &str, name: &str) -> String {
+                let gesamt = include_str!("../strecke/strecke.py");
+                let anfang = gesamt.find(&format!("\nclass {klasse}(")).unwrap_or_else(|| panic!("{klasse} fehlt in strecke.py"));
+                let quelle = &gesamt[anfang..anfang + 1 + gesamt[anfang + 1..].find("\nclass ").unwrap_or(gesamt.len() - anfang - 1)];
+                let kopf = format!("\n    {name} = ");
+                let start = quelle.find(&kopf).unwrap_or_else(|| panic!("{name} fehlt in {klasse}")) + kopf.len();
+                let mut zeichen = quelle[start..].chars().peekable();
+                let mut text = String::new();
+                if zeichen.peek() == Some(&'(') {
+                    zeichen.next();
+                }
+                loop {
+                    while zeichen.peek().is_some_and(|zeichen| zeichen.is_whitespace()) {
+                        zeichen.next();
+                    }
+                    if zeichen.peek() != Some(&'"') {
+                        break;
+                    }
+                    zeichen.next();
+                    while let Some(eins) = zeichen.next() {
+                        match eins {
+                            '"' => break,
+                            '\\' => match zeichen.next() {
+                                Some('n') => text.push('\n'),
+                                Some(anders) => text.push(anders),
+                                None => break,
+                            },
+                            anders => text.push(anders),
+                        }
+                    }
+                }
+                text
+            }
+
+            #[test]
+            fn prompts_sind_zeichen_fuer_zeichen_wie_python() {
+                for (name, rust) in [
+                    ("SICHTEN", Hilfe::SICHTEN),
+                    ("REPARIEREN", Hilfe::REPARIEREN),
+                    ("VORHER", Hilfe::VORHER),
+                    ("NACHARBEIT", Hilfe::NACHARBEIT),
+                    ("PLANEN", Hilfe::PLANEN),
+                    ("BAUEN", Hilfe::BAUEN),
+                    ("NOCHMAL", Hilfe::NOCHMAL),
+                    ("NEU_ANFANGEN", Hilfe::NEU_ANFANGEN),
+                    ("WEITERMACHEN", Hilfe::WEITERMACHEN),
+                    ("REGELN", Hilfe::REGELN),
+                    ("EINTRAG", crate::Chronist::EINTRAG),
+                    (
+                        "ANFANG",
+                        "Schreibe den CHANGELOG.md eines Softwareprojekts aus seiner Git-Geschichte. Commits, neueste zuerst, je Zeile Datum und Betreff:\n{log}\n\nJede Version erkennst du an \"Name x.y.z:\" im Betreff. Schreibe je Version einen Abschnitt \"## x.y.z (JJJJ-MM-TT)\" mit 1 bis 4 Zeilen, die mit \"- \" beginnen, neueste Version oben. Commits ohne Version gehören zur nächsthöheren Version darüber; gibt es keine, kommen sie unter \"## Unveröffentlicht\" ganz oben. Erste Zeile genau \"# Changelog\". Kurze, klare Sätze auf Deutsch für Nutzer des Projekts. Antworte nur mit dem Markdown.",
+                    ),
+                    ("WERKZEUGE", Hilfe::WERKZEUGE),
+                    ("BAURUNDEN", Hilfe::BAURUNDEN),
+                    ("LESEN", Hilfe::LESEN),
+                    ("OHNE_WERKZEUGE", crate::Chronist::OHNE_WERKZEUGE),
+                ] {
+                    let klasse = if ["EINTRAG", "ANFANG"].contains(&name) {
+                        "Chronist"
+                    } else if name == "OHNE_WERKZEUGE" {
+                        "RegelHelfer"
+                    } else {
+                        "KiHilfe"
+                    };
+                    let python = python_text(klasse, name);
+                    assert!(python.len() > 2, "{name} gelesen");
+                    assert_eq!(rust, python, "{name} weicht von strecke/strecke.py ab");
+                }
+                let python = include_str!("../strecke/strecke.py");
+                for stelle in [
+                    "    TEILE = 8\n",
+                    "    GROESSE = 60000\n",
+                    "    PRUEFZEIT = 90 * 60\n",
+                    "Modelltafel.fuer(\"sichten\"), \"2\", auftrag, Ort.STRECKE",
+                    "self.fragen(modell, \"40\", self.auftrag(bericht, \"\", projekt.kennung), kopie",
+                    "self.fragen(stark, \"40\"",
+                    "Modelltafel.fuer(\"planen\"), \"30\"",
+                    "Modelltafel.fuer(\"regeln\"), \"30\"",
+                    "Modelltafel.fuer(\"nacharbeit\"), \"40\"",
+                    "Modelltafel.fuer(\"chronik\"), \"1\", auftrag, Ort.HEIM",
+                    "[:self.TEILE]",
+                    "grund=grund[-3000:]",
+                    "antwort[-1500:]",
+                    "[-4000:]",
+                    "[-8000:]",
+                    "antwort[-3000:]",
+                    "r\"^TITEL:\\s*(.+)$\"",
+                    "r\"→ (/srv/pruef/\\S+\\.log)\"",
+                    ".splitlines()[-30:]",
+                    "shutil.ignore_patterns(\"target\", \"node_modules\")",
+                ] {
+                    assert!(python.contains(stelle), "Python hat sich geändert: {stelle}");
+                }
+                assert_eq!((Hilfe::TEILE, Hilfe::GROESSE, Hilfe::PRUEFZEIT), (8, 60_000, Duration::from_secs(5400)));
+                assert_eq!((Hilfe::RUNDEN_SICHTEN, Hilfe::RUNDEN_REPARATUR, Hilfe::RUNDEN_PLANEN, Hilfe::RUNDEN_REGELN, Hilfe::RUNDEN_CHRONIK), ("2", "40", "30", "30", "1"));
+            }
+
+            #[test]
+            fn vorlage_fuellt_wie_pythons_format() {
+                assert_eq!(crate::Vorlage::fuellen("{{\"a\": {a}}} {b}", &[("a", "1"), ("b", "{x}")]), "{\"a\": 1} {x}");
+                assert_eq!(
+                    crate::Vorlage::fuellen(Hilfe::NOCHMAL, &[("versuche", "3"), ("grund", "rot"), ("weiter", "los")]),
+                    "\n\nDieser Teil wurde schon 3-mal versucht und ist nicht grün geworden. Letzter Stand und Grund:\n\nrot\n\nlos"
+                );
+                let sichten = crate::Vorlage::fuellen(Hilfe::SICHTEN, &[("bericht", "B")]);
+                assert!(sichten.contains("Zeile JSON: {\"art\": \"code\" oder \"umgebung\"") && sichten.ends_with("ist nie schwer.\n\nBericht:\nB"), "{sichten}");
+                assert_eq!(crate::Vorlage::ende("äöü", 2), "öü");
+                assert_eq!(crate::Vorlage::anfang("äöü", 2), "äö");
+            }
+
+            type Werkstattaufruf = Vec<String>;
+
+            #[derive(Clone)]
+            struct Kiwerkstatt {
+                aufrufe: std::rc::Rc<RefCell<Vec<Werkstattaufruf>>>,
+                unterschied: String,
+                pruefung: Result<(i32, String), &'static str>,
+            }
+
+            impl Part for Kiwerkstatt {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Kiwerkstatt";
+            }
+
+            impl Foundation for Kiwerkstatt {}
+
+            impl Prozess for Kiwerkstatt {
+                fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+                    let mut teile: Vec<String> = befehl.argumente.iter().map(|teil| teil.to_string_lossy().into_owned()).collect();
+                    let ausgabe = |code: i32, aus: String| Ok(Ausgabe { code, aus, fehler: String::new() });
+                    if teile.first().is_some_and(|programm| programm == "git") {
+                        self.aufrufe.borrow_mut().push(teile.clone());
+                        return ausgabe(0, if teile.iter().any(|teil| teil == "diff") { self.unterschied.clone() } else { String::new() });
+                    }
+                    let ordner = befehl.ordner.clone().unwrap_or_default();
+                    teile.push(format!("status={}", ordner.join("target/strecke/status.json").is_file()));
+                    teile.push(format!("ausgelassen={}", !ordner.join("node_modules").exists() && !ordner.join("target/alt.o").exists()));
+                    teile.push(format!("zeit={}", befehl.zeit.as_secs()));
+                    self.aufrufe.borrow_mut().push(teile);
+                    match &self.pruefung {
+                        Ok((code, aus)) => Ok(Ausgabe { code: *code, aus: aus.clone(), fehler: "\nWarnung\n".into() }),
+                        Err("zeit") => Err(Fehlschlag::Zeit { kopf: befehl.kopf(), wo: befehl.wo(), sekunden: befehl.zeit.as_secs() }),
+                        Err(grund) => Err(Fehlschlag::Start { kopf: befehl.kopf(), grund: (*grund).to_owned() }),
+                    }
+                }
+            }
+
+            struct Aufbau {
+                wurzel: PathBuf,
+                hilfe: KiHilfe<Kiattrappe, Kiwerkstatt>,
+                projekt: crate::Projekt,
+                lage: crate::Kassenlage,
+                aufrufe: std::rc::Rc<RefCell<Vec<Werkstattaufruf>>>,
+            }
+
+            fn aufbau(name: &str, antworten: &[(&str, f64)], unterschied: &str, pruefung: Result<(i32, String), &'static str>) -> Aufbau {
+                let wurzel = crate::tests::ordner(name);
+                let ordner = wurzel.join("projekte/chat");
+                for (datei, inhalt) in
+                    [("src/main.rs", "fn main() {}\n"), ("target/alt.o", "alt"), ("target/strecke/status.json", "{}"), ("node_modules/x.js", "x"), ("Cargo.toml", "[package]\nname = \"chat\"\n")]
+                {
+                    fs::create_dir_all(ordner.join(datei).parent().expect("Ordner")).expect("Ordner");
+                    fs::write(ordner.join(datei), inhalt).expect("Datei");
+                }
+                std::os::unix::fs::symlink("src/main.rs", ordner.join("verweis")).expect("Verweis");
+                fs::create_dir_all(wurzel.join("regeln")).expect("Regeln");
+                fs::write(wurzel.join("regeln/chat.md"), "# Regeln\n\n- Immer testen.\n").expect("Regelwerk");
+                fs::create_dir_all(wurzel.join(".config/pruef")).expect("Schlüsselordner");
+                fs::write(wurzel.join(".config/pruef/anthropic-key"), format!("{SCHLUESSEL}\n")).expect("Schlüssel");
+                let liste = crate::Projektliste {
+                    datei: PathBuf::new(),
+                    daten: crate::JsonLeser::lesen(b"{\"projekte\": {\"chat\": {\"titel\": \"Chat\", \"budget\": 1000, \"befehl\": [\"pruefe\", \"alles\"]}}, \"chat_budget\": 1000.0}")
+                        .expect("Liste"),
+                };
+                let projekt = crate::Projekt::aus(&liste, "chat", &wurzel.join("projekte"), &wurzel.join("regeln"), PathBuf::from("/x"));
+                let aufrufe = std::rc::Rc::new(RefCell::new(Vec::new()));
+                let werkstatt = Kiwerkstatt { aufrufe: std::rc::Rc::clone(&aufrufe), unterschied: unterschied.into(), pruefung };
+                let hilfe = KiHilfe::mit(Kiattrappe::mit(antworten), wurzel.join(".config/pruef/anthropic-key"), wurzel.join("anthropic-sperre.json"), || JETZT_HILFE)
+                    .mit_werkstatt(werkstatt, crate::Kiorte::unter(&wurzel));
+                let lage = crate::Kassenlage { kasse: KiKasse::oeffnen(&wurzel.join("ki-kasse.json"), &[], "chat", JETZT_HILFE as i64), liste, console: crate::JsonWert::Text("keine Abfrage".into()) };
+                Aufbau { wurzel, hilfe, projekt, lage, aufrufe }
+            }
+
+            fn umfeld(wurzel: &Path) -> String {
+                Anweisungen::oeffnen(&wurzel.join("anweisungen.json")).hinzufuegen("Immer testen.", JETZT).expect("Anweisung");
+                fs::create_dir_all(wurzel.join("strecke/moment")).expect("Moment");
+                fs::create_dir_all(wurzel.join("strecke/roadmap")).expect("Roadmap");
+                fs::write(
+                    wurzel.join("strecke/moment/chat.json"),
+                    "{\"bild\": {\"kurz\": \"Ein Chat.\", \"teile\": [{\"name\": \"Kern\", \"was\": \"Logik\"}], \"stand\": \"läuft\", \"offen\": []}, \"fakten\": {\"git\": {\"sha\": \"abc123\"}}}",
+                )
+                .expect("Moment");
+                fs::write(wurzel.join("strecke/roadmap/chat.json"), "{\"plan\": {\"einschaetzung\": \"Gut.\", \"gabelungen\": [{\"titel\": \"A\"}, {\"titel\": \"B\"}], \"naechste\": [\"Testen\"]}}")
+                    .expect("Roadmap");
+                concat!(
+                    "\n\nFeste Anweisungen des Nutzers, immer einhalten:\n- Immer testen.",
+                    "\n\nÜberblick über das Projekt (Momentaufnahme, Code-Stand abc123): Ein Chat.\nBausteine:\n- Kern: Logik\nStand: läuft\nOffen:\n- nichts\n",
+                    "Nutze diesen Überblick, statt das ganze Projekt zu erkunden. Lies nur, was du für die Aufgabe brauchst.",
+                    "\n\nRoadmap: Gut.\nMögliche Richtungen: A; B\nNächste Schritte:\n- Testen"
+                )
+                .into()
+            }
+
+            fn notizen(datei: &Path) -> Vec<(String, String, String)> {
+                zeilen(datei).iter().map(|eintrag| (feld(eintrag, "modell"), feld(eintrag, "art"), feld(eintrag, "text"))).collect()
+            }
+
+            #[test]
+            fn bauen_gruen_prueft_nach_schreibt_patch_chronik_und_bericht() {
+                let mut a = aufbau(
+                    "ki-bauen-gruen",
+                    &[("Gebaut.\nTITEL:  Neuer Teil \nERGEBNIS: GRÜN", 1.5), ("Punkte:\n- Neu ist X.\n- Repariert ist Y.", 0.01)],
+                    "diff --git a/src/main.rs b/src/main.rs\n+neu\n",
+                    Ok((0, "alles grün\n".into())),
+                );
+                let mitgeben = umfeld(&a.wurzel);
+                assert_eq!(a.hilfe.mitgeben("chat"), mitgeben, "Anweisungen, Überblick und Roadmap wie Python");
+                let teil = crate::Bauteil { auftrag: "Gesamt".into(), teil: "Teil eins".into(), versuche: 0, grund: String::new(), vorher: String::new() };
+                let (ergebnis, protokoll) = mitschreiben(|| a.hilfe.bauen(&a.projekt, &teil, &mut a.lage));
+                let stempel = crate::Uhr::stempel(JETZT_HILFE as i64);
+                let name = format!("chat-{stempel}");
+                let nachpruefung = "alles grün\n\nWarnung";
+                assert_eq!(
+                    ergebnis,
+                    Ok(crate::Kiergebnis::Fertig {
+                        abschluss: crate::Abschluss { name: name.clone(), gruen: true, nachpruefung: nachpruefung.into(), patch: true, titel: "Neuer Teil".into() },
+                        grund: nachpruefung.into()
+                    })
+                );
+                let fragen = a.hilfe.ki.fragen();
+                let erwartet = Hilfe::BAUEN.replace("{auftrag}", "Gesamt").replace("{teil}", "Teil eins").replace("{anweisungen}", &mitgeben).replace("{vorher}", "");
+                assert_eq!(fragen[0], ("opus".into(), "100".into(), erwartet, SCHLUESSEL.into()));
+                assert_eq!((fragen[1].0.as_str(), fragen[1].1.as_str()), ("haiku", "1"), "Chronik mit Haiku in einer Runde");
+                assert_eq!(
+                    fragen[1].2,
+                    crate::Chronist::EINTRAG.replace("{titel}", "Neuer Teil").replace("{dateien}", "src/main.rs").replace("{bericht}", "Gebaut.\nTITEL:  Neuer Teil \nERGEBNIS: GRÜN")
+                );
+                let kopie = a.wurzel.join("ki").join(&name);
+                let aufrufe = a.aufrufe.borrow().clone();
+                let k = kopie.to_string_lossy().into_owned();
+                assert_eq!(
+                    aufrufe,
+                    vec![
+                        vec!["pruefe".to_owned(), "alles".into(), "status=true".into(), "ausgelassen=true".into(), "zeit=5400".into()],
+                        vec!["git".into(), "-C".into(), k.clone(), "add".into(), "-A".into()],
+                        vec!["git".into(), "-C".into(), k, "diff".into(), "--cached".into(), "--binary".into(), "HEAD".into()],
+                    ]
+                );
+                assert!(!kopie.exists(), "Arbeitskopie danach entfernt");
+                let ziel = a.wurzel.join("berichte").join(&name);
+                assert_eq!(fs::read_to_string(ziel.join("reparatur.patch")).expect("Patch"), "diff --git a/src/main.rs b/src/main.rs\n+neu\n");
+                assert_eq!(fs::read_to_string(ziel.join("chronik.md")).expect("Chronik"), "- Neu ist X.\n- Repariert ist Y.\n");
+                assert_eq!(
+                    fs::read_to_string(ziel.join("bericht.md")).expect("Bericht"),
+                    format!(
+                        "# Chat {stempel}\n\n## Prüfung\n\nTeil des Auftrags:\n\nTeil eins\n\n## KI\n\n### Opus baut (1.50 $)\n\nGebaut.\nTITEL:  Neuer Teil \nERGEBNIS: GRÜN\n\n### Tower prüft nach (Miri und Fuzz inklusive): grün (Code 0)\n\n{nachpruefung}\n"
+                    )
+                );
+                let tower: Vec<(String, String, String)> = notizen(&ziel.join("verlauf.jsonl"));
+                assert_eq!(tower, vec![("tower".into(), "tut".into(), "prüft selbst nach: Format, Clippy, Tests, Miri, Fuzz".into()), ("tower".into(), "ende".into(), "Nachprüfung grün".into())]);
+                assert!((a.lage.kasse.monat_kosten(Some("chat")) - 1.51).abs() < 1e-9, "Bauen und Chronik gebucht");
+                assert!((a.lage.kasse.heute_reparaturen() - 1.0).abs() < 1e-9, "nur Bauen zählt als Reparatur");
+                assert!(protokoll.contains("KiHilfe bauen") && protokoll.contains("projekt=chat") && protokoll.contains("dauer=") && protokoll.contains("kosten=1.5000 $"), "{protokoll}");
+                assert!(!protokoll.contains(SCHLUESSEL), "kein Schlüssel im Protokoll");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn bauen_macht_beim_vorigen_versuch_weiter_und_meldet_rot() {
+                let mut a = aufbau("ki-bauen-weiter", &[("Leider nicht fertig.\nERGEBNIS: ROT", 0.5)], "", Ok((0, String::new())));
+                fs::create_dir_all(a.wurzel.join("berichte/chat-alt")).expect("Bericht");
+                fs::write(a.wurzel.join("berichte/chat-alt/reparatur.patch"), "diff\n").expect("Patch");
+                let teil =
+                    crate::Bauteil { auftrag: "Gesamt".into(), teil: "\n  Erste Zeile des Teils\nzweite".into(), versuche: 2, grund: format!("{}Ende", "x".repeat(4000)), vorher: "chat-alt".into() };
+                let ergebnis = a.hilfe.bauen(&a.projekt, &teil, &mut a.lage).expect("Ergebnis");
+                let crate::Kiergebnis::Fertig { abschluss, grund } = ergebnis else { panic!("fertig erwartet") };
+                assert!(!abschluss.gruen && !abschluss.patch && abschluss.nachpruefung.is_empty());
+                assert_eq!(abschluss.titel, "Erste Zeile des Teils", "ohne TITEL die erste Zeile des Teils");
+                assert_eq!(grund, "Leider nicht fertig.\nERGEBNIS: ROT");
+                let auftrag = &a.hilfe.ki.fragen()[0].2;
+                let vorher = Hilfe::NOCHMAL.replace("{versuche}", "2").replace("{grund}", &format!("{}Ende", "x".repeat(2996))).replace("{weiter}", Hilfe::WEITERMACHEN);
+                assert!(auftrag.ends_with(&vorher), "WEITERMACHEN nach eingespieltem Versuch, Grund auf 3000 Zeichen");
+                let flicken = a.wurzel.join("berichte/chat-alt/reparatur.patch").to_string_lossy().into_owned();
+                assert!(a.aufrufe.borrow()[0].ends_with(&["apply".into(), "--whitespace=nowarn".into(), flicken]));
+                assert!(a.aufrufe.borrow().iter().all(|aufruf| aufruf[0] == "git"), "ohne GRÜN keine Nachprüfung");
+                let ziel = a.wurzel.join("berichte").join(format!("chat-{}", crate::Uhr::stempel(JETZT_HILFE as i64)));
+                assert_eq!(notizen(&ziel.join("verlauf.jsonl"))[0], ("tower".into(), "tut".into(), "spielt den vorigen Versuch chat-alt ein und macht dort weiter".into()));
+                assert!(fs::read_to_string(ziel.join("bericht.md")).expect("Bericht").contains("### Keine Änderung für GitHub\n\nDie KI hat nichts an Dateien geändert"));
+                assert!(!ziel.join("reparatur.patch").exists());
+                let ohne = crate::Bauteil { vorher: "gibt-es-nicht".into(), ..teil };
+                let mut b = aufbau("ki-bauen-neu", &[("x", 0.0)], "", Ok((0, String::new())));
+                b.hilfe.bauen(&b.projekt, &ohne, &mut b.lage).expect("Ergebnis");
+                assert!(b.hilfe.ki.fragen()[0].2.contains(Hilfe::NEU_ANFANGEN), "Gegenprobe: ohne Flicken neu anfangen");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+                fs::remove_dir_all(&b.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn nachpruefen_meldet_zeit_und_startfehler_wie_python() {
+                for (pruefung, erwartet) in [
+                    (Err("zeit"), (-1, "Zeitlimit der Nachprüfung von 90 Minuten überschritten.".to_owned())),
+                    (Err("kein Programm"), (-2, "Teststeuerung ließ sich nicht starten: kein Programm".to_owned())),
+                    (Ok((3, format!("{}Schluss", "y".repeat(5000)))), (3, format!("{}Schluss\nWarnung", "y".repeat(3985)))),
+                ] {
+                    let a = aufbau("ki-nachpruefen", &[], "", pruefung);
+                    assert_eq!(a.hilfe.nachpruefen(&a.projekt, &a.projekt.ordner), erwartet);
+                    fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+                }
+            }
+
+            #[test]
+            fn kopieren_laesst_target_und_node_modules_aus_und_holt_den_zweig() {
+                let a = aufbau("ki-kopieren", &[], "", Ok((0, String::new())));
+                let kopie = a.hilfe.kopieren(&a.projekt, "20261209-120000", Some("tower/0.2.0")).expect("Kopie");
+                assert_eq!(kopie, a.wurzel.join("ki/chat-20261209-120000"));
+                assert_eq!(fs::read_to_string(kopie.join("src/main.rs")).expect("Datei"), "fn main() {}\n");
+                assert_eq!(fs::read_link(kopie.join("verweis")).expect("Verweis"), Path::new("src/main.rs"), "Verweise bleiben Verweise wie symlinks=True");
+                assert!(!kopie.join("target").exists() && !kopie.join("node_modules").exists());
+                let k = kopie.to_string_lossy().into_owned();
+                let befehle: Vec<String> = a.aufrufe.borrow().iter().map(|aufruf| aufruf[3..].join(" ")).collect();
+                assert_eq!(befehle, ["fetch --quiet origin tower/0.2.0", "reset --quiet --hard FETCH_HEAD", "clean -fdq"]);
+                assert!(a.aufrufe.borrow().iter().all(|aufruf| aufruf[2] == k));
+                assert!(a.hilfe.kopieren(&a.projekt, "20261209-120000", None).is_err(), "vorhandene Kopie wird nie überschrieben wie copytree");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn helfen_sichtet_repariert_und_gibt_an_opus_weiter() {
+                let mut a = aufbau(
+                    "ki-helfen",
+                    &[("Urteil: {\"art\": \"code\", \"schwer\": false, \"grund\": \"Test rot.\"}", 0.002), ("Nicht geschafft.", 0.3), ("Jetzt ja.\nERGEBNIS: ROT", 0.7)],
+                    "",
+                    Ok((0, String::new())),
+                );
+                let log = a.wurzel.join("logs/tests.log");
+                fs::create_dir_all(log.parent().expect("Ordner")).expect("Logs");
+                fs::write(&log, (1..=40).map(|zeile| format!("Zeile {zeile}\n")).collect::<String>()).expect("Log");
+                let bericht = format!("rot: tests → {} und nochmal → {}.", log.to_string_lossy(), log.to_string_lossy());
+                let ergebnis = a.hilfe.helfen(&a.projekt, &bericht, &mut a.lage).expect("Ergebnis");
+                assert!(matches!(&ergebnis, crate::Kiergebnis::Fertig { abschluss, .. } if !abschluss.gruen && abschluss.titel == "Test rot."), "{ergebnis:?}");
+                let fragen = a.hilfe.ki.fragen();
+                let modelle: Vec<(&str, &str)> = fragen.iter().map(|(modell, runden, _, _)| (modell.as_str(), runden.as_str())).collect();
+                assert_eq!(modelle, [("haiku", "2"), ("sonnet", "40"), ("opus", "40")]);
+                let zeilen: String = (11..=40).map(|zeile| format!("Zeile {zeile}")).collect::<Vec<_>>().join("\n");
+                assert_eq!(
+                    fragen[0].2,
+                    format!("{}\n\nLetzte Zeilen der roten Protokolle:\n--- tests.log\n{zeilen}", Hilfe::SICHTEN.replace("{{", "{").replace("}}", "}").replace("{bericht}", &bericht))
+                );
+                let reparatur = Hilfe::REPARIEREN.replace("{bericht}", &bericht).replace("{anweisungen}", "");
+                assert_eq!(fragen[1].2, reparatur.replace("{vorher}", ""));
+                assert_eq!(fragen[2].2, reparatur.replace("{vorher}", &Hilfe::VORHER.replace("{antwort}", "Nicht geschafft.")));
+                let ziel = a.wurzel.join("berichte").join(format!("chat-{}", crate::Uhr::stempel(JETZT_HILFE as i64)));
+                let bericht_md = fs::read_to_string(ziel.join("bericht.md")).expect("Bericht");
+                assert!(
+                    bericht_md.contains("### Haiku sichtet (0.002 $)\n\ncode, normal: Test rot.\n\n### Sonnet repariert (0.30 $)\n\nNicht geschafft.\n\n### Opus übernimmt (0.70 $)\n\nJetzt ja."),
+                    "{bericht_md}"
+                );
+                assert_eq!(notizen(&ziel.join("verlauf.jsonl"))[0], ("haiku".into(), "denkt".into(), "Sichtung: code, normal. Test rot.".into()));
+                assert!((a.lage.kasse.heute_reparaturen() - 2.0).abs() < 1e-9 && (a.lage.kasse.monat_kosten(Some("chat")) - 1.002).abs() < 1e-9);
+                let mut b = aufbau("ki-helfen-umgebung", &[("{\"art\": \"umgebung\", \"schwer\": true, \"grund\": \"Platte voll.\"}", 0.001)], "", Ok((0, String::new())));
+                let umgebung = b.hilfe.helfen(&b.projekt, "rot", &mut b.lage).expect("Ergebnis");
+                assert_eq!(umgebung, crate::Kiergebnis::Umgebung { name: format!("chat-{}", crate::Uhr::stempel(JETZT_HILFE as i64)), grund: "Platte voll.".into() });
+                assert_eq!(b.hilfe.ki.fragen().len(), 1, "Umgebung: keine Reparatur");
+                assert!(!b.wurzel.join("ki").exists(), "Umgebung: keine Arbeitskopie");
+                let mut c = aufbau("ki-helfen-schwer", &[("kaputt", 0.0), ("ERGEBNIS: GRÜN", 0.1)], "", Ok((1, "rot".into())));
+                let miri = c.wurzel.join("miri.log");
+                fs::write(&miri, "error: Undefined Behavior: dangling pointer\n").expect("Log");
+                c.hilfe.helfen(&c.projekt, &format!("Miri rot → {}", miri.to_string_lossy()), &mut c.lage).expect("Ergebnis");
+                let schwer: Vec<String> = c.hilfe.ki.fragen().iter().map(|frage| frage.0.clone()).collect();
+                assert_eq!(schwer, ["haiku", "opus"], "kaputte Sichtung ist Code; schwer geht sofort an Opus, kein zweiter Versuch");
+                for aufbau in [a, b, c] {
+                    fs::remove_dir_all(&aufbau.wurzel).expect("aufräumen");
+                }
+            }
+
+            #[test]
+            fn hindernisse_und_fehlender_schluessel_starten_keine_ki() {
+                let mut a = aufbau("ki-hindernis", &[("x", 1.0)], "", Ok((0, String::new())));
+                fs::remove_file(a.wurzel.join("regeln/chat.md")).expect("Regelwerk");
+                let teil = crate::Bauteil { auftrag: "a".into(), teil: "b".into(), versuche: 0, grund: String::new(), vorher: String::new() };
+                let ergebnis = a.hilfe.bauen(&a.projekt, &teil, &mut a.lage).expect("Ergebnis");
+                assert!(matches!(&ergebnis, crate::Kiergebnis::Aufgeschoben { grund } if grund.starts_with("Für Chat gibt es kein Regelwerk")), "{ergebnis:?}");
+                assert_eq!(a.hilfe.planen(&a.projekt, "x", &mut a.lage).expect("Plan"), ergebnis);
+                fs::remove_file(a.wurzel.join(".config/pruef/anthropic-key")).expect("Schlüssel");
+                assert_eq!(a.hilfe.helfen(&a.projekt, "rot", &mut a.lage), Ok(crate::Kiergebnis::OhneSchluessel));
+                assert_eq!(a.hilfe.regeln(&a.projekt, "", &mut a.lage), Ok(crate::Kiergebnis::OhneSchluessel));
+                assert!(a.hilfe.ki.fragen().is_empty(), "keine KI ohne Regelwerk oder Schlüssel");
+                assert!(!a.wurzel.join("berichte").exists());
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn planen_liest_die_letzte_json_zeile_mit_grenzen() {
+                let teile: Vec<String> = (1..=10).map(|zahl| format!("\"Teil {zahl}\"")).collect();
+                let antwort =
+                    format!("Plan:\n```\n{{\"teile\": [{}, \"  \", \"{}\"], \"weggelassen\": [\"npm – nicht erlaubt\", \"{}\"]}}\n```\n", teile.join(", "), "z".repeat(2000), "w".repeat(400));
+                let mut a = aufbau("ki-planen", &[(&antwort, 0.4)], "", Ok((0, String::new())));
+                let ergebnis = a.hilfe.planen(&a.projekt, "Mach es besser", &mut a.lage).expect("Plan");
+                let crate::Kiergebnis::Plan { teile, weggelassen, antwort: rest } = ergebnis else { panic!("Plan erwartet") };
+                assert_eq!(teile, (1..=8).map(|zahl| format!("Teil {zahl}")).collect::<Vec<_>>(), "höchstens 8 Teile");
+                assert_eq!(weggelassen, ["npm – nicht erlaubt".to_owned(), "w".repeat(300)]);
+                assert_eq!(rest, antwort, "kürzer als 3000 Zeichen: ganz");
+                let (modell, runden, auftrag, _) = a.hilfe.ki.fragen()[0].clone();
+                assert_eq!((modell.as_str(), runden.as_str()), ("opus", "30"));
+                assert_eq!(auftrag, Hilfe::PLANEN.replace("{{", "{").replace("}}", "}").replace("{auftrag}", "Mach es besser").replace("{grenze}", "8"));
+                assert!(a.wurzel.join("berichte").join(format!("chat-{}-plan/verlauf.jsonl", crate::Uhr::stempel(JETZT_HILFE as i64))).parent().is_some_and(Path::is_dir));
+                assert_eq!(Hilfe::plan("kein JSON\n[1, 2]\n"), (Vec::new(), Vec::new()), "letzte JSON-Zeile ohne Tafel: leerer Plan");
+                assert_eq!(Hilfe::plan("{\"teile\": [\"a\"]}\nERGEBNIS: GRÜN"), (vec!["a".to_owned()], Vec::new()), "von unten die erste lesbare Zeile");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn regeln_liefern_vorschlag_scheitern_und_warten_wie_python() {
+                let neu = format!("# Regeln\n\n## Bauen\n\n- {}\n", "Immer cargo test ausführen. ".repeat(3));
+                let antwort = format!("<aenderungen>\n- Bauen ergänzt\n* Testen\n•  Achtung: x\n\n</aenderungen>\n<claude>\n{neu}\n</claude>");
+                let mut a = aufbau("ki-regeln", &[(&antwort, 0.126), ("<claude>zu kurz</claude>", 0.05)], "", Ok((0, String::new())));
+                let ergebnis = a.hilfe.regeln(&a.projekt, "", &mut a.lage).expect("Regeln");
+                assert_eq!(ergebnis, crate::Kiergebnis::Vorschlag { aenderungen: vec!["Bauen ergänzt".into(), "Testen".into(), "Achtung: x".into()], text: format!("{}\n", neu.trim()), kosten: 0.13 });
+                let (modell, runden, auftrag, _) = a.hilfe.ki.fragen()[0].clone();
+                assert_eq!((modell.as_str(), runden.as_str()), ("sonnet", "30"));
+                let heute = crate::Uhr::tagtext(crate::Uhr::ortstag(JETZT_HILFE as i64));
+                assert_eq!(auftrag, Hilfe::REGELN.replace("{alt}", "# Regeln\n\n- Immer testen.\n").replace("{hinweis}", "kein besonderer Hinweis").replace("{heute}", &heute));
+                assert_eq!(a.hilfe.regeln(&a.projekt, "Neu", &mut a.lage).expect("Regeln"), crate::Kiergebnis::Gescheitert { grund: "Die KI hat keine neue Fassung geliefert.".into(), kosten: 0.05 });
+                assert!(a.hilfe.ki.fragen()[1].2.contains("Hinweis des Nutzers: Neu\n"));
+                fs::remove_file(a.wurzel.join("regeln/chat.md")).expect("Regelwerk");
+                a.hilfe.regeln(&a.projekt, "", &mut a.lage).expect("Regeln");
+                assert!(a.hilfe.ki.fragen()[2].2.contains("<alt>\n(es gibt noch keine CLAUDE.md)\n</alt>"), "die Regel-KI arbeitet auch ohne Regelwerk");
+                a.lage.console = crate::JsonLeser::lesen(b"{\"monat\": \"2026-12\", \"tower\": {\"kosten\": 9000.0}}").expect("Console");
+                assert!(matches!(a.hilfe.regeln(&a.projekt, "", &mut a.lage), Ok(crate::Kiergebnis::Wartet { .. })), "Kassengrenze: warten");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn nacharbeiten_holt_den_zweig_und_nennt_die_gruende() {
+                let mut a = aufbau("ki-nacharbeit", &[("Verbessert.\nERGEBNIS: GRÜN", 2.0)], "diff --git a/x b/x\n", Ok((0, "grün".into())));
+                fs::create_dir_all(a.wurzel.join("berichte/chat-alt")).expect("Bericht");
+                fs::write(a.wurzel.join("berichte/chat-alt/bericht.md"), "Alter Bericht").expect("Bericht");
+                let stand = crate::JsonLeser::lesen(
+                    "{\"version\": \"0.3.0\", \"zweig\": \"tower/0.3.0\", \"bericht\": \"chat-alt\", \"titel\": \"Neu\", \"ablehnungen\": [{\"grund\": \"zu groß\"}, {\"grund\": \"\"}, {}]}"
+                        .as_bytes(),
+                )
+                .expect("Stand");
+                let kaputt = crate::JsonLeser::lesen(b"{\"version\": \"1\"}").expect("Stand");
+                assert_eq!(a.hilfe.nacharbeiten(&a.projekt, &kaputt, &mut a.lage), Err("Stand der Nacharbeit ohne ablehnungen".into()));
+                let ergebnis = a.hilfe.nacharbeiten(&a.projekt, &stand, &mut a.lage).expect("Nacharbeit");
+                assert!(matches!(&ergebnis, crate::Kiergebnis::Fertig { abschluss, .. } if abschluss.gruen && abschluss.titel == "Neu"), "{ergebnis:?}");
+                let gruende = "- zu groß\n- kein Grund genannt\n- kein Grund genannt";
+                let (modell, runden, auftrag, _) = a.hilfe.ki.fragen()[0].clone();
+                assert_eq!((modell.as_str(), runden.as_str()), ("opus", "40"));
+                assert_eq!(auftrag, Hilfe::NACHARBEIT.replace("{version}", "0.3.0").replace("{gruende}", gruende).replace("{vorher}", "Alter Bericht").replace("{anweisungen}", ""));
+                assert!(a.aufrufe.borrow()[0].ends_with(&["fetch".into(), "--quiet".into(), "origin".into(), "tower/0.3.0".into()]));
+                let ziel = a.wurzel.join("berichte").join(format!("chat-{}", crate::Uhr::stempel(JETZT_HILFE as i64)));
+                assert!(
+                    fs::read_to_string(ziel.join("bericht.md"))
+                        .expect("Bericht")
+                        .contains(&format!("## Prüfung\n\nNacharbeit an Version 0.3.0\n\n## KI\n\n### Opus arbeitet nach Ablehnung weiter (2.00 $)\n\nGründe des Nutzers:\n{gruende}"))
+                );
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
             }
         }
 
