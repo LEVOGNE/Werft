@@ -776,7 +776,6 @@ impl Uhr {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 #[derive(Clone, Debug)]
 enum JsonWert {
     Nichts,
@@ -794,7 +793,6 @@ struct JsonLeser {
     tiefe: usize,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl JsonLeser {
     const TIEFE: usize = 500;
     const STELLEN: usize = 4_300;
@@ -1201,6 +1199,231 @@ impl JsonSchreiber {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Netz {
+    breite: u8,
+    zahl: u128,
+    laenge: u8,
+}
+
+impl Netz {
+    const V4: u8 = 32;
+    const V6: u8 = 128;
+    const GRUPPEN: usize = 8;
+    const ZEICHEN_V6: usize = 45;
+
+    fn adresse(text: &str) -> Option<Self> {
+        Self::v4(text).map(|zahl| Self::neu(Self::V4, u128::from(zahl), Self::V4)).or_else(|| Self::v6_adresse(text).map(|zahl| Self::neu(Self::V6, zahl, Self::V6)))
+    }
+
+    fn cidr(text: &str) -> Option<Self> {
+        let mut teile = text.split('/');
+        let adresse = teile.next()?;
+        let maske = teile.next();
+        if teile.next().is_some() {
+            return None;
+        }
+        Self::v4(adresse)
+            .and_then(|zahl| Some(Self::neu(Self::V4, u128::from(zahl), maske.map_or(Some(Self::V4), |maske| Self::praefix(maske, Self::V4).or_else(|| Self::v4_maske(maske)))?)))
+            .or_else(|| Some(Self::neu(Self::V6, Self::v6_adresse(adresse)?, maske.map_or(Some(Self::V6), |maske| Self::praefix(maske, Self::V6))?)))
+    }
+
+    fn neu(breite: u8, zahl: u128, laenge: u8) -> Self {
+        let netz = Self { breite, zahl: 0, laenge: laenge.min(breite) };
+        Self { zahl: zahl & netz.maske(), ..netz }
+    }
+
+    fn maske(&self) -> u128 {
+        let alle = u128::MAX.checked_shr(u32::from(Self::V6.saturating_sub(self.breite))).unwrap_or(0);
+        u128::MAX.checked_shl(u32::from(self.breite.saturating_sub(self.laenge))).unwrap_or(0) & alle
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn enthaelt(&self, adresse: &Self) -> bool {
+        self.breite == adresse.breite && adresse.zahl & self.maske() == self.zahl
+    }
+
+    fn v4(text: &str) -> Option<u32> {
+        let mut zahl = 0_u32;
+        let mut anzahl = 0;
+        for oktett in text.split('.') {
+            anzahl += 1;
+            if anzahl > 4 || oktett.is_empty() || oktett.len() > 3 || !oktett.bytes().all(|byte| byte.is_ascii_digit()) || (oktett.len() > 1 && oktett.starts_with('0')) {
+                return None;
+            }
+            let wert: u8 = oktett.parse().ok()?;
+            zahl = (zahl << 8) | u32::from(wert);
+        }
+        (anzahl == 4).then_some(zahl)
+    }
+
+    fn v6_adresse(text: &str) -> Option<u128> {
+        if text.contains('/') {
+            return None;
+        }
+        match text.split_once('%') {
+            None => Self::v6(text),
+            Some((adresse, bereich)) if !bereich.is_empty() && !bereich.contains('%') => Self::v6(adresse),
+            Some(_) => None,
+        }
+    }
+
+    fn v6(text: &str) -> Option<u128> {
+        if text.is_empty() || text.chars().count() > Self::ZEICHEN_V6 {
+            return None;
+        }
+        let stuecke: Vec<&str> = text.split(':').collect();
+        if stuecke.len() < 3 {
+            return None;
+        }
+        let (vorn, v4) = match stuecke.split_last() {
+            Some((letztes, vorn)) if letztes.contains('.') => (vorn, Some(Self::v4(letztes)?)),
+            _ => (stuecke.as_slice(), None),
+        };
+        let mut teile = vorn.iter().map(|stueck| Self::gruppe(stueck)).collect::<Option<Vec<Option<u16>>>>()?;
+        if let Some(v4) = v4 {
+            teile.extend([Some((v4 >> 16) as u16), Some((v4 & 0xFFFF) as u16)]);
+        }
+        let anzahl = teile.len();
+        if anzahl > Self::GRUPPEN + 1 {
+            return None;
+        }
+        let mut luecken = (1..anzahl - 1).filter(|&stelle| teile[stelle].is_none());
+        let luecke = luecken.next();
+        if luecken.next().is_some() {
+            return None;
+        }
+        let (hoch, tief) = match luecke {
+            Some(stelle) => {
+                let hoch = if teile[0].is_none() { stelle - 1 } else { stelle };
+                let tief = if teile[anzahl - 1].is_none() { anzahl - stelle - 2 } else { anzahl - stelle - 1 };
+                if (teile[0].is_none() && hoch != 0) || (teile[anzahl - 1].is_none() && tief != 0) || hoch + tief >= Self::GRUPPEN {
+                    return None;
+                }
+                (hoch, tief)
+            }
+            None if anzahl != Self::GRUPPEN || teile[0].is_none() || teile[anzahl - 1].is_none() => return None,
+            None => (anzahl, 0),
+        };
+        let mut zahl = 0_u128;
+        for teil in teile[..hoch].iter().chain(std::iter::repeat_n(&Some(0), Self::GRUPPEN - hoch - tief)).chain(&teile[anzahl - tief..]) {
+            zahl = (zahl << 16) | u128::from((*teil)?);
+        }
+        Some(zahl)
+    }
+
+    fn gruppe(text: &str) -> Option<Option<u16>> {
+        match text.len() {
+            0 => Some(None),
+            1..=4 if text.bytes().all(|byte| byte.is_ascii_hexdigit()) => u16::from_str_radix(text, 16).ok().map(Some),
+            _ => None,
+        }
+    }
+
+    fn praefix(text: &str, breite: u8) -> Option<u8> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let ziffern = text.trim_start_matches('0');
+        if ziffern.len() > 3 {
+            return None;
+        }
+        let wert: u16 = if ziffern.is_empty() { 0 } else { ziffern.parse().ok()? };
+        u8::try_from(wert).ok().filter(|&laenge| laenge <= breite)
+    }
+
+    fn v4_maske(text: &str) -> Option<u8> {
+        let zahl = Self::v4(text)?;
+        [zahl, !zahl].into_iter().find(|maske| maske.leading_ones() + maske.trailing_zeros() == u32::from(Self::V4)).and_then(|maske| u8::try_from(maske.leading_ones()).ok())
+    }
+}
+
+struct Einstellungen {
+    werte: Vec<(String, JsonWert)>,
+}
+
+impl Part for Einstellungen {
+    type Level = Tier<1>;
+    const NAME: &'static str = "Einstellungen";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Die Adresse ist eine IP-Adresse", holds: |einstellungen| matches!(einstellungen.wert("adresse"), Some(JsonWert::Text(text)) if Netz::adresse(text).is_some()) },
+        Rule {
+            text: "Die Netze sind gültige Netze",
+            holds: |einstellungen| matches!(einstellungen.wert("netze"), Some(JsonWert::Liste(netze)) if !netze.is_empty() && netze.iter().all(|netz| matches!(netz, JsonWert::Text(text) if Netz::cidr(text).is_some()))),
+        },
+    ];
+}
+
+impl Foundation for Einstellungen {}
+
+impl Einstellungen {
+    const ADRESSE: &'static str = "127.0.0.1";
+    const NETZE: &'static [&'static str] = &["127.0.0.0/8"];
+    const AUTOR: &'static str = "Werft";
+    const MAIL: &'static str = "werft@localhost";
+    const STARTPAKET: &'static str = "https://github.com/LEVOGNE/Startpaket.git";
+
+    fn standard() -> Self {
+        let text = |wert: &str| JsonWert::Text(wert.to_owned());
+        let werte = [
+            ("adresse", text(Self::ADRESSE)),
+            ("netze", JsonWert::Liste(Self::NETZE.iter().map(|netz| text(netz)).collect())),
+            ("autor", text(Self::AUTOR)),
+            ("mail", text(Self::MAIL)),
+            ("dienste", JsonWert::Liste(Vec::new())),
+            ("gesperrt", JsonWert::Liste(Vec::new())),
+            ("startpaket", text(Self::STARTPAKET)),
+        ];
+        Self { werte: werte.into_iter().map(|(name, wert)| (name.to_owned(), wert)).collect() }
+    }
+
+    fn laden() -> Self {
+        Self::lesen(Ort::fest(Ort::EINSTELLUNGEN))
+    }
+
+    fn lesen(datei: &Path) -> Self {
+        let mut einstellungen = Self::standard();
+        match fs::read(datei) {
+            Ok(roh) => match JsonLeser::lesen(&roh) {
+                Ok(JsonWert::Tafel(paare)) => einstellungen.mischen(paare),
+                Ok(_) => Self::log("keine_tafel", &[("datei", &datei.to_string_lossy())]),
+                Err(fehler) => Self::log("unlesbar", &[("datei", &datei.to_string_lossy()), ("grund", &fehler)]),
+            },
+            Err(fehler) if fehler.kind() == io::ErrorKind::NotFound => {}
+            Err(fehler) => Self::log("unlesbar", &[("datei", &datei.to_string_lossy()), ("grund", &fehler.to_string())]),
+        }
+        let gebrochen = einstellungen.broken();
+        if gebrochen.is_empty() {
+            return einstellungen;
+        }
+        Self::log("zurueckgefallen", &[("datei", &datei.to_string_lossy()), ("regeln", &gebrochen.join("; "))]);
+        Self::standard()
+    }
+
+    fn mischen(&mut self, paare: Vec<(String, JsonWert)>) {
+        for (name, wert) in paare {
+            match self.werte.iter_mut().find(|(vorhanden, _)| *vorhanden == name) {
+                Some(paar) => paar.1 = wert,
+                None => self.werte.push((name, wert)),
+            }
+        }
+    }
+
+    fn wert(&self, schluessel: &str) -> Option<&JsonWert> {
+        self.werte.iter().find(|(name, _)| name == schluessel).map(|(_, wert)| wert)
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn im_netz(&self, adresse: &str) -> bool {
+        let Some(adresse) = Netz::adresse(adresse) else { return false };
+        matches!(self.wert("netze"), Some(JsonWert::Liste(netze)) if netze.iter().any(|netz| matches!(netz, JsonWert::Text(text) if Netz::cidr(text).is_some_and(|netz| netz.enthaelt(&adresse)))))
+    }
+
+    fn json(&self) -> JsonWert {
+        JsonWert::Tafel(self.werte.clone())
+    }
+}
+
 #[cfg(test)]
 struct Dice {
     zustand: u64,
@@ -1258,7 +1481,7 @@ impl Dice {
 #[cfg(test)]
 parts!(Foundation = 1: Dice);
 
-parts!(Foundation = 1: Log, Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber);
+parts!(Foundation = 1: Log, Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber, Netz);
 
 #[derive(Clone)]
 struct Database {
@@ -2385,7 +2608,22 @@ impl AdminCommand {
     }
 }
 
-parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand);
+struct EinstellungenBefehl;
+
+impl EinstellungenBefehl {
+    const USAGE: &'static str = "Aufruf: werft einstellungen [Datei]";
+
+    fn run(args: &[String]) -> Result<String, String> {
+        let einstellungen = match args {
+            [] => Einstellungen::laden(),
+            [datei] => Einstellungen::lesen(Path::new(datei)),
+            _ => return Err(Self::USAGE.into()),
+        };
+        Ok(JsonSchreiber::DATEI.text(&einstellungen.json()))
+    }
+}
+
+parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl);
 
 struct Server;
 
@@ -2437,7 +2675,11 @@ parts!(Control = 6: Server);
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let result = if args.first().is_some_and(|first| first == "admin") { AdminCommand::run(&args[1..]).map(|message| println!("{message}")) } else { Server::run().await };
+    let result = match args.split_first() {
+        Some((first, rest)) if first == "admin" => AdminCommand::run(rest).map(|message| println!("{message}")),
+        Some((first, rest)) if first == "einstellungen" => EinstellungenBefehl::run(rest).map(|message| println!("{message}")),
+        _ => Server::run().await,
+    };
     if let Err(message) = result {
         eprintln!("{message}");
         std::process::exit(1);
@@ -2454,7 +2696,7 @@ mod tests {
             path::{Path, PathBuf},
         };
 
-        use crate::{Command, Dice, JsonLeser, JsonSchreiber, JsonWert, Ort, Part, Uhr};
+        use crate::{Command, Dice, Einstellungen, EinstellungenBefehl, JsonLeser, JsonSchreiber, JsonWert, Netz, Ort, Part, Uhr};
 
         fn command(name: &str, path: &str) -> Command {
             Command { name: name.into(), path: path.into(), route: axum::routing::get(|| async {}) }
@@ -2716,6 +2958,191 @@ mod tests {
             assert_eq!(command("Login", "/api/login").broken(), vec!["Name nach dem Schema bereich.verb"]);
             assert_eq!(command("auth.login", "api/login").broken(), vec!["Pfad beginnt mit /"]);
             assert_eq!(command("", "").broken().len(), 2);
+        }
+
+        fn erwartet(python: &str) -> Netz {
+            let (adresse, laenge) = python.split_once('/').map_or((python, None), |(adresse, laenge)| (adresse, Some(laenge.parse::<u8>().expect("Länge"))));
+            let adresse = adresse.split_once('%').map_or(adresse, |(vorn, _)| vorn);
+            let (breite, zahl) = match adresse.parse::<std::net::IpAddr>().expect("Python-Adresse") {
+                std::net::IpAddr::V4(v4) => (32, u128::from(u32::from(v4))),
+                std::net::IpAddr::V6(v6) => (128, u128::from(v6)),
+            };
+            Netz { breite, zahl, laenge: laenge.unwrap_or(breite) }
+        }
+
+        fn datei(name: &str, inhalt: &[u8]) -> PathBuf {
+            let ziel = env::temp_dir().join(format!("werft-einstellungen-{}-{name}.json", std::process::id()));
+            fs::write(&ziel, inhalt).expect("schreiben");
+            ziel
+        }
+
+        fn ausgabe(einstellungen: &Einstellungen) -> String {
+            JsonSchreiber::DATEI.text(&einstellungen.json())
+        }
+
+        const STANDARD_PYTHON: &str = "{\n \"adresse\": \"127.0.0.1\",\n \"netze\": [\n  \"127.0.0.0/8\"\n ],\n \"autor\": \"Werft\",\n \"mail\": \"werft@localhost\",\n \"dienste\": [],\n \"gesperrt\": [],\n \"startpaket\": \"https://github.com/LEVOGNE/Startpaket.git\"\n}";
+
+        #[test]
+        fn netz_liest_adressen_und_netze_wie_python() {
+            let faelle: &[(&str, Option<&str>, Option<&str>)] = &[
+                ("192.168.178.38", Some("192.168.178.38"), Some("192.168.178.38/32")),
+                ("192.168.178.0/24", None, Some("192.168.178.0/24")),
+                ("192.168.178.38/24", None, Some("192.168.178.0/24")),
+                ("10.0.0.0/255.0.0.0", None, Some("10.0.0.0/8")),
+                ("10.1.2.3/0.0.255.255", None, Some("10.1.0.0/16")),
+                ("10.1.2.3/255.0.255.0", None, None),
+                ("1.2.3.4/033", None, None),
+                ("1.2.3.4/0032", None, Some("1.2.3.4/32")),
+                ("0.0.0.0/0", None, Some("0.0.0.0/0")),
+                ("1.2.3.04", None, None),
+                ("256.1.1.1", None, None),
+                ("1.2.3", None, None),
+                (" 1.2.3.4", None, None),
+                ("1.2.3.4/", None, None),
+                ("1.2.3.4/24/1", None, None),
+                ("1.2.3.4/+8", None, None),
+                ("1.2.3.4/\u{663}", None, None),
+                ("::1", Some("::1"), Some("::1/128")),
+                ("fe80::1%eth0", Some("fe80::1%eth0"), Some("fe80::1%eth0/128")),
+                ("fe80::1%", None, None),
+                ("fe80::1%a%b", None, None),
+                ("fe80::1%eth0/10", None, Some("fe80::/10")),
+                ("::ffff:1.2.3.4", Some("::ffff:1.2.3.4"), Some("::ffff:1.2.3.4/128")),
+                ("1:2:3:4:5:6:7::", Some("1:2:3:4:5:6:7:0"), Some("1:2:3:4:5:6:7:0/128")),
+                ("::1:2:3:4:5:6:7", Some("0:1:2:3:4:5:6:7"), Some("0:1:2:3:4:5:6:7/128")),
+                ("1:2:3:4:5:6:7:8::", None, None),
+                ("1::2::3", None, None),
+                (":1:2:3:4:5:6:7", None, None),
+                ("1:2:3:4:5:6:7:8", Some("1:2:3:4:5:6:7:8"), Some("1:2:3:4:5:6:7:8/128")),
+                ("1:2:3:4:5:6:7:8:9", None, None),
+                ("12345::", None, None),
+                ("2001:DB8::/32", None, Some("2001:db8::/32")),
+                ("2001:db8::/129", None, None),
+                ("2001:db8::/0064", None, Some("2001:db8::/64")),
+                ("::/0", None, Some("::/0")),
+                ("::", Some("::"), Some("::/128")),
+                ("0000:0000:0000:0000:0000:0000:255.255.255.255", Some("::ffff:ffff"), Some("::ffff:ffff/128")),
+                ("00000:0:0:0:0:0:0:0", None, None),
+                ("::1.2.3", None, None),
+                ("", None, None),
+                ("/", None, None),
+                ("localhost", None, None),
+            ];
+            for &(text, adresse, netz) in faelle {
+                assert_eq!(Netz::adresse(text), adresse.map(erwartet), "Adresse {text:?}");
+                assert_eq!(Netz::cidr(text), netz.map(erwartet), "Netz {text:?}");
+            }
+        }
+
+        #[test]
+        fn im_netz_haelt_die_netzgrenzen() {
+            let mut einstellungen = Einstellungen::standard();
+            einstellungen.mischen(vec![(
+                "netze".into(),
+                JsonWert::Liste(["192.168.178.0/24", "10.1.2.3/0.0.255.255", "2001:db8:abcd::/48", "fe80::%eth0/10", "203.0.113.7/32"].into_iter().map(|netz| JsonWert::Text(netz.into())).collect()),
+            )]);
+            assert!(einstellungen.broken().is_empty());
+            for (adresse, drin) in [
+                ("192.168.178.0", true),
+                ("192.168.178.255", true),
+                ("192.168.177.255", false),
+                ("192.168.179.0", false),
+                ("10.1.0.0", true),
+                ("10.1.255.255", true),
+                ("10.0.255.255", false),
+                ("10.2.0.0", false),
+                ("203.0.113.7", true),
+                ("203.0.113.6", false),
+                ("203.0.113.8", false),
+                ("2001:db8:abcd::", true),
+                ("2001:db8:abcd:ffff:ffff:ffff:ffff:ffff", true),
+                ("2001:db8:abcc:ffff:ffff:ffff:ffff:ffff", false),
+                ("2001:db8:abce::", false),
+                ("fe80::1", true),
+                ("fe80::1%eth1", true),
+                ("febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true),
+                ("fec0::", false),
+                ("fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false),
+                ("::ffff:192.168.178.1", false),
+                ("127.0.0.1", false),
+                ("192.168.178.1/32", false),
+                ("192.168.178.01", false),
+                ("", false),
+                ("kein Netz", false),
+            ] {
+                assert_eq!(einstellungen.im_netz(adresse), drin, "{adresse}");
+            }
+            let alles = Einstellungen { werte: vec![("netze".into(), JsonWert::Liste(vec![JsonWert::Text("0.0.0.0/0".into())]))] };
+            assert!(alles.im_netz("0.0.0.0") && alles.im_netz("255.255.255.255") && !alles.im_netz("::") && !alles.im_netz("::ffff:1.2.3.4"));
+            let standard = Einstellungen::standard();
+            assert!(standard.im_netz("127.255.255.255") && standard.im_netz("127.0.0.1") && !standard.im_netz("128.0.0.0") && !standard.im_netz("::1"));
+        }
+
+        #[test]
+        fn einstellungen_mischen_ueber_die_standardwerte_wie_python() {
+            assert_eq!(ausgabe(&Einstellungen::standard()), STANDARD_PYTHON);
+            assert!(Einstellungen::standard().broken().is_empty());
+            assert_eq!(Einstellungen::RULES.iter().map(|regel| regel.text).collect::<Vec<_>>(), ["Die Adresse ist eine IP-Adresse", "Die Netze sind gültige Netze"]);
+            let ziel = datei(
+                "mischen",
+                "{\"neu\": 1, \"autor\": \"Ich\", \"adresse\": \"fe80::1%eth0\", \"netze\": [\"10.0.0.0/8\", \"2001:db8::/32\"], \"autor\": \"Du\", \"dienste\": [[\"a.service\", \"Ä\"]]}".as_bytes(),
+            );
+            assert_eq!(
+                ausgabe(&Einstellungen::lesen(&ziel)),
+                "{\n \"adresse\": \"fe80::1%eth0\",\n \"netze\": [\n  \"10.0.0.0/8\",\n  \"2001:db8::/32\"\n ],\n \"autor\": \"Du\",\n \"mail\": \"werft@localhost\",\n \"dienste\": [\n  [\n   \"a.service\",\n   \"Ä\"\n  ]\n ],\n \"gesperrt\": [],\n \"startpaket\": \"https://github.com/LEVOGNE/Startpaket.git\",\n \"neu\": 1\n}"
+            );
+            fs::write(&ziel, b"{}").expect("schreiben");
+            assert_eq!(ausgabe(&Einstellungen::lesen(&ziel)), STANDARD_PYTHON);
+            fs::remove_file(&ziel).expect("aufräumen");
+        }
+
+        #[test]
+        fn einstellungen_fallen_bei_verstoss_oder_lesefehler_vollstaendig_zurueck() {
+            let faelle: &[&[u8]] = &[
+                b"",
+                b"{",
+                b"[]",
+                b"null",
+                b"\"192.0.2.1\"",
+                b"\xef\xbb\xbf{\"adresse\": \"192.0.2.1\"}",
+                b"{\"adresse\": \"192.0.2.1\", \"autor\": \"\xff\"}",
+                b"{\"autor\": \"Ich\", \"adresse\": \"localhost\"}",
+                b"{\"autor\": \"Ich\", \"adresse\": null}",
+                b"{\"autor\": \"Ich\", \"adresse\": 3232235777}",
+                b"{\"autor\": \"Ich\", \"adresse\": [\"192.0.2.1\"]}",
+                b"{\"autor\": \"Ich\", \"adresse\": \"192.0.2.1/32\"}",
+                b"{\"autor\": \"Ich\", \"adresse\": \"192.0.2.256\"}",
+                b"{\"autor\": \"Ich\", \"netze\": []}",
+                b"{\"autor\": \"Ich\", \"netze\": \"192.0.2.0/24\"}",
+                b"{\"autor\": \"Ich\", \"netze\": null}",
+                b"{\"autor\": \"Ich\", \"netze\": [\"192.0.2.0/24\", \"x\"]}",
+                b"{\"autor\": \"Ich\", \"netze\": [\"192.0.2.0/33\"]}",
+                b"{\"autor\": \"Ich\", \"netze\": [\"2001:db8::/129\"]}",
+                b"{\"autor\": \"Ich\", \"netze\": [5]}",
+                b"{\"autor\": \"Ich\", \"netze\": [[\"192.0.2.0/24\"]]}",
+                b"{\"autor\": \"Ich\", \"adresse\": \"192.0.2.1\", \"netze\": [\"192.0.2.0/24\"], \"adresse\": \"\"}",
+            ];
+            for (nummer, inhalt) in faelle.iter().enumerate() {
+                let ziel = datei(&format!("zurueck-{nummer}"), inhalt);
+                assert_eq!(ausgabe(&Einstellungen::lesen(&ziel)), STANDARD_PYTHON, "{}", String::from_utf8_lossy(inhalt));
+                fs::remove_file(&ziel).expect("aufräumen");
+            }
+            let fehlt = env::temp_dir().join(format!("werft-einstellungen-{}-fehlt.json", std::process::id()));
+            assert_eq!(ausgabe(&Einstellungen::lesen(&fehlt)), STANDARD_PYTHON);
+            assert_eq!(ausgabe(&Einstellungen::lesen(&env::temp_dir())), STANDARD_PYTHON);
+        }
+
+        #[test]
+        fn einstellungen_befehl_gibt_die_gelesenen_einstellungen_aus() {
+            let beispiel = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/beispiele/einstellungen.json");
+            let text = EinstellungenBefehl::run(&[beispiel.to_string_lossy().into_owned()]).expect("Ausgabe");
+            assert_eq!(text.as_bytes(), fs::read(&beispiel).expect("Beispiel"));
+            let gelesen = Einstellungen::lesen(&beispiel);
+            assert!(gelesen.im_netz("192.0.2.10") && gelesen.im_netz("192.0.2.255") && !gelesen.im_netz("192.0.3.0") && !gelesen.im_netz("127.0.0.1"));
+            let fehlt = env::temp_dir().join(format!("werft-einstellungen-{}-befehl.json", std::process::id()));
+            assert_eq!(EinstellungenBefehl::run(&[fehlt.to_string_lossy().into_owned()]).expect("Ausgabe"), STANDARD_PYTHON);
+            assert_eq!(EinstellungenBefehl::run(&["a".into(), "b".into()]).err().as_deref(), Some(EinstellungenBefehl::USAGE));
+            assert_eq!(Ort::fest(Ort::EINSTELLUNGEN), Path::new("/etc/werft/einstellungen.json"));
         }
 
         fn json(text: &str) -> JsonWert {
@@ -2987,7 +3414,7 @@ mod tests {
 
     mod leser {
         use super::{BEISPIELE, TAGEBUCH};
-        use crate::{Dice, JsonLeser, JsonSchreiber, JsonWert};
+        use crate::{Dice, Einstellungen, JsonLeser, JsonSchreiber, JsonWert, Netz, Part};
 
         const FORMEN: [JsonSchreiber; 3] = [JsonSchreiber::DATEI, JsonSchreiber::ZEILE, JsonSchreiber::KASSE];
         const BAUSTEINE: &[&[u8]] = &[
@@ -3128,6 +3555,147 @@ mod tests {
                 }
             }
             assert!(gelesen > 0 && gelesen < runden, "{gelesen} von {runden}");
+        }
+
+        fn v4_text(zahl: u32) -> String {
+            zahl.to_be_bytes().map(|oktett| oktett.to_string()).join(".")
+        }
+
+        fn v6_text(dice: &mut Dice) -> (u128, String) {
+            let mut gruppen = [0_u16; 8].map(|_| if dice.bis(3) == 0 { 0 } else { dice.zahl() as u16 });
+            let luecke = (dice.bis(2) == 0).then(|| {
+                let anfang = dice.bis(8) as usize;
+                (anfang, anfang + 1 + dice.bis(8 - anfang as u64) as usize)
+            });
+            if let Some((anfang, ende)) = luecke {
+                gruppen[anfang..ende].fill(0);
+            }
+            let zahl = gruppen.iter().fold(0_u128, |zahl, &gruppe| (zahl << 16) | u128::from(gruppe));
+            let mut texte: Vec<String> = gruppen.iter().map(|gruppe| if dice.bis(2) == 0 { format!("{gruppe:x}") } else { format!("{gruppe:04X}") }).collect();
+            let mut text = match luecke {
+                Some((anfang, ende)) => format!("{}::{}", texte[..anfang].join(":"), texte[ende..].join(":")),
+                None if dice.bis(4) == 0 => {
+                    texte.truncate(6);
+                    format!("{}:{}", texte.join(":"), v4_text(zahl as u32))
+                }
+                None => texte.join(":"),
+            };
+            if dice.bis(5) == 0 {
+                text.push_str("%eth0");
+            }
+            (zahl, text)
+        }
+
+        fn adresse(dice: &mut Dice) -> (Netz, String) {
+            if dice.bis(2) == 0 {
+                let zahl = dice.zahl() as u32;
+                (Netz { breite: 32, zahl: u128::from(zahl), laenge: 32 }, v4_text(zahl))
+            } else {
+                let (zahl, text) = v6_text(dice);
+                (Netz { breite: 128, zahl, laenge: 128 }, text)
+            }
+        }
+
+        fn netz(dice: &mut Dice) -> (Netz, String) {
+            let (adresse, text) = adresse(dice);
+            let laenge = dice.bis(u64::from(adresse.breite) + 1) as u8;
+            let maske = u128::MAX.checked_shl(u32::from(adresse.breite - laenge)).unwrap_or(0) & (u128::MAX >> (128 - u32::from(adresse.breite)));
+            let anhang = if adresse.breite == 32 && dice.bis(3) == 0 { v4_text(maske as u32) } else { laenge.to_string() };
+            let text = if dice.bis(8) == 0 && laenge == adresse.breite { text } else { format!("{text}/{anhang}") };
+            (Netz { breite: adresse.breite, zahl: adresse.zahl & maske, laenge }, text)
+        }
+
+        fn ungueltig(dice: &mut Dice) -> String {
+            match dice.bis(6) {
+                0 => format!("{}.{}", v4_text(dice.zahl() as u32), dice.bis(256)),
+                1 => format!("{}.{}.{}.{}", dice.bis(256), 256 + dice.bis(744), dice.bis(256), dice.bis(256)),
+                2 => format!("{}/{}", v4_text(dice.zahl() as u32), 33 + dice.bis(900)),
+                3 => format!("{}/{}", v6_text(dice).1.split('%').next().unwrap_or("::"), 129 + dice.bis(800)),
+                4 => format!("{}::{}::1", dice.bis(0xffff), dice.bis(0xffff)),
+                _ => String::new(),
+            }
+        }
+
+        #[test]
+        fn zufaellige_adressen_und_netze_rechnen_wie_erzeugt() {
+            let mut dice = Dice::new(0x5EED_0105);
+            for _ in 0..Dice::rounds(20_000) {
+                let (erwartet, text) = adresse(&mut dice);
+                assert_eq!(Netz::adresse(&text), Some(erwartet), "{text}");
+                let (netz, text) = netz(&mut dice);
+                assert_eq!(Netz::cidr(&text), Some(netz), "{text}");
+                let wirt = u128::MAX.checked_shr(u32::from(netz.laenge) + 128 - u32::from(netz.breite)).unwrap_or(0);
+                let drin = Netz { zahl: netz.zahl | (u128::from(dice.zahl()) << 64 | u128::from(dice.zahl())) & wirt, laenge: netz.breite, ..netz };
+                assert!(netz.enthaelt(&drin), "{text}");
+                if netz.laenge > 0 {
+                    let bit = u32::from(netz.breite) - 1 - dice.bis(u64::from(netz.laenge)) as u32;
+                    assert!(!netz.enthaelt(&Netz { zahl: drin.zahl ^ (1 << bit), ..drin }), "{text} Bit {bit}");
+                }
+                assert!(!netz.enthaelt(&Netz { breite: 160 - netz.breite, laenge: 160 - netz.breite, ..drin }));
+                let falsch = ungueltig(&mut dice);
+                assert!(Netz::adresse(&falsch).is_none() && Netz::cidr(&falsch).is_none(), "{falsch}");
+            }
+        }
+
+        #[test]
+        fn zufaellige_und_verstuemmelte_einstellungsdateien_ergeben_immer_gueltige_einstellungen() {
+            let mut dice = Dice::new(0x5EED_0106);
+            let ziel = std::env::temp_dir().join(format!("werft-einstellungen-{}-zufall.json", std::process::id()));
+            let standard = JsonSchreiber::DATEI.text(&Einstellungen::standard().json());
+            let (mut angenommen, mut zurueck) = (0_u64, 0_u64);
+            for _ in 0..Dice::rounds(3_000) {
+                let mut paare: Vec<(String, JsonWert)> = Vec::new();
+                let mut gueltig = true;
+                let mut erwartet = Einstellungen::standard();
+                for name in ["adresse", "netze", "autor", "dienste", "neu"] {
+                    let wert = match (name, dice.bis(6)) {
+                        (_, 0) => continue,
+                        ("adresse", 1) => {
+                            gueltig = false;
+                            JsonWert::Text(ungueltig(&mut dice))
+                        }
+                        ("adresse", 2) => {
+                            gueltig = false;
+                            wert(&mut dice, 0)
+                        }
+                        ("adresse", _) => JsonWert::Text(adresse(&mut dice).1),
+                        ("netze", 1) => {
+                            gueltig = false;
+                            let mut netze: Vec<JsonWert> = (0..dice.bis(3)).map(|_| JsonWert::Text(netz(&mut dice).1)).collect();
+                            netze.insert(dice.bis(netze.len() as u64 + 1) as usize, JsonWert::Text(ungueltig(&mut dice)));
+                            JsonWert::Liste(netze)
+                        }
+                        ("netze", 2) => {
+                            gueltig = false;
+                            JsonWert::Liste(Vec::new())
+                        }
+                        ("netze", _) => JsonWert::Liste((0..=dice.bis(4)).map(|_| JsonWert::Text(netz(&mut dice).1)).collect()),
+                        _ => wert(&mut dice, 1),
+                    };
+                    paare.push((name.to_owned(), wert));
+                }
+                erwartet.mischen(paare.clone());
+                let roh = FORMEN[dice.bis(3) as usize].text(&JsonWert::Tafel(paare)).into_bytes();
+                let verstuemmelt = dice.bis(3) == 0;
+                let roh = if verstuemmelt { verderben(&mut dice, roh) } else { roh };
+                std::fs::write(&ziel, &roh).expect("schreiben");
+                let gelesen = Einstellungen::lesen(&ziel);
+                assert!(gelesen.broken().is_empty(), "{}", String::from_utf8_lossy(&roh));
+                let namen: Vec<&str> = gelesen.werte.iter().take(7).map(|(name, _)| name.as_str()).collect();
+                assert_eq!(namen, ["adresse", "netze", "autor", "mail", "dienste", "gesperrt", "startpaket"]);
+                let text = JsonSchreiber::DATEI.text(&gelesen.json());
+                if !verstuemmelt {
+                    let soll = if gueltig { JsonSchreiber::DATEI.text(&erwartet.json()) } else { standard.clone() };
+                    assert_eq!(text, soll, "{}", String::from_utf8_lossy(&roh));
+                }
+                if text == standard {
+                    zurueck += 1;
+                } else {
+                    angenommen += 1;
+                }
+            }
+            std::fs::remove_file(&ziel).expect("aufräumen");
+            assert!(angenommen > 0 && zurueck > 0, "{angenommen} angenommen, {zurueck} zurückgefallen");
         }
 
         #[test]
