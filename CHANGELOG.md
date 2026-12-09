@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5 (2026-12-09)
+
+- Neu: Die Einstellungen werden aus `/etc/werft/einstellungen.json` gelesen. Fehlende Schlüssel werden mit Standardwerten ergänzt, und bei doppelten Schlüsseln gilt der letzte Wert.
+- Neu: Der Befehl `werft einstellungen [Datei]` zeigt die geladenen Einstellungen als JSON an.
+- Neu: Die Netzprüfung unterstützt IPv4, IPv6, CIDR-Netze, Netzmasken und Bereichs-IDs. IPv4-Adressen und IPv6-Netze werden nie miteinander verglichen.
+- Ungültige Einstellungen wie falsches JSON, ungültiges UTF-8 oder eine ungültige Adresse oder Netze führen zu den vollständigen Standardwerten. Der Grund steht im Protokoll.
+
 ## 0.1.4 (2026-12-09)
 
 - Neu: Die Dateien der Werft werden jetzt exakt so geschrieben, wie Python `json.dumps` es tut, einschließlich Einzug, Trennzeichen und Zahlenformat.
@@ -29,6 +36,9 @@
 - Beispieldateien im Python-Format unter `tests/beispiele` (Zustand, Tagebuch, Brief, Projektliste, KI-Kasse, Einstellungen), mit Python erzeugt. Rundreise-Tests vergleichen Byte für Byte; Eigenschaftstests über `Dice` mit zufälligen und kaputten Eingaben.
 - Behoben (vor Veröffentlichung): Bei Kommazahlen mit 17 Stellen wählte Rusts kürzeste Darstellung manchmal eine andere letzte Ziffer als Python (`1389643024797295.3` statt `.2`). Jetzt gilt die genau gerundete Fassung; Abgleich mit 200 000 Zufallswerten aus Python, Regressionstest mit Gegenprobe.
 - Die Teststeuerung zählt `tests/beispiele/` statt `tests/daten/` zu den Rust-Eingaben.
+- Umbau nach Rust, Teil 4 (Einstellungen): `Einstellungen` im Fundament liest `/etc/werft/einstellungen.json` (Pfad für Tests einstellbar), mischt wie Python über dieselben Standardwerte (Reihenfolge der Schlüssel wie `{**STANDARD, **gelesen}`) und prüft zwei `RULES`: Die Adresse ist eine IP-Adresse, die Netze sind eine nicht leere Liste gültiger Netze. Bei Verstoß, Lesefehler, kaputtem UTF-8 oder JSON, BOM oder Nicht-Tafel gilt vollständig der Standard; das zentrale Protokoll meldet den Grund. `im_netz` und die neue Klasse `Netz` rechnen IPv4 und IPv6 mit CIDR selbst, ohne neues Paket, genau wie Pythons `ipaddress` (Netzmaske und Hostmaske als Präfix, `strict=False`, Bereichs-ID `%…`, IPv4-Schwanz, `::`, keine führenden Nullen, IPv4 nie in IPv6). Abgleich mit 400 000 Zufallseingaben gegen Python 3.14 ohne Abweichung.
+- Neuer Unterbefehl `werft einstellungen [Datei]`: gibt die gelesenen Einstellungen als JSON im Dateiformat der Werft aus.
+- Tests: feste Tabelle mit Python-Werten für Adressen und Netze, Netzgrenzen (erste und letzte Adresse, Nachbarn), Mischen und vollständiges Zurückfallen, Befehl gegen die Beispieldatei Byte für Byte; Eigenschaftstests über `Dice` mit erzeugten Adressen und Netzen sowie zufälligen und verstümmelten Einstellungsdateien.
 
 ## 0.1.1 (2026-12-09)
 

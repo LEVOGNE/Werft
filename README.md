@@ -27,6 +27,17 @@ Die Werft richtet alles selbst ein: Benutzer, Ordner und Rechte, Rust, uv, Node,
 
 Mit `--pruefen` am Ende zeigt der Installer nur, was noch fehlt, und ändert nichts.
 
+## Werft in Rust
+
+Die Werft zieht gerade nach Rust um. Das Programm `werft` kann schon zeigen, welche Einstellungen gelten:
+
+```sh
+werft einstellungen            # liest /etc/werft/einstellungen.json
+werft einstellungen <Datei>    # liest eine andere Datei
+```
+
+Ausgegeben wird JSON. Fehlt die Datei, ist sie kaputt oder verletzt sie eine Regel (Adresse ist keine IP, Netze fehlen oder sind ungültig), gelten vollständig die Standardwerte.
+
 ## Für alle
 
 Eine neue Alternative, um KI-Projekte in Hülle und Fülle zu erstellen.
