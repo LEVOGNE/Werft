@@ -75,6 +75,7 @@ class Ort(Foundation):
     CLAUDE = Path("/usr/local/lib/strecke/claude")
     ZUSTAND = STRECKE / "zustand.json"
     WARTESCHLANGE = STRECKE / "warteschlange.json"
+    AUFTRAGSKOSTEN = STRECKE / "auftragskosten.json"
     ANTHROPIC_SPERRE = STRECKE / "anthropic-sperre.json"
     REGELN = STRECKE / "regeln"
     MOMENT = STRECKE / "moment"
@@ -885,6 +886,82 @@ class Projektliste(Storage):
         self.speichern()
 
 
+class Auftragskasse(Storage):
+    name = "auftragskasse"
+    VORHER = "vorher"
+    BAUT = ("baut", "veröffentlicht gerade")
+
+    def lesen(self):
+        try:
+            daten = json.loads(Ort.AUFTRAGSKOSTEN.read_text())
+        except (OSError, ValueError):
+            return {}
+        return daten if isinstance(daten, dict) else {}
+
+    def aendern(self, wie):
+        with Ort.AUFTRAGSKOSTEN.with_suffix(".lock").open("w") as sperre:
+            fcntl.flock(sperre, fcntl.LOCK_EX)
+            daten = self.lesen()
+            wie(daten)
+            zwischen = Ort.AUFTRAGSKOSTEN.with_suffix(".tmp")
+            zwischen.write_text(json.dumps(daten, ensure_ascii=False, indent=1))
+            os.replace(zwischen, Ort.AUFTRAGSKOSTEN)
+
+    def buchen(self, kennung, betrag):
+        if Ort.HEIM != Ort.PRUEF or betrag <= 0:
+            return
+        auftrag = Zustand().projekt(kennung).get("auftrag")
+        if not isinstance(auftrag, dict) or not auftrag.get("id"):
+            return
+        teil = str(auftrag.get("aktuell", 0)) if auftrag.get("status") in self.BAUT and auftrag.get("teile") else "planung"
+
+        def eintragen(daten):
+            eintrag = daten.setdefault(kennung, {}).setdefault(auftrag["id"], {"kosten": 0.0, "teile": {}})
+            eintrag["kosten"] = round(eintrag["kosten"] + betrag, 4)
+            eintrag["teile"][teil] = round(eintrag["teile"].get(teil, 0.0) + betrag, 4)
+        try:
+            self.aendern(eintragen)
+        except OSError as fehler:
+            self.log(f"Auftragskosten {kennung} nicht gebucht: {fehler}")
+
+    def streichen(self, kennung):
+        try:
+            self.aendern(lambda daten: daten.pop(kennung, None))
+        except OSError as fehler:
+            self.log(f"Auftragskosten {kennung} nicht gestrichen: {fehler}")
+
+    def hochrechnung(self, kennung, auftrag, erledigt):
+        if not isinstance(auftrag, dict) or not auftrag.get("id"):
+            return None
+        daten = self.lesen().get(kennung, {})
+        eigen = daten.get(auftrag["id"], {"kosten": 0.0, "teile": {}})
+        teile = auftrag.get("teile", [])
+        fertig = [str(nummer) for nummer, teil in enumerate(teile) if teil.get("status") == "veröffentlicht"]
+        gemessen = [eigen["teile"][nummer] for nummer in fertig if nummer in eigen["teile"]]
+        je_teil = sum(gemessen) / len(gemessen) if gemessen else None
+        ergebnis = {"bisher": round(eigen["kosten"], 2), "fertig": len(fertig), "teile": len(teile),
+                    "je_teil": round(je_teil, 2) if je_teil is not None else None,
+                    "gesamt": round(eigen["kosten"] + je_teil * (len(teile) - len(fertig)), 2)
+                    if je_teil is not None else None, "ziel": None}
+        ziel = auftrag.get("ziel")
+        if not isinstance(ziel, dict) or not ziel.get("von"):
+            return ergebnis
+        gleich = [item for item in erledigt if isinstance(item, dict) and (item.get("ziel") or {}).get("name") == ziel["name"]]
+        bisher = (daten.get(self.VORHER, {}).get(ziel["name"], 0.0) + eigen["kosten"]
+                  + sum(daten.get(item.get("id"), {}).get("kosten", 0.0) for item in gleich))
+        geschafft = ziel["abschnitt"] - 1 + (len(fertig) / len(teile) if teile else 0)
+        if geschafft <= 0 or bisher <= 0:
+            return ergebnis
+        je_abschnitt = bisher / geschafft
+        if ergebnis["gesamt"] is None:
+            ergebnis["gesamt"] = round(max(eigen["kosten"], je_abschnitt), 2)
+        ergebnis["ziel"] = {"name": ziel["name"], "bisher": round(bisher, 2), "je_abschnitt": round(je_abschnitt, 2),
+                            "gesamt": round(je_abschnitt * ziel["von"], 2),
+                            "rest": round(je_abschnitt * ziel["von"] - bisher, 2),
+                            "geschafft": round(geschafft, 2), "abschnitt": ziel["abschnitt"], "von": ziel["von"]}
+        return ergebnis
+
+
 class KiKasse(Storage):
     name = "ki-kasse"
     REPARATUREN_JE_TAG = 30
@@ -936,6 +1013,7 @@ class KiKasse(Storage):
             if reparatur:
                 konto["reparaturen"][self.heute()] = konto["reparaturen"].get(self.heute(), 0) + 1
             self.speichern()
+        Auftragskasse().buchen(self.konto, betrag)
 
     def streichen(self):
         with self.DATEI.with_suffix(".lock").open("w") as sperre:
@@ -2850,6 +2928,7 @@ class Lauf(Domain):
                 + raeumer.laeufe(Ort.BERICHTE, kennung) + raeumer.dateien(Ort.REGELN, kennung, ("json", "md", "tmp")))
         self.zustand.streichen(kennung)
         KiKasse(kennung).streichen()
+        Auftragskasse().streichen(kennung)
         self.tagebuch.schreiben("projekt", f"vom Tower entfernt: Prüfordner, KI-Kopien, Berichte, Regeln ({zahl} Teile)",
                                 kennung)
         self.melder.senden("Tower: Projekt entfernt", f"{kennung} ist vom Tower geräumt ({zahl} Teile)", "default",
@@ -5436,6 +5515,8 @@ class Seite(Interface):
                 "github": projekt.repo or "",
                 "einrichtung": self.einrichtung(projekt),
                 "kasse": kasse.lage(),
+                "hochrechnung": Auftragskasse().hochrechnung(projekt.kennung, eintrag.get("auftrag"),
+                                                             eintrag.get("erledigt", [])),
                 "budget": projekt.budget,
                 "kosten": round(kasse.monat_kosten(), 2),
                 "sperre": kasse.sperre() or "",

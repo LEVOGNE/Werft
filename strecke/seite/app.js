@@ -2773,30 +2773,72 @@ class TowerView extends View {
     const before = Math.max(0, kasse.budget - (kasse.monat - kasse.heute));
     const weekBefore = Math.max(0, kasse.budget - (kasse.monat - kasse.woche));
     const plan = {
-      tag: [`heute höchstens ${money(kasse.tagesgeld)}`, `verbraucht ${money(kasse.heute)}`, `${money(before)} ÷ ${kasse.resttage} Resttage`],
-      woche: [`diese Woche höchstens ${money(kasse.wochengeld)}`, `verbraucht ${money(kasse.woche)}`, `${money(weekBefore)} Rest × ${kasse.wochentage} von ${kasse.wochenrest} Tagen, egal an welchem Tag`],
-      monat: [`kein Tageslimit, ${money(kasse.rest)} übrig`, `verbraucht ${money(kasse.monat)}`, 'darf alles auch an einem Tag verbrauchen']
+      tag: [`heute höchstens ${money(kasse.tagesgeld)}, verbraucht ${money(kasse.heute)}`, `${money(before)} ÷ ${kasse.resttage} Resttage`],
+      woche: [`diese Woche höchstens ${money(kasse.wochengeld)}, verbraucht ${money(kasse.woche)}`, `${money(weekBefore)} Rest × ${kasse.wochentage} von ${kasse.wochenrest} Tagen, egal an welchem Tag`],
+      monat: ['kein Tageslimit', 'darf alles auch an einem Tag verbrauchen']
     }[kasse.teilung];
     const today = new Date(`${kasse.datum}T12:00:00`);
     const month = new Intl.DateTimeFormat('de-DE', { month: 'long' }).format(today);
     const gesamt = this.data.gesamt;
     const reached = { tag: kasse.heute >= kasse.tagesgeld, woche: kasse.woche >= kasse.wochengeld, monat: kasse.monat >= kasse.budget }[kasse.teilung];
-    return this.section('Budget', `${month} · Tag ${today.getDate()}/${kasse.monatstage} · noch ${kasse.resttage}`, [
+    return this.section('Budget', `${month} · noch ${kasse.resttage} ${kasse.resttage === 1 ? 'Tag' : 'Tage'}`, [
+      Dom.el('div', { class: 'spend' }, [
+        Dom.el('div', { class: 'spend__top' }, [
+          Dom.el('strong', { class: 'spend__big', text: money(kasse.monat) }),
+          Dom.el('span', { class: 'setup__meta', text: `von ${money(kasse.budget)} verbraucht` }),
+          Dom.el('strong', { class: 'spend__rest', text: `${money(kasse.rest)} übrig` })
+        ]),
+        this.bar(kasse.budget ? (kasse.monat / kasse.budget) * 100 : 0),
+        Dom.el('span', { class: `spend__limit${reached ? ' spend__limit--reached' : ''}`, text: reached ? `${plan[0]} · erreicht, Pause bis ${kasse.teilung === 'woche' ? 'Montag' : kasse.teilung === 'tag' ? 'morgen' : 'nächsten Monat'}` : `${plan[0]} · ${plan[1]}` })
+      ]),
+      this.forecast(project.hochrechnung, project.auftrag, kasse, today),
       Dom.el('div', { class: 'setup__budget' }, [
         this.pie(kasse.budget, gesamt),
         Dom.el('div', { class: 'setup__plan' }, [
-          Dom.el('span', { class: 'setup__line' }, [field, Dom.el('span', { class: 'setup__meta', text: '$ im Monat' }), bar]),
-          Dom.el('span', { class: 'setup__meta', text: `${Format.number(gesamt.budget ? (kasse.budget / gesamt.budget) * 100 : 0, 0)} % von ${Format.number(gesamt.budget, 0)} $ · frei ${money(gesamt.frei)}` })
+          Dom.el('span', { class: 'setup__line' }, [Dom.el('span', { class: 'setup__meta', text: 'Monatsbudget' }), field, Dom.el('span', { class: 'setup__meta', text: '$' }), bar]),
+          Dom.el('span', { class: 'setup__meta', text: `${Format.number(gesamt.budget ? (kasse.budget / gesamt.budget) * 100 : 0, 0)} % vom Gesamtbudget ${Format.number(gesamt.budget, 0)} $ · frei ${money(gesamt.frei)}` })
         ]),
         Dom.el('span', { class: 'setup__split' }, [
           Dom.el('span', { class: 'setup__segment', role: 'radiogroup', 'aria-label': 'Verteilen' }, [['tag', 'Tag'], ['woche', 'Woche'], ['monat', 'Monat']].map(([teilung, text]) => Dom.el('button', { class: 'setup__chip', type: 'button', role: 'radio', dataset: { action: 'kasse.teilen', projekt: project.kennung, teilung }, 'aria-checked': draft.teilung === teilung ? 'true' : 'false', 'aria-pressed': draft.teilung === teilung ? 'true' : 'false', text }))),
           Dom.el('span', { class: 'setup__meta', text: TowerView.SPLIT[draft.teilung] })
         ])
-      ]),
-      Dom.el('div', { class: `setup__limit${reached ? ' setup__limit--reached' : ''}` }, [
-        Dom.el('strong', { text: reached ? `${plan[0]} · erreicht, Pause bis ${kasse.teilung === 'woche' ? 'Montag' : kasse.teilung === 'tag' ? 'morgen' : 'nächsten Monat'}` : plan[0] }),
-        Dom.el('span', { class: 'setup__meta', text: `${plan[1]} · ${plan[2]} · ${money(kasse.rest)} übrig im Monat` })
       ])
+    ]);
+  }
+
+  static about(value) {
+    return `≈ ${Format.number(value, value < 10 ? 2 : 0)} $`;
+  }
+
+  forecast(estimate, order, kasse, today) {
+    if (!estimate || !order) return null;
+    const about = TowerView.about;
+    const money = (value) => `${Format.number(value, 2)} $`;
+    const stat = (label, value) => Dom.el('div', { class: 'cost__stat' }, [Dom.el('span', { class: 'setup__meta', text: label }), Dom.el('strong', { text: value })]);
+    const goal = estimate.ziel;
+    const stage = TowerView.stage(order);
+    const current = estimate.je_teil === null
+      ? `${stage}: bisher ${money(estimate.bisher)} · Schätzung je Teil, sobald der erste Teil fertig ist`
+      : `${stage}: bisher ${money(estimate.bisher)} · ${about(estimate.je_teil)} je Teil · voraussichtlich ${about(estimate.gesamt)} für ${estimate.teile} Teile`;
+    if (!goal) {
+      return Dom.el('div', { class: 'forecast' }, [
+        Dom.el('span', { class: 'cost__title', text: 'Einschätzung' }),
+        Dom.el('p', { class: 'verdict__line', text: current })
+      ]);
+    }
+    const next = new Intl.DateTimeFormat('de-DE', { month: 'long' }).format(new Date(today.getFullYear(), today.getMonth() + 1, 1));
+    const month = new Intl.DateTimeFormat('de-DE', { month: 'long' }).format(today);
+    const enough = goal.rest <= kasse.rest;
+    const reach = Math.min(goal.von, Math.floor(goal.geschafft + kasse.rest / goal.je_abschnitt) + 1);
+    const verdict = enough
+      ? ['success', `Reicht: noch ${about(goal.rest)} nötig, ${money(kasse.rest)} übrig im ${month}.`]
+      : ['warning', `Reicht im ${month} bis in Abschnitt ${reach}. Danach fehlen ${about(goal.rest - kasse.rest)}, ab ${next} geht es mit dem neuen Monatsbudget weiter.`];
+    return Dom.el('div', { class: 'forecast' }, [
+      Dom.el('span', { class: 'cost__title', text: `Endziel: ${goal.name}` }),
+      Dom.el('div', { class: 'cost__stats' }, [stat('Bisher', money(goal.bisher)), stat('Voraussichtlich gesamt', about(goal.gesamt)), stat('Noch nötig', about(goal.rest))]),
+      Dom.el('span', { class: `verdict__chip verdict__chip--${verdict[0]} forecast__verdict`, text: verdict[1] }),
+      Dom.el('span', { class: 'setup__meta', text: `Hochgerechnet aus ${Format.number(goal.geschafft, 1)} von ${goal.von} Abschnitten · ${about(goal.je_abschnitt)} je Abschnitt` }),
+      Dom.el('p', { class: 'verdict__line', text: current })
     ]);
   }
 

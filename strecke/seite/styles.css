@@ -1853,22 +1853,52 @@ html[data-form="tv"] :focus-visible {
   gap: var(--space-2);
 }
 
-.setup__limit {
+.spend {
   display: flex;
   flex-direction: column;
-  gap: var(--space-tight);
-  padding: var(--space-cozy) var(--space-2);
-  border-left: 2px solid var(--color-primary);
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  gap: var(--space-cozy);
+}
+
+.spend__top {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-cozy);
+}
+
+.spend__big {
+  font-size: var(--text-2xl);
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.spend__rest {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.spend__limit {
+  color: var(--color-text-muted);
+  font-size: var(--text-4xs);
+}
+
+.spend__limit--reached {
+  color: var(--color-danger);
+}
+
+.forecast {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-cozy);
+  padding: var(--space-2);
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-sm);
   background: var(--glass-bg);
 }
 
-.setup__limit--reached {
-  border-left-color: var(--color-danger);
-}
-
-.setup__limit--reached strong {
-  color: var(--color-danger);
+.forecast__verdict {
+  align-self: flex-start;
+  font-size: var(--text-xs);
 }
 
 .dot {
