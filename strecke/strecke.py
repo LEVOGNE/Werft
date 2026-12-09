@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -158,6 +159,38 @@ class Einstellungen(Foundation):
                       if eintrag.get("local") == adresse)
         return {**cls.STANDARD, "adresse": adresse,
                 "netze": [str(ipaddress.ip_network(f"{adresse}/{laenge}", strict=False))]}
+
+
+class Server(Foundation):
+    name = "server"
+    GEPLANT = Path("/run/systemd/shutdown/scheduled")
+    NOETIG = Path("/run/reboot-required")
+    VORLAUF = 45 * 60
+
+    def neustart(self):
+        try:
+            for zeile in self.GEPLANT.read_text().splitlines():
+                if zeile.startswith("USEC="):
+                    return int(zeile[5:]) / 1_000_000
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def bald(self):
+        zeit = self.neustart()
+        return zeit is not None and zeit - time.time() < self.VORLAUF
+
+    def noetig(self):
+        return self.NOETIG.exists()
+
+    def abschied(self, wer, beim_ende=None):
+        def beenden(nummer, rahmen):
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            Part.log(self, f"{wer}: vom Server beendet (Signal {nummer}), geht nach dem Start von selbst weiter")
+            if beim_ende:
+                beim_ende()
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, beenden)
 
 
 class Uhr(Foundation):
@@ -2734,6 +2767,20 @@ class Lauf(Domain):
                 self.tagebuch.schreiben("auftrag", "Veröffentlichen hing ohne Bericht, der Teil wird neu gebaut",
                                         projekt.kennung)
 
+    def unterbrochen(self):
+        if not self.aktiv:
+            return
+        _, laufend = self.auftrag(self.aktiv)
+        if not laufend or laufend.get("status") != "baut":
+            return
+        teil = laufend["teile"][laufend["aktuell"]]
+        if teil.get("status") == "in Arbeit":
+            teil["status"] = "wartet"
+        laufend.update(status="pausiert", grund="Der Server hat die Werft beendet (Neustart oder Update). "
+                                                "Nach dem Start geht es von selbst weiter.")
+        self.sichern(self.aktiv, laufend)
+        self.tagebuch.schreiben("auftrag", f"pausiert: {laufend['grund']}", self.aktiv)
+
     def pruefen(self):
         self.heilen()
         erzwingen, voll = self.wuensche()
@@ -2953,6 +3000,7 @@ class Lauf(Domain):
     VERSUCHE = 5
     ERLEDIGT = 10
     WARTESCHLANGE = 20
+    aktiv = None
     AKTIV = ("neu", "baut", "veröffentlicht gerade", "pausiert")
     BELEGT = AKTIV + ("prüft", "eingeschätzt")
 
@@ -3145,9 +3193,17 @@ class Lauf(Domain):
                 self.tagebuch.schreiben("auftrag", f"Teil {auftrag['aktuell']} nach {self.VERSUCHE} Versuchen "
                                                    f"übersprungen", projekt.kennung)
                 continue
+            neustart = Server().neustart()
+            if Server().bald():
+                auftrag.update(status="pausiert", grund=f"Der Server startet um {self.uhr.text(neustart)} neu. "
+                                                        f"Danach geht es von selbst weiter.")
+                self.sichern(projekt.kennung, auftrag)
+                self.tagebuch.schreiben("auftrag", f"pausiert: {auftrag['grund']}", projekt.kennung)
+                return
             teil["status"] = "in Arbeit"
             auftrag.update(status="baut", grund="")
             self.sichern(projekt.kennung, auftrag)
+            self.aktiv = projekt.kennung
             self.tagebuch.schreiben("auftrag", f"Opus baut Teil {auftrag['aktuell'] + 1} von {len(auftrag['teile'])}"
                                                f" (Versuch {teil.get('versuche', 0) + 1})", projekt.kennung)
             try:
@@ -3965,9 +4021,6 @@ class Einrichtung(Domain):
                "freigabe.path", "freigabe.timer", "tresor.path", "console.path", "console.timer", "werft-update.path",
                "werft-vorschau-bau.path")
     PORTE = ("22", "443", "9001:9020")
-    UPDATES = Path("/etc/needrestart/conf.d/werft.conf")
-    UPDATEREGEL = ("$nrconf{override_rc}{qr(^(pruef-lauf|pruef-nacharbeit|freigabe|tresor|console|werft-update"
-                   "|werft-vorschau-bau)\\.service$)} = 0;\n")
     GESCHUETZT = ("pruef-lauf.service", "pruef-nacharbeit.service", "pruef-seite.service", "freigabe.service",
                   "tresor.service", "console.service")
     rules = (("Die Einrichtung läuft als root", lambda fall: os.geteuid() == 0),
@@ -3989,8 +4042,6 @@ class Einrichtung(Domain):
             ("Startpaket mit Gesetzen und Riegeln", lambda: not (Startpaket.ZIEL / "CLAUDE.md").is_file(),
              self.startpaket),
             ("Dienste der Werft", self.einheiten_anders, self.einheiten),
-            ("Systemupdates brechen laufende Werft-Arbeit nicht ab",
-             lambda: not self.UPDATES.is_file() or self.UPDATES.read_text() != self.UPDATEREGEL, self.updates),
             ("Firewall für Seite, Vorschau und SSH aus dem Heimnetz", self.firewall_fehlt, self.firewall),
         )
 
@@ -4183,11 +4234,6 @@ class Einrichtung(Domain):
         Vorschau().einrichten()
         self.befehl(["systemctl", "daemon-reload"])
         self.befehl(["systemctl", "enable", "--now", *self.STARTEN])
-
-    def updates(self):
-        self.UPDATES.parent.mkdir(parents=True, exist_ok=True)
-        self.UPDATES.write_text(self.UPDATEREGEL)
-        self.UPDATES.chmod(0o644)
 
     def sperren(self):
         pfade = " ".join(f"-{pfad}" for pfad in Einstellungen.wert("gesperrt"))
@@ -5176,6 +5222,8 @@ class Seite(Interface):
                     "ssd_text": f"{self.menge(zahlen['ssd_frei'])} frei / {self.menge(zahlen['ssd_gesamt'])}",
                     "laeuft": self.uhr.dauer(zahlen["laeuft"]),
                 },
+                "neustart": self.uhr.text(Server().neustart()) if Server().neustart() else "",
+                "neustart_noetig": Server().noetig(),
             },
             "projekte": projekte,
             "freigaben": self.freigaben(),
@@ -5483,12 +5531,17 @@ class Strecke(Control):
         return register[befehl]()
 
     def lauf(self):
-        return Lauf(Zustand(), Melder(), self.ki, self.uhr, self.tagebuch).alle()
+        lauf = Lauf(Zustand(), Melder(), self.ki, self.uhr, self.tagebuch)
+        Server().abschied("Prüflauf", lauf.unterbrochen)
+        return lauf.alle()
 
     def nacharbeit(self):
-        return Lauf(Zustand(), Melder(), self.ki, self.uhr, self.tagebuch).nacharbeiten()
+        lauf = Lauf(Zustand(), Melder(), self.ki, self.uhr, self.tagebuch)
+        Server().abschied("Nacharbeit", lauf.unterbrochen)
+        return lauf.nacharbeiten()
 
     def freigabe(self):
+        Server().abschied("Freigabe")
         return Freigabe(self.tagebuch, Melder()).alle()
 
     def standard(self):

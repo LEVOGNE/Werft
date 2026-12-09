@@ -2194,6 +2194,7 @@ class TowerView extends View {
     };
     return Dom.el('div', { class: 'health', 'aria-label': 'Tower' }, [
       Dom.el('span', { class: 'health__title', text: `Tower · läuft ${m.laeuft}` }),
+      tower.neustart ? Dom.el('span', { class: 'health__title', text: `Neustart geplant: ${tower.neustart}. Die Werft pausiert vorher und macht danach weiter.` }) : tower.neustart_noetig ? Dom.el('span', { class: 'health__title', text: 'Update eingespielt, Neustart steht aus.' }) : null,
       gauge('CPU', m.cpu, `${m.cpu} %`, `${m.kerne} Kerne`),
       gauge('RAM', m.ram, `${m.ram} %`, m.ram_text),
       gauge('Temp', heat, m.temp === null ? '–' : `${Math.round(m.temp)} °C`, ''),
