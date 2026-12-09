@@ -5029,6 +5029,19 @@ class Seite(Interface):
             })
         return liste
 
+    fassung_wert = ""
+
+    def fassung(self):
+        if not self.fassung_wert:
+            summe = hashlib.sha256()
+            for name in ("index.html", "app.js", "styles.css"):
+                try:
+                    summe.update((Ort.SEITE / name).read_bytes())
+                except OSError:
+                    summe.update(name.encode())
+            type(self).fassung_wert = summe.hexdigest()[:16]
+        return self.fassung_wert
+
     def ausliefern(self, pfad):
         if pfad in self.DATEIEN:
             datei, typ = self.DATEIEN[pfad]
@@ -5215,6 +5228,7 @@ class Seite(Interface):
 
     def status(self):
         daten = self.lage()
+        daten["fassung"] = self.fassung()
         daten["tagebuch"] = [self.eintrag(eintrag) for eintrag in self.tagebuch.lesen(
             60, ("lauf", "ki", "anweisung", "system", "freigabe", "entscheidung", "tresor", "projekt", "kasse", "auftrag", "regeln"))][::-1]
         daten["gespraech"] = [self.eintrag(eintrag) for eintrag in self.gespraech.verlauf(30)]

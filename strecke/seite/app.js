@@ -2273,6 +2273,17 @@ class TowerView extends View {
     this.live.stop();
   }
 
+  renew(version) {
+    if (!version) return false;
+    if (!this.version) this.version = version;
+    if (version === this.version) return false;
+    const typing = document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement;
+    if (typing || this.app.ui.modal.isOpen) return false;
+    this.live.stop();
+    window.location.reload();
+    return true;
+  }
+
   async load() {
     if (this.busy) {
       this.again = true;
@@ -2281,6 +2292,7 @@ class TowerView extends View {
     this.busy = true;
     try {
       this.data = await this.app.api.get('/status', { key: 'status' });
+      if (this.renew(this.data.fassung)) return;
       this.render();
     } catch (error) {
       if (this.data) this.app.ui.fail(error);
