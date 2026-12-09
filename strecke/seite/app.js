@@ -2754,6 +2754,7 @@ class TowerView extends View {
       section('Arbeitsbereiche', (console.bereiche || []).map((item) => ({ label: item.name, meta: item.tower ? 'Tower' : `${item.anfragen} Anfragen`, kosten: item.kosten }))),
       section('Modelle · ganze Organisation', console.modelle.filter((item) => item.anfragen).map((item) => ({ label: item.name.replace('claude-', ''), meta: `${item.anfragen} Anfragen`, kosten: item.kosten }))),
       section('Schlüssel', console.schluessel.map((item) => ({ label: item.gehoert || item.name, meta: item.gehoert ? item.name : '', kosten: item.kosten }))),
+      gesamt.kostenbuch && gesamt.kostenbuch.buchungen ? section(`Kostenbuch seit Beginn · ${money(gesamt.kostenbuch.gesamt)}`, Object.entries(gesamt.kostenbuch.projekte).map(([name, kosten]) => ({ label: name, meta: 'Projekt', kosten })).concat(Object.entries(gesamt.kostenbuch.modelle).map(([name, kosten]) => ({ label: TowerView.MODEL_NAMES[name] || name, meta: 'Modell', kosten })))) : null,
       Dom.el('p', { class: 'cost__foot', text: `Organisation gesamt ${money(console.gesamt)} · Vormonat ${money(console.vormonat)}` }),
       Dom.el('p', { class: 'cost__foot', text: `zuletzt abgefragt ${console.zeit.slice(-5)}, alle 5 Minuten` })
     ];
@@ -2792,6 +2793,7 @@ class TowerView extends View {
       ]),
       this.forecast(project.hochrechnung, project.auftrag, kasse),
       this.models(gesamt.modelle),
+      this.ledger(project.kostenbuch),
       Dom.el('div', { class: 'setup__budget' }, [
         this.pie(kasse.budget, gesamt),
         Dom.el('div', { class: 'setup__plan' }, [
@@ -2817,18 +2819,41 @@ class TowerView extends View {
     return time === '00:00' ? day : `${day}, ${time}`;
   }
 
+  static MODEL_NAMES = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable', unbekannt: 'vor dem Kostenbuch' };
+
+  ledger(book) {
+    if (!book || !book.buchungen) return null;
+    const money = (value) => `${Format.number(value, 2)} $`;
+    const since = new Intl.DateTimeFormat('de-DE', { day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(book.seit * 1000));
+    const label = (item) => (item.abschnitt ? `Abschnitt ${item.abschnitt} „${item.titel}“` : item.titel);
+    return Dom.el('div', { class: 'forecast' }, [
+      Dom.el('span', { class: 'cost__title', text: `Kostenbuch · alles seit ${since}` }),
+      Dom.el('div', { class: 'spend__top' }, [
+        Dom.el('strong', { class: 'spend__big', text: money(book.gesamt) }),
+        Dom.el('span', { class: 'setup__meta', text: `${book.buchungen} Buchungen, keine geht verloren` })
+      ]),
+      Dom.el('ol', { class: 'order__parts' }, book.posten.map((item) => Dom.el('li', { class: 'order__part' }, [
+        Dom.el('span', {}, [
+          Dom.el('span', { text: label(item) }),
+          item.teile.length ? Dom.el('span', { class: 'setup__meta', text: ` · ${item.teile.map(([number, value]) => `Teil ${number}: ${money(value)}`).join(' · ')}` }) : null
+        ]),
+        Dom.el('strong', { class: 'spend__rest', text: money(item.betrag) })
+      ]))),
+      Dom.el('div', { class: 'verdict__chips' }, Object.entries(book.modelle).map(([model, value]) => Dom.el('span', { class: 'verdict__chip', text: `${TowerView.MODEL_NAMES[model] || model} ${money(value)}` })))
+    ]);
+  }
+
   models(mix) {
     if (!mix) return null;
-    const names = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' };
     const chips = Object.entries(mix.ziel).map(([model, target]) => {
       const actual = mix.anteile[model] || 0;
       const tone = !mix.bauten ? 'neutral' : actual > target + 10 ? 'danger' : actual > target ? 'warning' : 'success';
-      return Dom.el('span', { class: `verdict__chip verdict__chip--${tone}`, text: `${names[model] || model} ${Format.number(actual, 0)} % · Ziel ${target} %` });
+      return Dom.el('span', { class: `verdict__chip verdict__chip--${tone}`, text: `${TowerView.MODEL_NAMES[model] || model} ${Format.number(actual, 0)} % · Ziel ${target} %` });
     });
     return Dom.el('div', { class: 'forecast' }, [
       Dom.el('span', { class: 'cost__title', text: `Bauversuche je Modell · ${mix.bauten} in diesem Zeitraum` }),
       Dom.el('div', { class: 'verdict__chips' }, chips),
-      Dom.el('span', { class: 'setup__meta', text: 'Von unten nach oben: klein startet mit Haiku, sonst Sonnet, nach Fehlversuchen Opus, Fable nur als letzte Stufe und höchstens 5 %.' })
+      Dom.el('span', { class: 'setup__meta', text: 'Von unten nach oben: Versuch 1 bis 3 Sonnet (kleine Teile zuerst einmal Haiku), 4 und 5 Opus, nur Versuch 6 Fable und höchstens 5 %, danach wieder Opus.' })
     ]);
   }
 

@@ -75,7 +75,6 @@ class Ort(Foundation):
     CLAUDE = Path("/usr/local/lib/strecke/claude")
     ZUSTAND = STRECKE / "zustand.json"
     WARTESCHLANGE = STRECKE / "warteschlange.json"
-    AUFTRAGSKOSTEN = STRECKE / "auftragskosten.json"
     ANTHROPIC_SPERRE = STRECKE / "anthropic-sperre.json"
     REGELN = STRECKE / "regeln"
     MOMENT = STRECKE / "moment"
@@ -101,6 +100,7 @@ class Ort(Foundation):
     TAGEBUECHER = {PRUEF: STRECKE / "tagebuch.jsonl", SEITENHEIM: SEITENHEIM / "tagebuch.jsonl",
                    FREIGABEHEIM: AUFTRAG / "tagebuch.jsonl"}
     KASSEN = {PRUEF: STRECKE / "ki-kasse.json", SEITENHEIM: SEITENHEIM / "ki-kasse.json"}
+    KOSTENBUECHER = {PRUEF: STRECKE / "kostenbuch.jsonl", SEITENHEIM: SEITENHEIM / "kostenbuch.jsonl"}
     NTFY = HEIM / ".config" / "ntfy.conf"
     SCHLUESSEL = HEIM / ".config" / "pruef" / "anthropic-key"
 
@@ -268,7 +268,8 @@ class Modelltafel(Foundation):
                 "gespraech": "sonnet", "einschaetzung": "sonnet", "moment": "sonnet", "roadmap": "sonnet",
                 "regeln": "sonnet", "reparatur": "sonnet", "reparatur_schwer": "opus", "planen": "opus",
                 "nacharbeit": "opus"}
-    LEITER = (("haiku", 1), ("sonnet", 2), ("opus", 2), ("fable", 1))
+    LEITER = (("haiku", 1), ("sonnet", 3), ("opus", 2), ("fable", 1))
+    DANACH = "opus"
     START = {"klein": 0, "mittel": 1, "groß": 1}
     QUOTEN = {"haiku": 15, "sonnet": 55, "opus": 25, "fable": 5}
     rules = (("Jede Aufgabe hat ein festes Modell", lambda aufgabe: aufgabe in Modelltafel.AUFGABEN),)
@@ -280,7 +281,7 @@ class Modelltafel(Foundation):
     @classmethod
     def bauer(cls, versuche, aufwand="", anteile=None):
         stufen = [modell for modell, mal in cls.LEITER[cls.START.get(aufwand, 1):] for _ in range(mal)]
-        modell = stufen[min(versuche, len(stufen) - 1)]
+        modell = stufen[versuche] if versuche < len(stufen) else cls.DANACH
         if modell == "fable" and (anteile or {}).get("fable", 0) >= cls.QUOTEN["fable"]:
             return "opus"
         return modell
@@ -902,81 +903,123 @@ class Projektliste(Storage):
         self.speichern()
 
 
-class Auftragskasse(Storage):
-    name = "auftragskasse"
-    VORHER = "vorher"
+class Kostenbuch(Storage):
+    name = "kostenbuch"
     BAUT = ("baut", "veröffentlicht gerade")
+    VORHER = "vor dem Kostenbuch"
+    _gelesen = {}
 
-    def lesen(self):
-        try:
-            daten = json.loads(Ort.AUFTRAGSKOSTEN.read_text())
-        except (OSError, ValueError):
-            return {}
-        return daten if isinstance(daten, dict) else {}
+    def zeilen(self):
+        alle = []
+        for datei in Ort.KOSTENBUECHER.values():
+            try:
+                stand = datei.stat()
+            except OSError:
+                continue
+            marke = (stand.st_size, stand.st_mtime_ns)
+            gemerkt = Kostenbuch._gelesen.get(datei)
+            if not gemerkt or gemerkt[0] != marke:
+                eintraege = []
+                for zeile in datei.read_text(errors="replace").splitlines():
+                    try:
+                        eintrag = json.loads(zeile)
+                    except ValueError:
+                        continue
+                    if isinstance(eintrag, dict) and isinstance(eintrag.get("betrag"), (int, float)):
+                        eintraege.append(eintrag)
+                gemerkt = Kostenbuch._gelesen[datei] = (marke, eintraege)
+            alle.extend(gemerkt[1])
+        return sorted(alle, key=lambda eintrag: eintrag.get("zeit", 0))
 
-    def aendern(self, wie):
-        with Ort.AUFTRAGSKOSTEN.with_suffix(".lock").open("w") as sperre:
-            fcntl.flock(sperre, fcntl.LOCK_EX)
-            daten = self.lesen()
-            wie(daten)
-            zwischen = Ort.AUFTRAGSKOSTEN.with_suffix(".tmp")
-            zwischen.write_text(json.dumps(daten, ensure_ascii=False, indent=1))
-            os.replace(zwischen, Ort.AUFTRAGSKOSTEN)
-
-    def buchen(self, kennung, betrag):
-        if Ort.HEIM != Ort.PRUEF or betrag <= 0:
+    def buchen(self, konto, betrag, zeitraum, modell="", aufgabe=""):
+        if betrag <= 0:
             return
-        auftrag = Zustand().projekt(kennung).get("auftrag")
-        if not isinstance(auftrag, dict) or not auftrag.get("id"):
+        eintrag = {"zeit": round(time.time(), 3), "zeitraum": zeitraum, "konto": konto, "modell": modell,
+                   "aufgabe": aufgabe, "betrag": round(betrag, 6)}
+        auftrag = Zustand().projekt(konto).get("auftrag") if Ort.HEIM == Ort.PRUEF else None
+        if isinstance(auftrag, dict) and auftrag.get("id"):
+            eintrag["auftrag"] = auftrag["id"]
+            eintrag["titel"] = ((auftrag.get("einschaetzung") or {}).get("titel") or auftrag.get("text", ""))[:120]
+            if auftrag.get("status") in self.BAUT and auftrag.get("teile"):
+                eintrag["teil"] = auftrag.get("aktuell", 0)
+            ziel = auftrag.get("ziel")
+            if isinstance(ziel, dict) and ziel.get("name"):
+                eintrag["ziel"], eintrag["abschnitt"] = ziel["name"], ziel.get("abschnitt")
+        datei = Ort.KOSTENBUECHER.get(Ort.HEIM)
+        if datei is None:
+            self.log(f"kein Kostenbuch für {Ort.HEIM}: {konto} {betrag:.4f} $")
             return
-        teil = str(auftrag.get("aktuell", 0)) if auftrag.get("status") in self.BAUT and auftrag.get("teile") else "planung"
-
-        def eintragen(daten):
-            eintrag = daten.setdefault(kennung, {}).setdefault(auftrag["id"], {"kosten": 0.0, "teile": {}})
-            eintrag["kosten"] = round(eintrag["kosten"] + betrag, 4)
-            eintrag["teile"][teil] = round(eintrag["teile"].get(teil, 0.0) + betrag, 4)
         try:
-            self.aendern(eintragen)
+            with datei.open("a") as ziel:
+                fcntl.flock(ziel, fcntl.LOCK_EX)
+                ziel.write(json.dumps(eintrag, ensure_ascii=False) + "\n")
         except OSError as fehler:
-            self.log(f"Auftragskosten {kennung} nicht gebucht: {fehler}")
+            self.log(f"Kostenbuch {konto} nicht geschrieben: {fehler}")
 
-    def streichen(self, kennung):
-        try:
-            self.aendern(lambda daten: daten.pop(kennung, None))
-        except OSError as fehler:
-            self.log(f"Auftragskosten {kennung} nicht gestrichen: {fehler}")
-
-    def hochrechnung(self, kennung, auftrag, erledigt):
+    def hochrechnung(self, kennung, auftrag):
         if not isinstance(auftrag, dict) or not auftrag.get("id"):
             return None
-        daten = self.lesen().get(kennung, {})
-        eigen = daten.get(auftrag["id"], {"kosten": 0.0, "teile": {}})
+        eigene = [eintrag for eintrag in self.zeilen() if eintrag.get("konto") == kennung]
+        bisher_auftrag = sum(eintrag["betrag"] for eintrag in eigene if eintrag.get("auftrag") == auftrag["id"])
+        je_teil_summe = {}
+        for eintrag in eigene:
+            if eintrag.get("auftrag") == auftrag["id"] and isinstance(eintrag.get("teil"), int):
+                je_teil_summe[eintrag["teil"]] = je_teil_summe.get(eintrag["teil"], 0.0) + eintrag["betrag"]
         teile = auftrag.get("teile", [])
-        fertig = [str(nummer) for nummer, teil in enumerate(teile) if teil.get("status") == "veröffentlicht"]
-        gemessen = [eigen["teile"][nummer] for nummer in fertig if nummer in eigen["teile"]]
+        fertig = [nummer for nummer, teil in enumerate(teile) if teil.get("status") == "veröffentlicht"]
+        gemessen = [je_teil_summe[nummer] for nummer in fertig if nummer in je_teil_summe]
         je_teil = sum(gemessen) / len(gemessen) if gemessen else None
-        ergebnis = {"bisher": round(eigen["kosten"], 2), "fertig": len(fertig), "teile": len(teile),
+        ergebnis = {"bisher": round(bisher_auftrag, 2), "fertig": len(fertig), "teile": len(teile),
                     "je_teil": round(je_teil, 2) if je_teil is not None else None,
-                    "gesamt": round(eigen["kosten"] + je_teil * (len(teile) - len(fertig)), 2)
+                    "gesamt": round(bisher_auftrag + je_teil * (len(teile) - len(fertig)), 2)
                     if je_teil is not None else None, "ziel": None}
         ziel = auftrag.get("ziel")
         if not isinstance(ziel, dict) or not ziel.get("von"):
             return ergebnis
-        gleich = [item for item in erledigt if isinstance(item, dict) and (item.get("ziel") or {}).get("name") == ziel["name"]]
-        bisher = (daten.get(self.VORHER, {}).get(ziel["name"], 0.0) + eigen["kosten"]
-                  + sum(daten.get(item.get("id"), {}).get("kosten", 0.0) for item in gleich))
+        bisher = sum(eintrag["betrag"] for eintrag in eigene if eintrag.get("ziel") == ziel["name"])
         geschafft = ziel["abschnitt"] - 1 + (len(fertig) / len(teile) if teile else 0)
         if geschafft <= 0 or bisher <= 0:
             return ergebnis
         je_abschnitt = bisher / geschafft
         if ergebnis["gesamt"] is None:
-            ergebnis["gesamt"] = round(max(eigen["kosten"], je_abschnitt), 2)
+            ergebnis["gesamt"] = round(max(bisher_auftrag, je_abschnitt), 2)
         ergebnis["ziel"] = {"name": ziel["name"], "bisher": round(bisher, 2), "je_abschnitt": round(je_abschnitt, 2),
                             "gesamt": round(je_abschnitt * ziel["von"], 2),
                             "rest": round(je_abschnitt * ziel["von"] - bisher, 2),
                             "geschafft": round(geschafft, 2), "abschnitt": ziel["abschnitt"], "von": ziel["von"]}
         return ergebnis
 
+    def bericht(self, kennung=None):
+        zeilen = [eintrag for eintrag in self.zeilen() if kennung is None or eintrag.get("konto") == kennung]
+
+        def summe(schluessel):
+            werte = {}
+            for eintrag in zeilen:
+                wert = eintrag.get(schluessel) or "unbekannt"
+                werte[wert] = werte.get(wert, 0.0) + eintrag["betrag"]
+            return {wert: round(betrag, 2) for wert, betrag in sorted(werte.items(), key=lambda paar: -paar[1])}
+        posten = {}
+        for eintrag in zeilen:
+            if eintrag.get("art") == "vorher":
+                schluessel, titel = f"vorher-{eintrag.get('konto')}-{eintrag.get('ziel', '')}", eintrag.get("titel") or self.VORHER
+            elif eintrag.get("auftrag"):
+                schluessel, titel = eintrag["auftrag"], eintrag.get("titel", "")
+            else:
+                schluessel, titel = "ohne", "ohne Auftrag (Roadmap, Momentaufnahme, Gespräch, Reparatur)"
+            posten.setdefault(schluessel, {"titel": titel, "abschnitt": eintrag.get("abschnitt"), "ziel": eintrag.get("ziel"),
+                                           "betrag": 0.0, "teile": {}, "erste": eintrag.get("zeit", 0)})
+            posten[schluessel]["betrag"] += eintrag["betrag"]
+            if isinstance(eintrag.get("teil"), int):
+                teile = posten[schluessel]["teile"]
+                teile[eintrag["teil"]] = teile.get(eintrag["teil"], 0.0) + eintrag["betrag"]
+        return {"gesamt": round(sum(eintrag["betrag"] for eintrag in zeilen), 2),
+                "seit": zeilen[0].get("zeit") if zeilen else None, "buchungen": len(zeilen),
+                "projekte": summe("konto"), "modelle": summe("modell"), "ziele": summe("ziel"),
+                "zeitraeume": summe("zeitraum"),
+                "posten": [{"titel": item["titel"], "abschnitt": item["abschnitt"], "ziel": item["ziel"],
+                            "betrag": round(item["betrag"], 2),
+                            "teile": [[nummer + 1, round(item["teile"][nummer], 2)] for nummer in sorted(item["teile"])]}
+                           for item in sorted(posten.values(), key=lambda item: item["erste"])]}
 
 class KiKasse(Storage):
     name = "ki-kasse"
@@ -1034,7 +1077,7 @@ class KiKasse(Storage):
         zwischen.write_text(json.dumps(self.daten, indent=1))
         os.replace(zwischen, self.DATEI)
 
-    def buchen(self, betrag, reparatur=False, modell=""):
+    def buchen(self, betrag, reparatur=False, modell="", aufgabe="", bau=False):
         with self.DATEI.with_suffix(".lock").open("w") as sperre:
             fcntl.flock(sperre, fcntl.LOCK_EX)
             self.daten = self.laden(self.DATEI)
@@ -1044,11 +1087,11 @@ class KiKasse(Storage):
             konto["tage"][self.heute()] = round(konto["tage"].get(self.heute(), 0.0) + betrag, 4)
             if reparatur:
                 konto["reparaturen"][self.heute()] = konto["reparaturen"].get(self.heute(), 0) + 1
-            if modell:
+            if bau:
                 bauten = konto.setdefault("bauten", {})
                 bauten[modell] = bauten.get(modell, 0) + 1
             self.speichern()
-        Auftragskasse().buchen(self.konto, betrag)
+        Kostenbuch().buchen(self.konto, betrag, self.monat(), modell, aufgabe)
 
     def streichen(self):
         with self.DATEI.with_suffix(".lock").open("w") as sperre:
@@ -1930,7 +1973,7 @@ class KiHilfe(Domain):
         auftrag = self.SICHTEN.format(bericht=bericht) + (f"\n\nLetzte Zeilen der roten Protokolle:\n{protokolle}"
                                                           if protokolle else "")
         antwort, kosten = self.fragen(Modelltafel.fuer("sichten"), "2", auftrag, Ort.STRECKE, schluessel, None)
-        kasse.buchen(kosten)
+        kasse.buchen(kosten, modell=Modelltafel.fuer("sichten"), aufgabe="KiHilfe.sichten")
         treffer = re.search(r"\{.*\}", antwort, re.S)
         try:
             urteil = json.loads(treffer.group(0)) if treffer else {}
@@ -1997,13 +2040,13 @@ class KiHilfe(Domain):
         modell = Modelltafel.fuer("reparatur_schwer" if urteil["schwer"] else "reparatur")
         antwort, kosten = self.fragen(modell, "40", self.auftrag(bericht, "", projekt.kennung), kopie, schluessel, self.WERKZEUGE,
                                       verlauf=verlauf)
-        kasse.buchen(kosten, reparatur=True)
+        kasse.buchen(kosten, reparatur=True, modell=modell, aufgabe="KiHilfe.helfen")
         stufen.append(f"### {modell.capitalize()} repariert ({kosten:.2f} $)\n\n{antwort}")
         stark = Modelltafel.fuer("reparatur_schwer")
         if modell != stark and "ERGEBNIS: GRÜN" not in antwort and not kasse.sperre():
             antwort, kosten = self.fragen(stark, "40", self.auftrag(bericht, self.VORHER.format(antwort=antwort), projekt.kennung),
                                           kopie, schluessel, self.WERKZEUGE, verlauf=verlauf)
-            kasse.buchen(kosten, reparatur=True)
+            kasse.buchen(kosten, reparatur=True, modell=stark, aufgabe="KiHilfe.helfen")
             stufen.append(f"### {stark.capitalize()} übernimmt ({kosten:.2f} $)\n\n{antwort}")
         return self.abschliessen(projekt, kopie, ziel, stempel, bericht, stufen, antwort, urteil["grund"])
 
@@ -2018,7 +2061,7 @@ class KiHilfe(Domain):
         antwort, kosten = self.fragen(Modelltafel.fuer("planen"), "30", self.PLANEN.format(
             auftrag=auftrag + self.mitgeben(projekt.kennung), grenze=self.TEILE),
                                       projekt.ordner, schluessel, self.LESEN, verlauf=self.verlauf(projekt, "plan"))
-        kasse.buchen(kosten)
+        kasse.buchen(kosten, modell=Modelltafel.fuer("planen"), aufgabe="KiHilfe.planen")
         plan = {}
         for zeile in reversed(antwort.strip().splitlines()):
             try:
@@ -2046,7 +2089,7 @@ class KiHilfe(Domain):
             alt=alt, hinweis=(hinweis or "kein besonderer Hinweis") + Momentaufnahme.ueberblick(projekt.kennung),
             heute=time.strftime("%Y-%m-%d")),
             projekt.ordner, schluessel, self.LESEN, verlauf=self.verlauf(projekt, "regeln"))
-        kasse.buchen(kosten)
+        kasse.buchen(kosten, modell=Modelltafel.fuer("regeln"), aufgabe="KiHilfe.regeln")
         liste = re.search(r"<aenderungen>(.*?)</aenderungen>", antwort, re.S)
         neu = re.search(r"<claude>(.*?)</claude>", antwort, re.S)
         if not neu or len(neu.group(1).strip()) < 50:
@@ -2095,7 +2138,7 @@ class KiHilfe(Domain):
             vorher=self.NOCHMAL.format(versuche=versuche, grund=grund[-3000:],
                                        weiter=self.WEITERMACHEN if weiter else self.NEU_ANFANGEN) if versuche else ""),
             kopie, schluessel, self.WERKZEUGE, verlauf=verlauf)
-        kasse.buchen(kosten, reparatur=True, modell=modell)
+        kasse.buchen(kosten, reparatur=True, modell=modell, aufgabe="KiHilfe.bauen", bau=True)
         stufen = [f"### {modell.capitalize()} baut ({kosten:.2f} $)\n\n{antwort}"]
         treffer = re.search(r"^TITEL:\s*(.+)$", antwort, re.M)
         titel = treffer.group(1).strip() if treffer else teil.strip().splitlines()[0][:80]
@@ -2188,7 +2231,7 @@ class KiHilfe(Domain):
                                          anweisungen=self.mitgeben(projekt.kennung))
         antwort, kosten = self.fragen(Modelltafel.fuer("nacharbeit"), "40", auftrag, kopie, schluessel,
                                       self.WERKZEUGE, verlauf=ziel / "verlauf.jsonl")
-        kasse.buchen(kosten, reparatur=True)
+        kasse.buchen(kosten, reparatur=True, modell=Modelltafel.fuer("nacharbeit"), aufgabe="KiHilfe.nacharbeiten")
         stufen = [f"### Opus arbeitet nach Ablehnung weiter ({kosten:.2f} $)\n\nGründe des Nutzers:\n{gruende}\n\n{antwort}"]
         return self.abschliessen(projekt, kopie, ziel, stempel, f"Nacharbeit an Version {stand['version']}", stufen,
                                  antwort, stand.get("titel", ""))
@@ -2286,7 +2329,7 @@ class Gespraech(Domain):
             frage=frage.strip())
         self.tagebuch.schreiben("du", frage.strip())
         antwort, kosten = self.ki.fragen(self.MODELL, "8", auftrag, Ort.HEIM, schluessel, self.LESEN, self.VERBOTEN)
-        kasse.buchen(kosten)
+        kasse.buchen(kosten, modell=self.MODELL, aufgabe="Gespraech.fragen")
         treffer = self.MARKE.search(antwort)
         vorschlag = treffer.group(1)[:500] if treffer else None
         aktionen = [{"art": art, "projekt": kennung, "text": f"{self.AKTIONEN[art]}: {Projekt(kennung).titel}"}
@@ -2341,7 +2384,7 @@ class RegelHelfer(Domain):
                                       + Momentaufnahme.ueberblick(projekt.kennung),
                                       verlauf=verlauf or "noch keins", frage=frage.strip())
         antwort, kosten = self.ki.fragen(self.MODELL, "1", auftrag, Ort.HEIM, schluessel, None, self.OHNE_WERKZEUGE)
-        kasse.buchen(kosten)
+        kasse.buchen(kosten, modell=self.MODELL, aufgabe="RegelHelfer.helfen")
         namen = {titel.lower(): titel for titel, _, _ in self.KAESTEN}
         bausteine = [{"kasten": namen[kasten.strip().lower()], "text": text.strip()[:400]}
                      for kasten, text in self.BAUSTEIN.findall(antwort) if kasten.strip().lower() in namen][:8]
@@ -2601,7 +2644,7 @@ class Momentaufnahme(Domain):
         except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
             self.merken(kennung, dict(ruhe, status="gescheitert", grund=str(fehler)[:300], fakten=fakten))
             return
-        kasse.buchen(kosten)
+        kasse.buchen(kosten, modell=self.MODELL, aufgabe="Momentaufnahme.aufnehmen")
         bild = self.saeubern(antwort)
         if not bild:
             self.merken(kennung, dict(ruhe, status="gescheitert", grund="Sonnet hat keine Aufnahme geliefert.",
@@ -2691,7 +2734,7 @@ class Chronist(Domain):
             return ""
         antwort, kosten = self.ki.fragen(Modelltafel.fuer("chronik"), "1", auftrag, Ort.HEIM, schluessel, None,
                                          RegelHelfer.OHNE_WERKZEUGE)
-        kasse.buchen(kosten)
+        kasse.buchen(kosten, modell=Modelltafel.fuer("chronik"), aufgabe="Chronist.fragen")
         return antwort
 
     def punkte(self, projekt, titel, unterschied, bericht):
@@ -2819,7 +2862,7 @@ class Roadmap(Domain):
         except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
             self.merken(kennung, dict(ruhe, status="gescheitert", grund=str(fehler)[:300]))
             return
-        kasse.buchen(kosten)
+        kasse.buchen(kosten, modell=Modelltafel.fuer("roadmap"), aufgabe="Roadmap.pflegen")
         plan = self.saeubern(antwort)
         if not plan:
             self.merken(kennung, dict(ruhe, status="gescheitert", grund="Die KI hat keine Roadmap geliefert."))
@@ -2877,7 +2920,7 @@ class Einschaetzung(Domain):
                                       ueberblick=Momentaufnahme.ueberblick(projekt.kennung) + Roadmap.kurz(projekt.kennung))
         antwort, kosten = self.ki.fragen(Modelltafel.fuer("einschaetzung"), "10", auftrag, projekt.ordner, schluessel,
                                          KiHilfe.LESEN, Momentaufnahme.VERBOTEN)
-        kasse.buchen(kosten)
+        kasse.buchen(kosten, modell=Modelltafel.fuer("einschaetzung"), aufgabe="Einschaetzung.pruefen")
         treffer = re.search(r"<einschaetzung>(.*?)</einschaetzung>", antwort, re.S)
         try:
             daten = json.loads(treffer.group(1)) if treffer else None
@@ -2937,7 +2980,7 @@ class Meldung(Domain):
                                                                    ensure_ascii=False)[:1500] or "keiner",
                                       anweisungen=Anweisungen().als_text())
         antwort, kosten = self.ki.fragen(self.MODELL, "1", auftrag, Ort.STRECKE, schluessel, None, self.OHNE_WERKZEUGE)
-        kasse.buchen(kosten)
+        kasse.buchen(kosten, modell=self.MODELL, aufgabe="Meldung.schreiben")
         if antwort.strip():
             self.tagebuch.schreiben("antwort", antwort.strip(), projekt.kennung)
 
@@ -2977,7 +3020,6 @@ class Lauf(Domain):
                 + raeumer.laeufe(Ort.BERICHTE, kennung) + raeumer.dateien(Ort.REGELN, kennung, ("json", "md", "tmp")))
         self.zustand.streichen(kennung)
         KiKasse(kennung).streichen()
-        Auftragskasse().streichen(kennung)
         self.tagebuch.schreiben("projekt", f"vom Tower entfernt: Prüfordner, KI-Kopien, Berichte, Regeln ({zahl} Teile)",
                                 kennung)
         self.melder.senden("Tower: Projekt entfernt", f"{kennung} ist vom Tower geräumt ({zahl} Teile)", "default",
@@ -5528,7 +5570,8 @@ class Seite(Interface):
                                                             .timestamp())[-5:] if console.get("stand") else "",
                                        "abgefragt": self.uhr.text(console.get("zeit"))},
                            "modelle": {"anteile": kasse.anteile(), "ziel": Modelltafel.QUOTEN,
-                                       "bauten": sum(kasse.bauten().values())}}
+                                       "bauten": sum(kasse.bauten().values())},
+                           "kostenbuch": Kostenbuch().bericht()}
         daten["anweisungen"] = [{"id": eintrag["id"], "text": eintrag["text"], "zeit": self.uhr.text(eintrag["zeit"])}
                                 for eintrag in Anweisungen().alle()]
         return daten
@@ -5569,8 +5612,8 @@ class Seite(Interface):
                 "github": projekt.repo or "",
                 "einrichtung": self.einrichtung(projekt),
                 "kasse": kasse.lage(),
-                "hochrechnung": Auftragskasse().hochrechnung(projekt.kennung, eintrag.get("auftrag"),
-                                                             eintrag.get("erledigt", [])),
+                "hochrechnung": Kostenbuch().hochrechnung(projekt.kennung, eintrag.get("auftrag")),
+                "kostenbuch": Kostenbuch().bericht(projekt.kennung),
                 "budget": projekt.budget,
                 "kosten": round(kasse.monat_kosten(), 2),
                 "sperre": kasse.sperre() or "",
