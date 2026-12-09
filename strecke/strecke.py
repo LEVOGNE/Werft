@@ -75,6 +75,7 @@ class Ort(Foundation):
     CLAUDE = Path("/usr/local/lib/strecke/claude")
     ZUSTAND = STRECKE / "zustand.json"
     WARTESCHLANGE = STRECKE / "warteschlange.json"
+    ANTHROPIC_SPERRE = STRECKE / "anthropic-sperre.json"
     REGELN = STRECKE / "regeln"
     MOMENT = STRECKE / "moment"
     ROADMAP = STRECKE / "roadmap"
@@ -1548,6 +1549,9 @@ class Console(Domain):
 class KiHilfe(Domain):
     name = "ki"
     ZEIT = 45 * 60
+    LIMIT = re.compile(r"usage limit|spend(ing)? limit|credit balance|regain access|insufficient.{0,20}credit",
+                       re.I)
+    NEUER_TAG = 24 * 3600
     WERKZEUGE = "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*)"
     SICHTEN = (
         "Du sortierst einen roten Bericht einer automatischen Prüfung. Benutze keine Werkzeuge. Antworte nur mit "
@@ -1687,6 +1691,8 @@ class KiHilfe(Domain):
         finally:
             self.beenden(prozess)
             leser.join(15)
+        if self.LIMIT.search(ergebnis["text"]) and (ergebnis.get("fehler") or prozess.returncode):
+            self.anthropic_sperren(ergebnis["text"])
         if zeitlimit:
             text = (f"{modell} hat das Zeitlimit von {self.ZEIT // 60} Minuten überschritten. Alles, was die KI "
                     f"gestartet hatte, wurde beendet. Ihre Änderungen bis dahin bleiben erhalten.")
@@ -1735,6 +1741,7 @@ class KiHilfe(Domain):
             if not isinstance(ereignis, dict):
                 continue
             if ereignis.get("type") == "result":
+                ergebnis["fehler"] = bool(ereignis.get("is_error"))
                 ergebnis["art"] = str(ereignis.get("subtype") or "")
                 ergebnis["text"] = str(ereignis.get("result") or "")
                 ergebnis["kosten"] = float(ereignis.get("total_cost_usd") or 0.0)
@@ -1802,12 +1809,38 @@ class KiHilfe(Domain):
         return {"art": urteil.get("art", "code"), "schwer": schwer,
                 "grund": urteil.get("grund", "Sichtung unklar, wird als Codefehler behandelt."), "kosten": kosten}
 
+    def anthropic_sperren(self, meldung):
+        bis = time.time() + self.NEUER_TAG
+        try:
+            zwischen = Ort.ANTHROPIC_SPERRE.with_suffix(".tmp")
+            zwischen.write_text(json.dumps({"bis": bis, "meldung": meldung[:500]}, ensure_ascii=False))
+            zwischen.chmod(0o644)
+            os.replace(zwischen, Ort.ANTHROPIC_SPERRE)
+        except OSError as fehler:
+            self.log(f"Anthropic-Sperre nicht gespeichert: {fehler}")
+        text = (f"Anthropic lehnt ab, das Limit in der Claude Console ist erreicht: {meldung[:300]} Die Werft "
+                f"pausiert und versucht es jeden Tag einmal neu, nächster Versuch {Uhr().text(bis)}.")
+        self.log(text)
+        Melder().senden("Werft: Anthropic-Limit erreicht", text, "high", "warning")
+
+    @staticmethod
+    def anthropic_gesperrt():
+        try:
+            sperre = json.loads(Ort.ANTHROPIC_SPERRE.read_text())
+        except (OSError, ValueError):
+            return None
+        bis = float(sperre.get("bis") or 0) if isinstance(sperre, dict) else 0
+        if bis <= time.time():
+            return None
+        return (f"Das Limit in der Claude Console ist erreicht. Die Werft versucht es jeden Tag einmal neu, nächster "
+                f"Versuch {Uhr().text(bis)}.")
+
     @staticmethod
     def hindernis(projekt, kasse):
         if not projekt.regeln_sichern():
             return (f"Für {projekt.titel} gibt es kein Regelwerk (CLAUDE.md auf dem Tower). Ohne Regeln arbeitet die "
                     f"KI nicht. Lege es in der Karte Regeln an, danach geht es von selbst weiter.")
-        return kasse.sperre()
+        return KiHilfe.anthropic_gesperrt() or kasse.sperre()
 
     def helfen(self, projekt, bericht):
         schluessel = self.schluessel(projekt.kennung)
