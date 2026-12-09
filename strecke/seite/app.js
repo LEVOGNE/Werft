@@ -2334,8 +2334,8 @@ class TowerView extends View {
         const crates = Dom.el('div', { class: 'create__crates' });
         const results = {};
         const testers = {
-          'github-token': this.tester('github-token', editing ? 'GitHub-Token' : 'GitHub-Token (Contents: Read and write)', { repo, stored: editing ? stored : null, results, onResult: (data) => this.packages(crates, data), onInput: () => Dom.clear(crates) }),
-          'crates-token': this.tester('crates-token', editing ? 'crates.io-Token' : 'crates.io-Token (beginnt mit cio)', { repo, stored: editing ? stored : null, results })
+          'github-token': this.tester('github-token', editing ? 'GitHub-Token' : 'GitHub-Token (Contents: Read and write)', { repo, project: editing ? project.kennung : '', stored: editing ? stored : null, results, onResult: (data) => this.packages(crates, data), onInput: () => Dom.clear(crates) }),
+          'crates-token': this.tester('crates-token', editing ? 'crates.io-Token' : 'crates.io-Token (beginnt mit cio)', { repo, project: editing ? project.kennung : '', stored: editing ? stored : null, results })
         };
         const keys = Object.fromEntries(Object.entries(testers).map(([art, item]) => [art, item.field]));
         const error = Dom.el('p', { class: 'field__error', hidden: true });
@@ -2453,7 +2453,7 @@ class TowerView extends View {
     }
   }
 
-  tester(art, placeholder, { repo = () => '', stored = null, results, onResult = null, onInput = null }) {
+  tester(art, placeholder, { repo = () => '', project = '', stored = null, results, onResult = null, onInput = null }) {
     const field = Dom.el('input', { class: 'input input--sm', type: 'password', name: art, placeholder: stored ? `${placeholder}: neu eintragen, leer = behalten` : placeholder, autocomplete: 'new-password', spellcheck: 'false', maxlength: 300 });
     const status = Dom.el('span', { class: 'create__status' });
     const button = Dom.el('button', { class: 'btn btn--secondary btn--sm', type: 'button', text: 'Testen' });
@@ -2466,11 +2466,16 @@ class TowerView extends View {
     });
     button.addEventListener('click', async () => {
       if (button.hasAttribute('aria-busy')) return;
+      const wert = field.value.trim();
+      if (!wert && !(stored && this.key(stored, art).state !== 'fehlt')) {
+        Dom.clear(status).append(this.badge('Fehler'), Dom.el('span', { class: 'setup__meta', text: 'Erst einen Schlüssel eintragen.' }));
+        return;
+      }
       button.setAttribute('aria-busy', 'true');
       Dom.clear(status).append(this.badge('prüft'));
       try {
-        const data = await this.app.api.post('/projekt/pruefen', { art, github: repo(), wert: field.value.trim() }, { key: `pruefen-${art}` });
-        results[art] = data.ok;
+        const data = await this.app.api.post('/projekt/pruefen', { art, github: repo(), projekt: project, wert }, { key: `pruefen-${art}` });
+        if (wert) results[art] = data.ok;
         Dom.clear(status).append(this.badge(data.ok ? 'verbunden' : data.ok === null ? 'liegt drin' : 'Fehler'), Dom.el('span', { class: 'setup__meta', text: data.text }));
         if (onResult) onResult(data);
       } catch (failure) {

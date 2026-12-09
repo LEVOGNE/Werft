@@ -1287,6 +1287,13 @@ class Tresor(Domain):
                 if brief and brief.get("art") == "entfernen":
                     self.entfernen(str(brief.get("projekt", "")))
                     continue
+                if brief and brief.get("nachpruefen"):
+                    fehlt = self.broken({**brief, "wert": "x" * 20})
+                    if fehlt:
+                        self.log(f"Brief {pfad.name} abgelehnt: {', '.join(fehlt)}")
+                    else:
+                        self.nachpruefen(str(brief.get("projekt") or ""), brief["art"])
+                    continue
                 fehlt = self.broken(brief or {})
                 if brief is None or fehlt:
                     self.log(f"Brief {pfad.name} abgelehnt: {', '.join(fehlt) or 'unlesbar'}")
@@ -1300,6 +1307,16 @@ class Tresor(Domain):
             finally:
                 pfad.unlink(missing_ok=True)
         return 0
+
+    def nachpruefen(self, projekt, art):
+        ziel = self.ziele(projekt, art)[0][0]
+        if ziel.is_file():
+            self.vermerken(projekt, art, ziel.read_text().strip())
+            return
+        stand = self.stand()
+        stand[self.platz(projekt, art)] = {"zeit": time.time(), "ok": False, "pruefung": "kein Schlüssel gespeichert",
+                                           "hinweis": ""}
+        self.schreiben(stand)
 
     def bestand(self):
         plaetze = [("", art) for art in self.ALLGEMEIN] + [(projekt.kennung, art) for projekt in Projekt.alle()
@@ -4587,10 +4604,30 @@ class Seite(Interface):
             ergebnis.append({"name": name, "version": online["version"] if online else ""})
         return ergebnis
 
+    NACHPRUEFEN = 30
+
+    def nachpruefen(self, projekt, art):
+        brief = {"projekt": projekt, "art": art, "nachpruefen": True}
+        fehlt = Tresor().broken({**brief, "wert": "x" * 20})
+        if fehlt:
+            return 422, self.problem("invalid", f"{fehlt[0]}.")
+        platz = Tresor.platz(projekt, art)
+        vorher = Tresor().stand().get(platz, {}).get("zeit", 0)
+        Briefkasten(Ort.SCHLUESSELBRIEFE).einwerfen(brief)
+        ende = time.monotonic() + self.NACHPRUEFEN
+        while time.monotonic() < ende:
+            eintrag = Tresor().stand().get(platz, {})
+            if eintrag.get("zeit", 0) > vorher:
+                return 200, {"ok": eintrag.get("ok"), "text": f"gespeicherter Schlüssel: {eintrag.get('pruefung', '')}"}
+            time.sleep(0.5)
+        return 200, {"ok": False, "text": "Der Tresor hat nicht rechtzeitig geantwortet. Bitte gleich noch einmal testen."}
+
     def vorpruefen(self, daten):
         art, repo, wert = str(daten.get("art") or ""), str(daten.get("github") or "").strip(), str(daten.get("wert") or "").strip()
         if art not in Tresor.ARTEN:
             return 422, self.problem("invalid", "Diese Schlüsselart gibt es nicht.")
+        if not wert:
+            return self.nachpruefen(str(daten.get("projekt") or ""), art)
         if not Tresor.WERT.match(wert):
             return 200, {"ok": False, "text": "sieht nicht richtig aus (20 bis 300 Zeichen, ohne Leerzeichen)"}
         if art == "crates-token":
