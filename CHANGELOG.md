@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.26 (2026-12-09)
+
+- Neu: Der Befehl `werft seite` liefert die Webseite aus, standardmäßig auf Port 443. Über `WERFT_PORT` lässt sich der Port ändern.
+- Neu: Die Seite sendet alle Sicherheitsköpfe, passende Cache-Angaben und beantwortet HEAD-Anfragen.
+- Neu: Unbekannte API-Pfade antworten mit 404, interne Fehler mit 500, jeweils im einheitlichen Fehlerformat. Der Server läuft nach einem Fehler weiter.
+- Neu: Jede Anfrage wird mit Adresse, Methode, Pfad, Status und Dauer im Journal protokolliert.
+
 ## 0.1.25 (2026-12-09)
 
 - Die KI-Auftragsdateien (Auftrag, Warteschlange, Regel-Vorschlag, Verlauf) liegen jetzt als Beispiele bei und entsprechen dem aktuellen Python-Format.

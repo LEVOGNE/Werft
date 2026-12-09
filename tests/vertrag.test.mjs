@@ -3,9 +3,11 @@ class Vertrag {
 
   constructor(argv, env) {
     const [, , base = 'http://127.0.0.1:8000', ...flags] = argv;
+    this.env = env;
     this.base = base;
     this.production = flags.includes('production');
     this.wasm = flags.includes('wasm');
+    this.seite = flags.includes('seite');
     this.cookieName = this.production ? '__Host-csrf' : 'csrf';
     this.sessionName = this.production ? '__Host-session' : 'session';
     this.host = new URL(base).host;
@@ -20,6 +22,7 @@ class Vertrag {
 
   check(name, ok, detail = '') {
     this.count += 1;
+    if (this.env.VERTRAG_SPUR) console.log(`${ok ? 'ok' : 'FEHLER'} ${name}`);
     if (!ok) this.fail.push(`${name}${detail ? `: ${detail}` : ''}`);
   }
 
@@ -271,7 +274,74 @@ class Vertrag {
     await this.expect('Abmelden beendet Sitzung', await this.send('GET', '/auth/me', undefined, fourth), 401, 'unauthorized');
   }
 
+  static pageFiles = {
+    '/app.js': 'text/javascript; charset=utf-8',
+    '/styles.css': 'text/css; charset=utf-8',
+    '/favicon.svg': 'image/svg+xml',
+    '/sprache/rust.svg': 'image/svg+xml',
+    '/sprache/python.svg': 'image/svg+xml',
+    '/favicon.ico': 'image/x-icon',
+    '/icons/apple-touch-icon.png': 'image/png',
+    '/icons/android-chrome-192x192.png': 'image/png',
+    '/icons/android-chrome-512x512.png': 'image/png',
+    '/icons/maskable-icon-512x512.png': 'image/png',
+    '/manifest.webmanifest': 'application/manifest+json'
+  };
+
+  static pageHeaders = {
+    'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    'strict-transport-security': 'max-age=31536000',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'x-frame-options': 'DENY',
+    'x-robots-tag': 'noindex, nofollow',
+    'cross-origin-opener-policy': 'same-origin',
+    'cross-origin-resource-policy': 'same-origin',
+    'permissions-policy': 'camera=(), microphone=(), geolocation=()'
+  };
+
+  async pageResponse(name, path, type, cache, status = 200) {
+    const get = await this.get(path);
+    const body = Buffer.from(await get.arrayBuffer());
+    const head = await this.get(path, { method: 'HEAD' });
+    this.check(`Seite ${name}: Status`, get.status === status && head.status === status, `${get.status} ${head.status}`);
+    this.check(`Seite ${name}: Typ`, get.headers.get('content-type') === type, `${get.headers.get('content-type')}`);
+    this.check(`Seite ${name}: Cache-Control`, get.headers.get('cache-control') === cache, `${get.headers.get('cache-control')}`);
+    this.check(`Seite ${name}: Content-Length`, Number(get.headers.get('content-length')) === body.length && Number(head.headers.get('content-length')) === body.length, `${get.headers.get('content-length')} ${head.headers.get('content-length')} ${body.length}`);
+    this.check(`Seite ${name}: HEAD ohne Inhalt`, (await head.arrayBuffer()).byteLength === 0);
+    for (const [header, value] of Object.entries(Vertrag.pageHeaders)) this.check(`Seite ${name}: ${header}`, get.headers.get(header) === value && head.headers.get(header) === value, `${get.headers.get(header)}`);
+    return { body, response: get };
+  }
+
+  async page() {
+    for (const [path, type] of Object.entries(Vertrag.pageFiles)) {
+      const { body } = await this.pageResponse(path, path, type, 'no-cache');
+      this.check(`Seite ${path}: nicht leer`, body.length > 0);
+    }
+    const index = await this.pageResponse('/', '/', 'text/html; charset=utf-8', 'no-cache');
+    this.check('Seite /: index.html mit Seitenrahmen', index.body.toString().includes('data-role="page"'));
+    for (const path of ['/kunden/42', '/kunden/42?x=1', '/fehlt.css', '/api', '/index.html']) {
+      const { body } = await this.pageResponse(`Rückfall ${path}`, path, 'text/html; charset=utf-8', 'no-cache');
+      this.check(`Seite Rückfall ${path}: index.html`, body.equals(index.body));
+    }
+    const missing = '{"error": {"code": "not_found", "message": "Unbekannte Anfrage."}}';
+    for (const path of ['/api/gibtsnicht', '/api/', '/api/x/y']) {
+      const { body } = await this.pageResponse(`API ${path}`, path, 'application/json; charset=utf-8', 'no-store', 404);
+      this.check(`Seite API ${path}: Fehlerformat`, body.toString() === missing, body.toString());
+    }
+    const crt = await this.get('/tower-ca.crt');
+    await crt.arrayBuffer();
+    this.check('Seite /tower-ca.crt: Typ und Cache bei Erfolg, sonst Fehlerformat', crt.status === 200 ? crt.headers.get('content-type') === 'application/x-x509-ca-cert' && crt.headers.get('cache-control') === 'no-cache' : crt.status === 500 && crt.headers.get('cache-control') === 'no-store', `${crt.status}`);
+    const after = await this.get('/app.js');
+    await after.arrayBuffer();
+    this.check('Seite nach allen Anfragen gesund', after.status === 200, `${after.status}`);
+  }
+
   async run() {
+    if (this.seite) {
+      await this.page();
+      return this.report('Seite');
+    }
     const home = await this.shell();
     await this.files(home);
     await this.api();
@@ -280,11 +350,15 @@ class Vertrag {
     await this.anonymous();
     if (this.email && this.password) await this.signedIn();
     else console.log('Hinweis: Anmeldeablauf nur mit VERTRAG_EMAIL und VERTRAG_PASSWORT eines Admins geprüft.');
+    return this.report(this.production ? 'Produktion' : 'Entwicklung');
+  }
+
+  report(label) {
     if (this.fail.length) {
       console.log(`FEHLER ${this.fail.length}/${this.count}:\n- ${this.fail.join('\n- ')}`);
       return 1;
     }
-    console.log(`OK: ${this.count}/${this.count} Vertragsprüfungen (${this.production ? 'Produktion' : 'Entwicklung'})`);
+    console.log(`OK: ${this.count}/${this.count} Vertragsprüfungen (${label})`);
     return 0;
   }
 }

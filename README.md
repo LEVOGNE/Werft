@@ -113,6 +113,14 @@ werft nacharbeit               # Nacharbeit nach abgelehnten Vorschlägen
 
 `werft lauf` arbeitet unter der Sperre `/srv/pruef/strecke/lauf.lock`. Hält schon ein anderer Lauf die Sperre, endet der Befehl sofort mit 0. Jedes Projekt wird höchstens alle 110 Minuten geprüft, ein Prüfwunsch ignoriert den Takt. Eine rote Prüfung ruft die KI-Hilfe einmal je neuer Fehlerspur; die Reparatur geht als Vorschlag an die Freigabe. Aufträge werden geplant und Teil für Teil gebaut: kein Teil wird übersprungen, jeder neue Versuch macht beim gesicherten Stand des vorigen weiter, und nach je 10 Versuchen geht eine Eilmeldung raus. Eine Grenze setzt nur das Budget, es gibt keine Tagesgrenze für Reparaturen und Bauversuche. Das Modell des Bauens wählt die Leiter Haiku, Sonnet, Opus und Fable nach Aufwand und Versuch; Fable baut höchstens bei 5 % der Bauten. Ein geplanter Neustart des Servers pausiert den Auftrag, ein Signal beim Beenden pausiert ihn sauber. `werft nacharbeit` bearbeitet nur die Nacharbeit und endet ebenfalls mit 0, wenn schon ein Lauf aktiv ist. Beide Befehle protokollieren jede Aktion mit Ort, Dauer, Kosten und Ergebnis, nie einen Schlüssel.
 
+Die Seite in Rust ist im Aufbau und noch nicht umgeschaltet; Python bedient die Seite weiter:
+
+```sh
+WERFT_PORT=8472 werft seite    # liefert strecke/seite aus (Standardport 443, gebunden an 0.0.0.0)
+```
+
+`werft seite` liefert die Dateien der Oberfläche mit denselben Pfaden, Typen und Sicherheitsköpfen wie `strecke.py seite` aus, schickt jeden anderen Pfad außerhalb von `/api/` an `index.html`, beantwortet HEAD und antwortet bei unbekannter `/api/`-Route mit 404 und bei einem Absturz mit 500 im Fehlerformat `{"error": {"code", "message"}}`. Jede Anfrage steht mit Adresse, Methode, Pfad, Status und Dauer im Protokoll (journald). Noch ohne TLS und ohne die Routen `/api/status`, `/api/live` und die schreibenden Befehle; andere Methoden als GET und HEAD beantwortet sie mit 501. `node tests/vergleich.test.mjs` startet Python (Port 8471) und Rust (Port 8472) und vergleicht Status, Köpfe und Inhalt; `node tests/vertrag.test.mjs <Adresse> seite` prüft den Vertrag der Seite.
+
 ## Für alle
 
 Eine neue Alternative, um KI-Projekte in Hülle und Fülle zu erstellen.

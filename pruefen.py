@@ -24,6 +24,7 @@ class Pruefen:
         "rustfmt": ("rustfmt", "--version"),
         "clippy": ("cargo", "clippy", "--version"),
         "node": ("node", "--version"),
+        "python3": ("python3", "--version"),
     }
     BEREICHE = {
         "form": {
@@ -64,9 +65,9 @@ class Pruefen:
             "zufall": True,
         },
         "server": {
-            "eingaben": RUST,
-            "werkzeuge": ("cargo", "rustc"),
-            "befehle": (("cargo", "test", "--", "tests::server::"),),
+            "eingaben": RUST + ("tests/vergleich.test.mjs", "strecke/strecke.py", "strecke/seite"),
+            "werkzeuge": ("cargo", "rustc", "node", "python3"),
+            "befehle": (("cargo", "test", "--", "tests::server::"), ("node", "tests/vergleich.test.mjs")),
             "zaehlt": True,
             "hoechstalter": 7,
         },
