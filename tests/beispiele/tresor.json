@@ -1,0 +1,27 @@
+{
+ "_:anthropic-key": {
+  "zeit": 1796800000.123456,
+  "ok": true,
+  "pruefung": "funktioniert",
+  "hinweis": "sk-ant-api03-Beispi|cdeXYZ"
+ },
+ "_:github-token": {
+  "zeit": 1796800001.5,
+  "ok": false,
+  "pruefung": "GitHub lehnt ab",
+  "hinweis": "",
+  "konto": ""
+ },
+ "beispiel:crates-token": {
+  "zeit": 1796800002.0,
+  "ok": null,
+  "pruefung": "liegt drin, crates.io prüft ihn erst beim Veröffentlichen",
+  "hinweis": ""
+ },
+ "alt-projekt:github-token": {
+  "zeit": 1796800003.25,
+  "ok": true,
+  "pruefung": "funktioniert, darf schreiben",
+  "hinweis": ""
+ }
+}
