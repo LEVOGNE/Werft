@@ -1,5 +1,15 @@
 # Changelog
 
+## Betrieb der Python-Werft (2026-12-09, außerhalb der Versionen)
+
+- Selbstheilung: Die Freigabe nimmt wartende Pull Requests nach einem Neustart wieder auf (`freigabe.timer` nach dem Start und alle 30 Minuten). Der Prüflauf startet 5 Minuten nach dem Booten. Ein hängender Vorschlag wird nach einer Stunde nachgeholt oder neu geschickt. Ein halb umgeschaltetes Programm wird beim Start wiederhergestellt.
+- Neustarts und Updates sind Sache des Servers: Die Werft merkt das Beenden durch den Server und einen geplanten Neustart, pausiert sauber und macht danach weiter. Die Seite zeigt geplante und ausstehende Neustarts.
+- Die Warteschlange liegt in einer eigenen Datei mit Sperre. Der Zustand wird vor jedem Schreiben frisch gelesen, damit keine Änderung eines anderen Prozesses verloren geht.
+- Ohne Regelwerk arbeitet keine KI an einem Projekt. Fehlt es, übernimmt die Werft die CLAUDE.md der Arbeitskopie oder pausiert den Auftrag mit Hinweis.
+- Jede Fassung der Werft selbst bekommt Tag und GitHub-Release.
+- Seite: Echtzeit-Anzeige in der Auftrag-Karte mit Fortschritt, letztem KI-Schritt und ungefährer Fertigzeit. Live-Updates ändern nur die geänderten Stellen, Scrollstand und Layout bleiben. Eine neue Fassung der Seite wird von selbst übernommen.
+- Rohprotokoll jeder KI-Sitzung (`strom.jsonl`): jedes Ereignis vollständig mit Zeitstempel.
+
 ## 0.1.11 (2026-12-09)
 
 - Neu: Das Programm kann GitHub und crates.io jetzt direkt über eine gesicherte HTTPS-Verbindung abfragen.
