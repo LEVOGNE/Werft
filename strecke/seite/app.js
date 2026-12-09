@@ -2777,11 +2777,10 @@ class TowerView extends View {
       woche: [`diese Woche höchstens ${money(kasse.wochengeld)}, verbraucht ${money(kasse.woche)}`, `${money(weekBefore)} Rest × ${kasse.wochentage} von ${kasse.wochenrest} Tagen, egal an welchem Tag`],
       monat: ['kein Tageslimit', 'darf alles auch an einem Tag verbrauchen']
     }[kasse.teilung];
-    const today = new Date(`${kasse.datum}T12:00:00`);
-    const month = new Intl.DateTimeFormat('de-DE', { month: 'long' }).format(today);
+    const end = TowerView.until(kasse.ende);
     const gesamt = this.data.gesamt;
     const reached = { tag: kasse.heute >= kasse.tagesgeld, woche: kasse.woche >= kasse.wochengeld, monat: kasse.monat >= kasse.budget }[kasse.teilung];
-    return this.section('Budget', `${month} · noch ${kasse.resttage} ${kasse.resttage === 1 ? 'Tag' : 'Tage'}`, [
+    return this.section('Budget', `${TowerView.until(kasse.beginn)} bis ${end} · noch ${kasse.resttage} ${kasse.resttage === 1 ? 'Tag' : 'Tage'}`, [
       Dom.el('div', { class: 'spend' }, [
         Dom.el('div', { class: 'spend__top' }, [
           Dom.el('strong', { class: 'spend__big', text: money(kasse.monat) }),
@@ -2791,7 +2790,7 @@ class TowerView extends View {
         this.bar(kasse.budget ? (kasse.monat / kasse.budget) * 100 : 0),
         Dom.el('span', { class: `spend__limit${reached ? ' spend__limit--reached' : ''}`, text: reached ? `${plan[0]} · erreicht, Pause bis ${kasse.teilung === 'woche' ? 'Montag' : kasse.teilung === 'tag' ? 'morgen' : 'nächsten Monat'}` : `${plan[0]} · ${plan[1]}` })
       ]),
-      this.forecast(project.hochrechnung, project.auftrag, kasse, today),
+      this.forecast(project.hochrechnung, project.auftrag, kasse),
       Dom.el('div', { class: 'setup__budget' }, [
         this.pie(kasse.budget, gesamt),
         Dom.el('div', { class: 'setup__plan' }, [
@@ -2810,7 +2809,14 @@ class TowerView extends View {
     return `≈ ${Format.number(value, value < 10 ? 2 : 0)} $`;
   }
 
-  forecast(estimate, order, kasse, today) {
+  static until(stamp) {
+    const date = new Date(stamp);
+    const day = new Intl.DateTimeFormat('de-DE', { day: 'numeric', month: 'short' }).format(date);
+    const time = new Intl.DateTimeFormat('de-DE', { hour: '2-digit', minute: '2-digit' }).format(date);
+    return time === '00:00' ? day : `${day}, ${time}`;
+  }
+
+  forecast(estimate, order, kasse) {
     if (!estimate || !order) return null;
     const about = TowerView.about;
     const money = (value) => `${Format.number(value, 2)} $`;
@@ -2826,13 +2832,12 @@ class TowerView extends View {
         Dom.el('p', { class: 'verdict__line', text: current })
       ]);
     }
-    const next = new Intl.DateTimeFormat('de-DE', { month: 'long' }).format(new Date(today.getFullYear(), today.getMonth() + 1, 1));
-    const month = new Intl.DateTimeFormat('de-DE', { month: 'long' }).format(today);
+    const end = TowerView.until(kasse.ende);
     const enough = goal.rest <= kasse.rest;
     const reach = Math.min(goal.von, Math.floor(goal.geschafft + kasse.rest / goal.je_abschnitt) + 1);
     const verdict = enough
-      ? ['success', `Reicht: noch ${about(goal.rest)} nötig, ${money(kasse.rest)} übrig im ${month}.`]
-      : ['warning', `Reicht im ${month} bis in Abschnitt ${reach}. Danach fehlen ${about(goal.rest - kasse.rest)}, ab ${next} geht es mit dem neuen Monatsbudget weiter.`];
+      ? ['success', `Reicht: noch ${about(goal.rest)} nötig, ${money(kasse.rest)} übrig bis ${end}.`]
+      : ['warning', `Reicht bis ${end} bis in Abschnitt ${reach}. Danach fehlen ${about(goal.rest - kasse.rest)}, ab ${end} geht es mit dem neuen Budget weiter.`];
     return Dom.el('div', { class: 'forecast' }, [
       Dom.el('span', { class: 'cost__title', text: `Endziel: ${goal.name}` }),
       Dom.el('div', { class: 'cost__stats' }, [stat('Bisher', money(goal.bisher)), stat('Voraussichtlich gesamt', about(goal.gesamt)), stat('Noch nötig', about(goal.rest))]),
@@ -3421,7 +3426,8 @@ class TowerView extends View {
   running(order) {
     const parts = order.teile || [];
     const marks = { veröffentlicht: 'verbunden', 'in Arbeit': 'prüft', 'nicht grün geworden': 'Fehler' };
-    const titles = { neu: 'Wartet auf den nächsten grünen Prüflauf, dann plant Opus', baut: parts.length ? `Opus baut ${TowerView.part(order, Math.min(order.aktuell + 1, parts.length), parts.length)}` : 'Opus plant', 'veröffentlicht gerade': 'Wird veröffentlicht', pausiert: 'Pausiert' };
+    const builder = order.live && order.live.modell ? `${order.live.modell.charAt(0).toUpperCase()}${order.live.modell.slice(1)}` : 'Die KI';
+    const titles = { neu: 'Wartet auf den nächsten grünen Prüflauf, dann plant Opus', baut: parts.length ? `${builder} baut ${TowerView.part(order, Math.min(order.aktuell + 1, parts.length), parts.length)}` : 'Opus plant', 'veröffentlicht gerade': 'Wird veröffentlicht', pausiert: 'Pausiert' };
     return Dom.el('div', { class: 'verdict' }, [
       this.goal(order),
       Dom.el('strong', { class: 'verdict__title', text: titles[order.status] || order.status }),

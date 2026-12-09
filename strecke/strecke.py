@@ -109,8 +109,13 @@ class Einstellungen(Foundation):
     name = "einstellungen"
     DATEI = Path("/etc/werft/einstellungen.json")
     STANDARD = {"adresse": "127.0.0.1", "netze": ["127.0.0.0/8"], "autor": "Werft", "mail": "werft@localhost",
-                "dienste": [], "gesperrt": [], "startpaket": "https://github.com/LEVOGNE/Startpaket.git"}
+                "dienste": [], "gesperrt": [], "startpaket": "https://github.com/LEVOGNE/Startpaket.git",
+                "abrechnung": {"tag": 1, "uhrzeit": "00:00"}}
     rules = (
+        ("Die Abrechnung beginnt an einem Tag 1 bis 28 zu einer Uhrzeit HH:MM",
+         lambda daten: isinstance(daten.get("abrechnung"), dict)
+         and isinstance(daten["abrechnung"].get("tag"), int) and 1 <= daten["abrechnung"]["tag"] <= 28
+         and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(daten["abrechnung"].get("uhrzeit", ""))) is not None),
         ("Die Adresse ist eine IP-Adresse", lambda daten: Einstellungen.gueltig(ipaddress.ip_address, [daten.get("adresse")])),
         ("Die Netze sind gültige Netze", lambda daten: isinstance(daten.get("netze"), list) and bool(daten["netze"])
          and Einstellungen.gueltig(lambda netz: ipaddress.ip_network(netz, strict=False), daten["netze"])),
@@ -262,12 +267,17 @@ class Modelltafel(Foundation):
     AUFGABEN = {"sichten": "haiku", "regelhelfer": "haiku", "chronik": "haiku", "meldung": "haiku",
                 "gespraech": "sonnet", "einschaetzung": "sonnet", "moment": "sonnet", "roadmap": "sonnet",
                 "regeln": "sonnet", "reparatur": "sonnet", "reparatur_schwer": "opus", "planen": "opus",
-                "bauen": "opus", "nacharbeit": "opus"}
+                "bauen": "sonnet", "bauen_schwer": "opus", "nacharbeit": "opus"}
+    HILFE_AB = 2
     rules = (("Jede Aufgabe hat ein festes Modell", lambda aufgabe: aufgabe in Modelltafel.AUFGABEN),)
 
     @classmethod
     def fuer(cls, aufgabe):
         return cls.AUFGABEN[aufgabe]
+
+    @classmethod
+    def bauer(cls, versuche):
+        return cls.AUFGABEN["bauen_schwer" if versuche >= cls.HILFE_AB else "bauen"]
 
 
 class Sprache(Foundation):
@@ -978,6 +988,9 @@ class KiKasse(Storage):
             daten = json.loads(datei.read_text())
         except (OSError, ValueError):
             daten = {}
+        if (daten.get("monat") == self.jetzt().strftime("%Y-%m") and daten["monat"] != self.monat()
+                and self.zeitraum()[0] <= self.jetzt().replace(day=1, hour=0, minute=0, second=0, microsecond=0)):
+            daten["monat"] = self.monat()
         if daten.get("monat") != self.monat():
             return {"monat": self.monat(), "konten": {}}
         if not isinstance(daten.get("konten"), dict):
@@ -991,8 +1004,21 @@ class KiKasse(Storage):
     def jetzt(self):
         return datetime.now(self.ZONE)
 
+    def zeitraum(self):
+        abrechnung = Einstellungen.wert("abrechnung")
+        stunde, minute = (int(teil) for teil in abrechnung["uhrzeit"].split(":"))
+        jetzt = self.jetzt()
+        start = jetzt.replace(day=abrechnung["tag"], hour=stunde, minute=minute, second=0, microsecond=0)
+        if start > jetzt:
+            start = (start.replace(day=1) - timedelta(days=1)).replace(day=abrechnung["tag"])
+        ende = (start.replace(day=28) + timedelta(days=4)).replace(day=abrechnung["tag"])
+        return start, ende
+
     def monat(self):
-        return self.jetzt().strftime("%Y-%m")
+        start, _ = self.zeitraum()
+        if (start.day, start.hour, start.minute) == (1, 0, 0):
+            return start.strftime("%Y-%m")
+        return start.strftime("%Y-%m-%dT%H:%M")
 
     def heute(self):
         return self.jetzt().strftime("%Y-%m-%d")
@@ -1047,8 +1073,7 @@ class KiKasse(Storage):
         return max(self.gesamt(), console["tower"]["kosten"])
 
     def monatsende(self):
-        jetzt = self.jetzt()
-        return (jetzt.replace(day=28) + timedelta(days=4)).replace(day=1).date()
+        return self.zeitraum()[1].date()
 
     def tagesgeld(self):
         resttage = (self.monatsende() - self.jetzt().date()).days
@@ -1057,7 +1082,7 @@ class KiKasse(Storage):
 
     def wochenstart(self):
         heute = self.jetzt().date()
-        return max(heute - timedelta(days=heute.weekday()), heute.replace(day=1))
+        return max(heute - timedelta(days=heute.weekday()), self.zeitraum()[0].date())
 
     def woche_kosten(self):
         tage = {(self.wochenstart() + timedelta(days=schritt)).isoformat()
@@ -1082,7 +1107,9 @@ class KiKasse(Storage):
                 "rest": round(max(0.0, self.budget() - self.monat_kosten()), 2),
                 "resttage": max((self.monatsende() - self.jetzt().date()).days, 1),
                 "datum": self.jetzt().date().isoformat(),
-                "monatstage": (self.monatsende() - self.jetzt().date().replace(day=1)).days,
+                "monatstage": (self.monatsende() - self.zeitraum()[0].date()).days,
+                "beginn": self.zeitraum()[0].isoformat(timespec="minutes"),
+                "ende": self.zeitraum()[1].isoformat(timespec="minutes"),
                 "wochentage": (min(self.wochenstart() + timedelta(days=7 - self.wochenstart().weekday()), self.monatsende())
                                - self.wochenstart()).days,
                 "wochenrest": max((self.monatsende() - self.wochenstart()).days, 1)}
@@ -2041,13 +2068,14 @@ class KiHilfe(Domain):
         weiter = bool(versuche) and self.fortsetzen(kopie, vorher_bericht)
         if weiter:
             self.notieren(verlauf, "tower", "tut", f"spielt den vorigen Versuch {vorher_bericht} ein und macht dort weiter")
-        antwort, kosten = self.fragen(Modelltafel.fuer("bauen"), self.BAURUNDEN, self.BAUEN.format(
+        modell = Modelltafel.bauer(versuche)
+        antwort, kosten = self.fragen(modell, self.BAURUNDEN, self.BAUEN.format(
             auftrag=auftrag, teil=teil, anweisungen=self.mitgeben(projekt.kennung),
             vorher=self.NOCHMAL.format(versuche=versuche, grund=grund[-3000:],
                                        weiter=self.WEITERMACHEN if weiter else self.NEU_ANFANGEN) if versuche else ""),
             kopie, schluessel, self.WERKZEUGE, verlauf=verlauf)
         kasse.buchen(kosten, reparatur=True)
-        stufen = [f"### Opus baut ({kosten:.2f} $)\n\n{antwort}"]
+        stufen = [f"### {modell.capitalize()} baut ({kosten:.2f} $)\n\n{antwort}"]
         treffer = re.search(r"^TITEL:\s*(.+)$", antwort, re.M)
         titel = treffer.group(1).strip() if treffer else teil.strip().splitlines()[0][:80]
         ergebnis = self.abschliessen(projekt, kopie, ziel, stempel, f"Teil des Auftrags:\n\n{teil}", stufen,
@@ -3460,7 +3488,8 @@ class Lauf(Domain):
             auftrag.update(status="baut", grund="")
             self.sichern(projekt.kennung, auftrag)
             self.aktiv = projekt.kennung
-            self.tagebuch.schreiben("auftrag", f"Opus baut Teil {auftrag['aktuell'] + 1} von {len(auftrag['teile'])}"
+            self.tagebuch.schreiben("auftrag", f"{Modelltafel.bauer(teil.get('versuche', 0)).capitalize()} baut Teil "
+                                               f"{auftrag['aktuell'] + 1} von {len(auftrag['teile'])}"
                                                f" (Versuch {teil.get('versuche', 0) + 1})", projekt.kennung)
             try:
                 ergebnis = self.ki.bauen(projekt, auftrag["text"], teil["text"], teil.get("versuche", 0),
