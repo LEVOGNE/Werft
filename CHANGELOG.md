@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.14 (2026-12-09)
+
+- Neu: `werft startpaket` kopiert das Startpaket in ein Projekt, ohne die WEG-Muster, mit korrekten Dateirechten und erhaltenen Zeitstempeln.
+- Neu: Das Startpaket trägt den Vorspann in `CLAUDE.md` und die Regeln in `settings.json` ein.
+- Geändert: Verweise (Symlinks) werden beim Kopieren nicht mehr übernommen, damit keine Dateien von außerhalb ins Paket gelangen.
+- Neu: Kostenabfrage und Systemwerte sind in Rust umgesetzt, aber noch ohne Befehl.
+
 ## 0.1.13 (2026-12-09)
 
 - Tresor in Rust ist neu: Mit `werft tresor` lagerst du Schlüssel sicher ein, und `werft tresor-bestand` zeigt, was im Tresor liegt.
@@ -16,6 +23,10 @@
 
 ## Unveröffentlicht
 
+- Neu in Rust: `Console` fragt die Kosten bei Anthropic seitenweise ab, summiert nach Schlüssel, Modell und Arbeitsbereich, rechnet die Monatsgrenzen nach Berliner Zeit (`Uhr::mitternacht`, `Uhr::utc_text`) und schreibt `console.json` Byte für Byte wie Python. Fehlt bei weiteren Seiten `next_page` oder `last_id`, endet die Abfrage mit Fehler statt in einer Endlosschleife.
+- Neu in Rust: `Startpaket` und der Unterbefehl `werft startpaket`: kopiert ohne die WEG-Muster, ersetzt die Herkunftspfade, setzt die Rechte, tauscht den Ordner aus und schreibt TOWER-Vorspann und Riegel (`settings.json` Byte für Byte wie Python). Verweise im Paket werden nicht kopiert (Python folgte ihnen). Die root-Prüfung liest die effektive Benutzerkennung aus `/proc/self/status`, ohne `unsafe`.
+- Neu in Rust: `Tower` liest Speicher, Platten (über `df`), Temperatur, Dienste (feste Liste plus `dienste` aus den Einstellungen), Arbeit und nächsten Lauf. Kaputte Eingaben führen zu Fehlern statt zu Abstürzen.
+- `Befehl::roh` liefert die Ausgabe auch bei Rückgabewert ungleich 0 (für `systemctl is-active`), mit demselben Protokoll wie `Befehl::ausfuehren`.
 - Neu in Rust: `Projekt` (Eintrag der Projektliste, Regelwerk lesen, einspielen und sichern, Pakete aus `Cargo.toml` mit Workspace-Mitgliedern über einen eigenen TOML-Leser) und `Standardpruefung` (Schritte je Sprache, Zeitgrenze, Logs, `target/strecke/status.json` wie Python).
 - Neuer Unterbefehl `werft standard`. Alle Unterbefehle laufen über das Befehlsregister `werft.<verb>` und werden mit Ort, Dauer und Ergebnis protokolliert.
 - Neuer Prüfbereich `fach` in `TESTPLAN.md` und `pruefen.py`.

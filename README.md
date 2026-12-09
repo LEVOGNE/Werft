@@ -63,6 +63,14 @@ werft tresor-bestand           # jeden gespeicherten Schlüssel neu prüfen
 
 `werft tresor` liest jeden Brief, legt den Schlüssel ab (Ordner 0700, Datei 0600, Besitzer `freigabe`, `pruef` oder `seite`), prüft ihn bei GitHub oder Anthropic und vermerkt das Ergebnis in `/srv/auftrag/tresor.json` (Recht 0644). Briefe mit `"art": "entfernen"` räumen die Schlüssel eines abgemeldeten Projekts weg, Briefe mit `"nachpruefen": true` prüfen einen gespeicherten Schlüssel erneut. Jeder Brief wird danach gelöscht, auch ein abgelehnter. Schlüssel erscheinen nie im Protokoll.
 
+Das Startpaket mit Gesetzen und Riegeln für die KI richtet man als root im Ordner des Startpakets ein:
+
+```sh
+werft startpaket
+```
+
+Kopiert wird alles außer `target`, `node_modules`, `.venv`, `__pycache__`, `.DS_Store`, `.git`, `*.db` und `*.sqlite*` nach `/srv/pruef/claude` (Ordner und Skripte 0755, sonst 0644). Der Ordner wird als Ganzes ausgetauscht. Danach stehen der Tower-Vorspann in `/srv/pruef/.claude/CLAUDE.md` und die Riegel in `/srv/pruef/.claude/settings.json`. Der Rückgabewert ist 0 bei Erfolg und 2, wenn die Quelle kein Startpaket ist oder der Befehl nicht als root läuft.
+
 ## Für alle
 
 Eine neue Alternative, um KI-Projekte in Hülle und Fülle zu erstellen.
