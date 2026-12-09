@@ -864,7 +864,6 @@ impl Ort {
 
 struct Uhr;
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Uhr {
     const LEER: &'static str = "–";
     const TAG: i64 = 86_400;
@@ -1317,7 +1316,6 @@ struct JsonSchreiber {
     ascii: bool,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl JsonSchreiber {
     const DATEI: Self = Self { einzug: Some(1), ascii: false };
     const ZEILE: Self = Self { einzug: None, ascii: false };
@@ -3125,7 +3123,6 @@ impl Part for Modelltafel {
 
 impl Foundation for Modelltafel {}
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Modelltafel {
     const AUFGABEN: &'static [(&'static str, &'static str)] = &[
         ("sichten", "haiku"),
@@ -3143,7 +3140,19 @@ impl Modelltafel {
         ("bauen", "opus"),
         ("nacharbeit", "opus"),
     ];
-    const MODELLE: &'static [&'static str] = &["haiku", "sonnet", "opus"];
+    const MODELLE: &'static [&'static str] = &["haiku", "sonnet", "opus", "fable"];
+    const LEITER: &'static [(&'static str, usize)] = &[("haiku", 1), ("sonnet", 3), ("opus", 2), ("fable", 1)];
+    const DANACH: &'static str = "opus";
+    const START: &'static [(&'static str, usize)] = &[("klein", 0), ("mittel", 1), ("groß", 1)];
+    const FABLE_QUOTE: f64 = 5.0;
+
+    fn bauer(versuche: i64, aufwand: &str, anteile: &[(String, f64)]) -> &'static str {
+        let start = Self::START.iter().find(|(name, _)| *name == aufwand).map_or(1, |(_, stelle)| *stelle);
+        let mut stufen = Self::LEITER.iter().skip(start).flat_map(|(modell, mal)| std::iter::repeat_n(*modell, *mal));
+        let modell = usize::try_from(versuche).ok().and_then(|versuch| stufen.nth(versuch)).unwrap_or(Self::DANACH);
+        let voll = anteile.iter().any(|(name, anteil)| name == "fable" && *anteil >= Self::FABLE_QUOTE);
+        if modell == "fable" && voll { Self::DANACH } else { modell }
+    }
 
     fn fuer(aufgabe: &str) -> Result<&'static str, String> {
         let gebrochen = Self { aufgabe: aufgabe.to_owned() }.broken();
@@ -3174,10 +3183,14 @@ impl Part for KiFrage {
 
 impl Foundation for KiFrage {}
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl KiFrage {
     fn neu(aufgabe: &str, runden: &str, auftrag: impl Into<String>, ordner: impl Into<PathBuf>) -> Result<Self, String> {
         Ok(Self { modell: Modelltafel::fuer(aufgabe)?, runden: runden.to_owned(), auftrag: auftrag.into(), ordner: ordner.into(), werkzeuge: String::new(), verboten: String::new(), verlauf: None })
+    }
+
+    fn mit_modell(mut self, modell: &'static str) -> Self {
+        self.modell = modell;
+        self
     }
 
     fn mit_werkzeugen(mut self, werkzeuge: &str, verboten: &str) -> Self {
@@ -3206,7 +3219,6 @@ impl Part for Strom {
 
 impl Foundation for Strom {}
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Strom {
     const ROH: &'static str = "strom.jsonl";
     const DENKT: usize = 700;
@@ -3394,7 +3406,6 @@ impl Strom {
 
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(PartialEq))]
-#[cfg_attr(not(test), expect(dead_code))]
 struct KiAntwort {
     text: String,
     kosten: f64,
@@ -3430,12 +3441,10 @@ impl KiAntwort {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 trait Ki: Foundation {
     fn fragen(&self, frage: &KiFrage, schluessel: &str) -> KiAntwort;
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct Claude<P: Prozess = Prozesse> {
     programm: PathBuf,
     prozess: P,
@@ -3448,14 +3457,12 @@ impl<P: Prozess> Part for Claude<P> {
 
 impl<P: Prozess> Foundation for Claude<P> {}
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Claude {
     fn neu() -> Self {
         Self::mit(PathBuf::from(Ort::CLAUDE), Prozesse)
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<P: Prozess> Claude<P> {
     const ZEIT: Duration = KiAntwort::ZEIT;
     const SCHLUESSEL: &'static str = "ANTHROPIC_API_KEY";
@@ -3539,7 +3546,6 @@ impl<P: Prozess> Ki for Claude<P> {
 
 struct Vorlage;
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Vorlage {
     fn fuellen(muster: &str, werte: &[(&str, &str)]) -> String {
         let mut aus = String::with_capacity(muster.len() + werte.iter().map(|(_, wert)| wert.len()).sum::<usize>());
@@ -3582,7 +3588,6 @@ type Vergleichsschritt = (char, usize, usize, usize, usize);
 
 struct Zeilenvergleich;
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Zeilenvergleich {
     const AUTOJUNK: usize = 200;
 
@@ -3789,7 +3794,6 @@ impl Kiorte {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct Melder<A: Anfrage = Https> {
     ntfy: PathBuf,
     anfrage: A,
@@ -3802,14 +3806,12 @@ impl<A: Anfrage> Part for Melder<A> {
 
 impl<A: Anfrage> Foundation for Melder<A> {}
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Melder {
     fn neu(ort: &Ort) -> Self {
         Self::mit(ort.ntfy(), Https)
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<A: Anfrage> Melder<A> {
     const ALARM: &'static [&'static str] = &["high", "urgent"];
     const KANAL: &'static str = "NTFY_URL=";
@@ -3856,7 +3858,56 @@ impl<A: Anfrage> Melder<A> {
     }
 }
 
-parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Benutzerdatenbank, Chown, Fassung, Aenderung, Eintrag, Archiv, Lokal, KiAntwort, Vorlage, Zeilenvergleich, Kiorte);
+struct Neustart {
+    geplant: PathBuf,
+}
+
+impl Neustart {
+    const GEPLANT: &'static str = "/run/systemd/shutdown/scheduled";
+    const VORLAUF: f64 = 2_700.0;
+
+    fn neu(wurzel: &Path) -> Self {
+        Self { geplant: wurzel.join(Self::GEPLANT.trim_start_matches('/')) }
+    }
+
+    fn zeit(&self) -> Option<f64> {
+        let text = fs::read_to_string(&self.geplant).ok()?;
+        let mikro = text.lines().find_map(|zeile| zeile.strip_prefix("USEC="))?;
+        mikro.trim().parse::<i64>().ok().map(|mikro| mikro as f64 / 1_000_000.0)
+    }
+
+    fn bald(&self, jetzt: f64) -> bool {
+        self.zeit().is_some_and(|zeit| zeit - jetzt < Self::VORLAUF)
+    }
+}
+
+struct Abschied;
+
+impl Abschied {
+    fn anmelden(wer: &'static str, beim_ende: impl FnOnce() + Send + 'static) -> bool {
+        let Ok(laufzeit) = tokio::runtime::Handle::try_current() else {
+            Self::log("anmelden", &[("wer", wer), ("ergebnis", "keine Laufzeit, SIGTERM wird nicht abgefangen")]);
+            return false;
+        };
+        let _betreten = laufzeit.enter();
+        let mut strom = match signal(SignalKind::terminate()) {
+            Ok(strom) => strom,
+            Err(fehler) => {
+                Self::log("anmelden", &[("wer", wer), ("ergebnis", &format!("SIGTERM nicht abfangbar: {fehler}"))]);
+                return false;
+            }
+        };
+        laufzeit.spawn(async move {
+            strom.recv().await;
+            Self::log("abschied", &[("wer", wer), ("ergebnis", "vom Server beendet (Signal 15), geht nach dem Start von selbst weiter")]);
+            beim_ende();
+            std::process::exit(0);
+        });
+        true
+    }
+}
+
+parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Benutzerdatenbank, Chown, Fassung, Aenderung, Eintrag, Archiv, Lokal, KiAntwort, Vorlage, Zeilenvergleich, Kiorte, Neustart, Abschied);
 
 #[cfg(test)]
 struct Dice {
@@ -3983,7 +4034,6 @@ impl Database {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct Zustand {
     datei: PathBuf,
     daten: Vec<(String, JsonWert)>,
@@ -4552,7 +4602,6 @@ impl Anmeldung {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct KiKasse {
     konto: String,
     datei: PathBuf,
@@ -4563,7 +4612,6 @@ struct KiKasse {
 
 #[cfg_attr(not(test), expect(dead_code))]
 impl KiKasse {
-    const REPARATUREN_JE_TAG: u32 = 30;
     const STELLEN: usize = 4;
     const WOCHE: i64 = 7;
     const TAG: &'static str = "tag";
@@ -4823,7 +4871,52 @@ impl KiKasse {
         JsonWert::Tafel(paare.into_iter().map(|(name, wert)| (name.to_owned(), wert)).collect())
     }
 
-    fn sperre(&self, liste: &Projektliste, console: &JsonWert, reparatur: bool) -> Option<String> {
+    fn bauten(&self) -> Vec<(String, i64)> {
+        let mut zahlen: Vec<(String, i64)> = Vec::new();
+        for kasse in self.kassen() {
+            let Some(JsonWert::Tafel(konten)) = kasse.feld("konten") else { continue };
+            for (_, konto) in konten {
+                let Some(JsonWert::Tafel(bauten)) = konto.feld("bauten") else { continue };
+                for (modell, zahl) in bauten {
+                    let zahl = Self::zahl(Some(zahl)) as i64;
+                    match zahlen.iter_mut().find(|(name, _)| name == modell) {
+                        Some(posten) => posten.1 = posten.1.saturating_add(zahl),
+                        None => zahlen.push((modell.clone(), zahl)),
+                    }
+                }
+            }
+        }
+        zahlen
+    }
+
+    fn anteile(&self) -> Vec<(String, f64)> {
+        let zahlen = self.bauten();
+        let summe: i64 = zahlen.iter().map(|(_, zahl)| *zahl).fold(0, i64::saturating_add);
+        if summe <= 0 {
+            return Vec::new();
+        }
+        zahlen.into_iter().map(|(modell, zahl)| (modell, (zahl as f64 * 1000.0 / summe as f64).round() / 10.0)).collect()
+    }
+
+    fn bau_zaehlen(&mut self, modell: &str) -> io::Result<()> {
+        let _sperre = self.sperren()?;
+        self.daten = Self::laden(&self.datei, &self.monat());
+        let Some(konten) = self.daten.feld_mut("konten") else {
+            return Err(io::Error::other("Kasse ohne Konten"));
+        };
+        if !matches!(konten.feld(&self.konto), Some(JsonWert::Tafel(_))) {
+            konten.setzen(&self.konto, Self::leer());
+        }
+        let Some(konto) = konten.feld_mut(&self.konto) else {
+            return Err(io::Error::other("Konto fehlt"));
+        };
+        let bauten = Self::tafel(konto, "bauten")?;
+        let zaehler = Self::plus_eins(bauten.feld(modell));
+        bauten.setzen(modell, zaehler);
+        self.speichern()
+    }
+
+    fn sperre(&self, liste: &Projektliste, console: &JsonWert, _reparatur: bool) -> Option<String> {
         if self.echt(console) >= liste.gesamt() {
             return Some(format!("Gesamtbudget von {:.0} $ für diesen Monat verbraucht", liste.gesamt()));
         }
@@ -4836,9 +4929,6 @@ impl KiKasse {
         }
         if teilung == Self::WOCHENTEILUNG && self.woche_kosten() >= self.wochengeld(liste) {
             return Some(format!("Wochengeld von {:.2} $ verbraucht, Montag geht es weiter", self.wochengeld(liste)));
-        }
-        if reparatur && self.heute_reparaturen() >= f64::from(Self::REPARATUREN_JE_TAG) {
-            return Some(format!("heute schon {} Reparaturen, morgen geht es weiter", Self::REPARATUREN_JE_TAG));
         }
         None
     }
@@ -5007,20 +5097,17 @@ impl Raeumer {
         Ok(1)
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn stempel(rest: &str) -> Option<&str> {
         let ziffern = |teil: &str, anzahl: usize| teil.len() == anzahl && teil.bytes().all(|zeichen| zeichen.is_ascii_digit());
         let (tag, zeit) = (rest.get(..8)?, rest.get(9..15)?);
         (ziffern(tag, 8) && rest.as_bytes().get(8) == Some(&b'-') && ziffern(zeit, 6)).then(|| &rest[15..])
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn lauf(&self, name: &str) -> bool {
         let Some(rest) = name.strip_prefix(self.kennung.as_str()).and_then(|rest| rest.strip_prefix('-')).and_then(Self::stempel) else { return false };
         rest.is_empty() || rest.strip_prefix('-').is_some_and(|art| !art.is_empty() && art.bytes().all(|zeichen| zeichen.is_ascii_lowercase()))
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn datei(&self, name: &str, endungen: &[&str]) -> bool {
         let Some(rest) = name.strip_prefix(self.kennung.as_str()) else { return false };
         let rest = match rest.strip_prefix('-') {
@@ -5030,7 +5117,6 @@ impl Raeumer {
         rest.strip_prefix('.').is_some_and(|endung| endungen.contains(&endung))
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn laeufe(&self, basis: &Path) -> io::Result<usize> {
         let mut zahl = 0;
         for eintrag in self.eintraege(basis)? {
@@ -5049,7 +5135,6 @@ impl Raeumer {
         Ok(zahl)
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn dateien(&self, basis: &Path, endungen: &[&str]) -> io::Result<usize> {
         let mut zahl = 0;
         for eintrag in self.eintraege(basis)? {
@@ -5062,7 +5147,6 @@ impl Raeumer {
         Ok(zahl)
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn eintraege(&self, basis: &Path) -> io::Result<Vec<fs::DirEntry>> {
         match fs::read_dir(basis) {
             Err(fehler) if fehler.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -5270,7 +5354,6 @@ impl Warteschlange {
 
 parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse, Paket, Stand, Anweisungen, Warteschlange);
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct Projekt {
     kennung: String,
     ordner: PathBuf,
@@ -6311,7 +6394,6 @@ struct Roadmap {
     ordner: PathBuf,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Roadmap {
     const MODELL: &'static str = "roadmap";
     const AUFTRAG: &'static str = concat!(
@@ -6519,7 +6601,6 @@ impl Roadmap {
 
 struct Chronist;
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Chronist {
     const EINTRAG: &'static str = concat!(
         "Schreibe für den CHANGELOG eines Softwareprojekts die Punkte zu einer neuen Version.\nTitel: {titel}\n\n",
@@ -6585,7 +6666,6 @@ struct Kassenlage {
     console: JsonWert,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Kassenlage {
     fn sperre(&self, reparatur: bool) -> Option<String> {
         self.kasse.sperre(&self.liste, &self.console, reparatur)
@@ -6598,6 +6678,7 @@ struct Bauteil {
     versuche: u32,
     grund: String,
     vorher: String,
+    modell: &'static str,
 }
 
 struct Kiarbeit {
@@ -6655,21 +6736,18 @@ impl<K: Ki, P: Prozess> Part for KiHilfe<K, P> {
 
 impl<K: Ki, P: Prozess> Domain for KiHilfe<K, P> {}
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl KiHilfe {
     fn neu(ort: &Ort) -> Self {
         Self::mit(Claude::neu(), ort.schluessel(), PathBuf::from(Ort::ANTHROPIC_SPERRE), Uhr::jetzt).mit_werkstatt(Prozesse, Kiorte::neu(ort.heim()))
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<K: Ki> KiHilfe<K> {
     fn mit(ki: K, schluessel: PathBuf, sperre: PathBuf, jetzt: fn() -> f64) -> Self {
         Self { ki, schluessel, sperre, jetzt, prozess: Prozesse, orte: Kiorte::neu(Path::new(Ort::STANDARDHEIM)) }
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<K: Ki, P: Prozess> KiHilfe<K, P> {
     const NEUER_TAG: f64 = 86_400.0;
     const WERKZEUGE: &'static str = "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*)";
@@ -6767,7 +6845,6 @@ impl<K: Ki, P: Prozess> KiHilfe<K, P> {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<K: Ki, P: Prozess + Clone> KiHilfe<K, P> {
     const SICHTEN: &'static str = concat!(
         "Du sortierst einen roten Bericht einer automatischen Prüfung. Benutze keine Werkzeuge. Antworte nur mit ",
@@ -7179,9 +7256,12 @@ impl<K: Ki, P: Prozess + Clone> KiHilfe<K, P> {
                 String::new()
             };
             let text = Vorlage::fuellen(Self::BAUEN, &[("auftrag", &bauteil.auftrag), ("teil", &bauteil.teil), ("anweisungen", &self.mitgeben(&projekt.kennung)), ("vorher", &vorher)]);
-            let frage = Self::frage("bauen", Self::BAURUNDEN, text, &kopie).map(|frage| frage.mit_werkzeugen(Self::WERKZEUGE, "").mit_verlauf(&verlauf));
+            let frage = Self::frage("bauen", Self::BAURUNDEN, text, &kopie).map(|frage| frage.mit_modell(bauteil.modell).mit_werkzeugen(Self::WERKZEUGE, "").mit_verlauf(&verlauf));
             let antwort = self.stellen(frage, &schluessel, lage, true);
-            let stufen = vec![format!("### Opus baut ({:.2} $)\n\n{}", antwort.kosten, antwort.text)];
+            if let Err(fehler) = lage.kasse.bau_zaehlen(bauteil.modell) {
+                Self::log("bau_zaehlen", &[("projekt", &projekt.kennung), ("modell", bauteil.modell), ("ergebnis", &format!("Bau nicht gezählt: {fehler}"))]);
+            }
+            let stufen = vec![format!("### {} baut ({:.2} $)\n\n{}", Claude::<Prozesse>::gross(bauteil.modell), antwort.kosten, antwort.text)];
             let titel = Self::titel(&antwort.text, &bauteil.teil);
             let arbeit = Kiarbeit { kopie, ziel, stempel, verlauf: Some(verlauf), stufen };
             let abschluss = self.abschliessen(projekt, arbeit, &format!("Teil des Auftrags:\n\n{}", bauteil.teil), &antwort.text, &titel, lage)?;
@@ -7338,7 +7418,6 @@ impl<K: Ki, P: Prozess + Clone> KiHilfe<K, P> {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Kiergebnis {
     fn kurz(&self) -> String {
         match self {
@@ -7517,7 +7596,6 @@ impl Muster {
 
 struct Auswertung;
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Auswertung {
     const KI_TEIL: &'static str = "## KI";
 
@@ -7846,7 +7924,6 @@ impl RegelHelfer {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Einschaetzung {
     const MODELL: &'static str = "einschaetzung";
     const RUNDEN: &'static str = "10";
@@ -7954,7 +8031,6 @@ impl Einschaetzung {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Meldung {
     const MODELL: &'static str = "meldung";
     const RUNDEN: &'static str = "1";
@@ -8025,7 +8101,6 @@ impl Meldung {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct Lauf<K: Ki = Claude, P: Prozess + Clone = Prozesse, A: Anfrage = Https> {
     wurzel: PathBuf,
     programm: PathBuf,
@@ -8034,7 +8109,8 @@ struct Lauf<K: Ki = Claude, P: Prozess + Clone = Prozesse, A: Anfrage = Https> {
     tagebuch: Tagebuch,
     meldung: Meldung,
     zustand: Zustand,
-    aktiv: Option<String>,
+    neustart: Neustart,
+    aktiv: Arc<Mutex<Option<String>>>,
 }
 
 impl<K: Ki, P: Prozess + Clone, A: Anfrage> Part for Lauf<K, P, A> {
@@ -8044,7 +8120,6 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Part for Lauf<K, P, A> {
 
 impl<K: Ki, P: Prozess + Clone, A: Anfrage> Domain for Lauf<K, P, A> {}
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Lauf {
     fn neu(ort: &Ort) -> Self {
         let programm = env::current_exe().unwrap_or_else(|_| Path::new(Ort::PROGRAMM).join("werft"));
@@ -8052,7 +8127,6 @@ impl Lauf {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
     const AKTIV: &'static [&'static str] = &["neu", "baut", "veröffentlicht gerade", "pausiert"];
     const BELEGT: &'static [&'static str] = &["neu", "baut", "veröffentlicht gerade", "pausiert", "prüft", "eingeschätzt"];
@@ -8073,6 +8147,14 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
         "entfernen",
     ];
     const VON_SELBST: &'static [&'static str] = &["morgen geht es weiter", "Montag geht es weiter"];
+    const BAUBAR: &'static [&'static str] = &["neu", "baut", "pausiert"];
+    const BEHALTEN: &'static [&'static str] = &["rot_spur", "ki_bericht", "ki_zeit", "ki_offen", "nacharbeit_runde", "auftrag", "erledigt"];
+    const ALARM_VERSUCHE: i64 = 10;
+    const TAKT: f64 = 6_600.0;
+    const ZEIT: Duration = Duration::from_secs(6 * 3_600);
+    const BERICHT: usize = 6_000;
+    const SPUR: usize = 500;
+    const WEGGELASSEN: usize = 600;
     const ERLEDIGT: usize = 10;
     const HEILEN: f64 = 3_600.0;
     const TEXT: usize = 2_000;
@@ -8088,7 +8170,17 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
     fn mit(wurzel: PathBuf, programm: PathBuf, ki: KiHilfe<K, P>, melder: Melder<A>, tagebuch: Tagebuch) -> Self {
         let zustand = Zustand::oeffnen(&wurzel.join(Ort::ZUSTAND.trim_start_matches('/')));
         let meldung = Meldung::neu(tagebuch.clone());
-        Self { wurzel, programm, ki, melder, tagebuch, meldung, zustand, aktiv: None }
+        let neustart = Neustart::neu(&wurzel);
+        Self { wurzel, programm, ki, melder, tagebuch, meldung, zustand, neustart, aktiv: Arc::new(Mutex::new(None)) }
+    }
+
+    fn mit_aktiv(mut self, aktiv: Arc<Mutex<Option<String>>>) -> Self {
+        self.aktiv = aktiv;
+        self
+    }
+
+    fn aktiv_setzen(&self, kennung: Option<String>) {
+        *self.aktiv.lock().unwrap_or_else(PoisonError::into_inner) = kennung;
     }
 
     fn ort(&self, fest: &str) -> PathBuf {
@@ -8309,7 +8401,7 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
     }
 
     fn unterbrochen(&mut self) {
-        let Some(aktiv) = self.aktiv.clone() else { return };
+        let Some(aktiv) = self.aktiv.lock().unwrap_or_else(PoisonError::into_inner).clone() else { return };
         let (_, laufend) = self.auftrag(&aktiv);
         let Some(mut laufend) = laufend.filter(|laufend| Self::status(laufend) == "baut") else { return };
         if let Some(teil) = Self::teil_mut(&mut laufend).filter(|teil| Self::wort(teil.feld("status")) == "in Arbeit") {
@@ -8947,6 +9039,461 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
         laufend.setzen("status", Self::text("baut"));
         self.sichern(&kennung, &laufend);
         self.eintragen("auftrag", &text, &kennung);
+    }
+
+    fn feldtext(wert: Option<&JsonWert>) -> String {
+        wert.map(|wert| Self::wort(Some(wert))).unwrap_or_default()
+    }
+
+    fn zahl(wert: Option<&JsonWert>) -> f64 {
+        wert.filter(|wert| KiKasse::wahr(wert)).and_then(Projektliste::zahl).unwrap_or(0.0)
+    }
+
+    fn weg(eintrag: &mut JsonWert, name: &str) {
+        if let JsonWert::Tafel(paare) = eintrag {
+            paare.retain(|(vorhanden, _)| vorhanden != name);
+        }
+    }
+
+    fn teil_setzen(auftrag: &mut JsonWert, felder: Vec<(&str, JsonWert)>) {
+        if let Some(teil) = Self::teil_mut(auftrag) {
+            for (name, wert) in felder {
+                teil.setzen(name, wert);
+            }
+        }
+    }
+
+    fn code(eintrag: &JsonWert) -> Option<i64> {
+        match eintrag.feld("code") {
+            Some(JsonWert::Ganz(ziffern)) => ziffern.parse().ok(),
+            Some(JsonWert::Komma(zahl)) if zahl.fract() == 0.0 && zahl.is_finite() => Some(*zahl as i64),
+            _ => None,
+        }
+    }
+
+    fn gesperrt(&mut self, arbeit: fn(&mut Self) -> i32) -> i32 {
+        let datei = self.ort(Ort::SPERRE);
+        let wo = datei.to_string_lossy().into_owned();
+        let sperre = match fs::OpenOptions::new().write(true).create(true).truncate(true).open(&datei) {
+            Ok(sperre) => sperre,
+            Err(fehler) => {
+                Self::log("sperre", &[("wo", &wo), ("ergebnis", &format!("Sperrdatei nicht geöffnet: {fehler}"))]);
+                return 1;
+            }
+        };
+        match sperre.try_lock() {
+            Ok(()) => arbeit(self),
+            Err(fs::TryLockError::WouldBlock) => {
+                Self::log("sperre", &[("wo", &wo), ("ergebnis", "ein Lauf ist schon aktiv, er übernimmt auch die Nacharbeit")]);
+                0
+            }
+            Err(fs::TryLockError::Error(fehler)) => {
+                Self::log("sperre", &[("wo", &wo), ("ergebnis", &format!("Sperre nicht erhalten: {fehler}"))]);
+                1
+            }
+        }
+    }
+
+    fn durchlauf(&mut self) -> i32 {
+        self.gesperrt(Self::pruefen)
+    }
+
+    fn nacharbeiten(&mut self) -> i32 {
+        self.gesperrt(Self::nacharbeit)
+    }
+
+    fn pruefen(&mut self) -> i32 {
+        self.heilen();
+        let (erzwingen, voll) = self.wuensche(false);
+        for projekt in self.alle() {
+            let fehlt = projekt.broken();
+            if !fehlt.is_empty() {
+                Self::log("pruefen", &[("projekt", &projekt.kennung), ("ergebnis", &format!("übersprungen: {}", fehlt.join(", ")))]);
+                continue;
+            }
+            let beginn = Self::zahl(self.eintrag(&projekt.kennung).feld("beginn"));
+            if voll || self.zeit() - beginn > Self::TAKT {
+                self.einer(&projekt, erzwingen.contains(&projekt.kennung));
+            }
+            self.bauen(&projekt);
+            self.wuensche(true);
+        }
+        self.nacharbeit()
+    }
+
+    fn rot_name(zeile: &str) -> Option<&str> {
+        let zeile = zeile.trim_start();
+        let ohne = zeile.strip_prefix('-').unwrap_or(zeile).trim_start();
+        let wortzeichen = |zeichen: char| zeichen.is_alphanumeric() || zeichen == '_';
+        let laenge = ohne.find(|zeichen: char| !(wortzeichen(zeichen) || zeichen == '.' || zeichen == '-')).unwrap_or(ohne.len());
+        let (name, rest) = ohne.split_at(laenge);
+        let rest = rest.strip_prefix(": rot")?;
+        (!name.is_empty() && !rest.chars().next().is_some_and(wortzeichen)).then_some(name)
+    }
+
+    fn rote(text: &str) -> Vec<String> {
+        let mut rote: Vec<String> = Vec::new();
+        for zeile in text.lines() {
+            if let Some(name) = Self::rot_name(zeile) {
+                rote.push(name.to_owned());
+            }
+            if let Some(name) = zeile.strip_prefix("test ").and_then(|rest| rest.strip_suffix(" ... FAILED")).filter(|name| !name.is_empty() && !name.contains(char::is_whitespace)) {
+                rote.push(name.to_owned());
+            }
+        }
+        rote.sort();
+        rote.dedup();
+        rote
+    }
+
+    fn spur(text: &str) -> String {
+        let rote = Self::rote(text);
+        let quelle = if rote.is_empty() { Vorlage::ende(text, Self::SPUR).chars().filter(|zeichen| !zeichen.is_ascii_digit()).collect() } else { rote.join("\n") };
+        Secret::digest(&quelle).chars().take(16).collect()
+    }
+
+    fn pruefergebnis(&self, projekt: &Projekt) -> (i64, String) {
+        if let Err(fehler) = projekt.holen_mit(&self.ki.git(&projekt.ordner)) {
+            return (-3, format!("Neuer Stand von GitHub ließ sich nicht holen: {fehler}"));
+        }
+        match Befehl::neu(projekt.befehl()).im(&projekt.ordner).mit_zeit(Self::ZEIT).roh(&self.ki.prozess) {
+            Ok(ausgabe) => (i64::from(ausgabe.code), format!("{}{}", ausgabe.aus, ausgabe.fehler).trim().to_owned()),
+            Err(Fehlschlag::Zeit { .. }) => (-1, "Zeitlimit von 6 Stunden überschritten.".to_owned()),
+            Err(Fehlschlag::Start { grund, .. }) => (-2, format!("Teststeuerung ließ sich nicht starten: {grund}")),
+            Err(anders) => (-2, format!("Teststeuerung ließ sich nicht starten: {anders}")),
+        }
+    }
+
+    fn einer(&mut self, projekt: &Projekt, erzwingen: bool) {
+        let kennung = projekt.kennung.clone();
+        let alt = self.eintrag(&kennung);
+        let mut laeuft = alt.clone();
+        laeuft.setzen("laeuft_seit", JsonWert::Komma(self.zeit()));
+        self.speichern(&kennung, laeuft);
+        let (beginn, uhr) = (self.zeit(), Instant::now());
+        let (code, text) = self.pruefergebnis(projekt);
+        let text = Vorlage::ende(&text, Self::BERICHT);
+        let sekunden = uhr.elapsed().as_secs_f64().round_ties_even() as i64;
+        let mut eintrag = JsonWert::Tafel(match &alt {
+            JsonWert::Tafel(paare) => paare.iter().filter(|(name, _)| Self::BEHALTEN.contains(&name.as_str())).cloned().collect(),
+            _ => Vec::new(),
+        });
+        eintrag.setzen("beginn", JsonWert::Komma(beginn));
+        eintrag.setzen("sekunden", Momentaufnahme::zahl(sekunden));
+        eintrag.setzen("code", Momentaufnahme::zahl(code));
+        eintrag.setzen("bericht", Self::text(&text));
+        let titel = projekt.titel();
+        if code == 0 {
+            Self::weg(&mut eintrag, "rot_spur");
+            Self::weg(&mut eintrag, "ki_offen");
+            if Self::code(&alt).is_some_and(|vorher| vorher != 0) {
+                self.melder.senden(&format!("Tower: {titel} wieder grün"), &text, "default", "white_check_mark");
+                let mut lage = self.lage(&kennung);
+                self.meldung.melden(&self.ki, projekt, "Das Projekt ist wieder grün", &text, None, &mut lage);
+            }
+        } else {
+            let spur = Self::spur(&text);
+            let neu = alt.feld("rot_spur").map(|wert| Self::wort(Some(wert))).as_deref() != Some(spur.as_str()) || erzwingen;
+            if neu {
+                eintrag.setzen("rot_spur", Self::text(&spur));
+                Self::weg(&mut eintrag, "ki_offen");
+                self.melder.senden(&format!("Tower: {titel} rot"), &text, "default", "rotating_light");
+            }
+            if code == 1 && (neu || eintrag.feld("ki_offen").is_some_and(KiKasse::wahr)) {
+                if Stand::oeffnen(&self.ki.orte.stand).offen(&kennung) {
+                    eintrag.setzen("ki_offen", JsonWert::Wahrheit(true));
+                    self.eintragen("ki", "wartet, bis du über den offenen Vorschlag entschieden hast", &kennung);
+                } else {
+                    self.ki_einsetzen(projekt, &text, &mut eintrag, neu);
+                }
+            }
+        }
+        self.speichern(&kennung, eintrag);
+        if code != -3 {
+            self.momentaufnahme(projekt, false);
+        }
+        let dauer = Uhr::dauer(sekunden);
+        self.eintragen("lauf", &format!("{}, Code {code}, Dauer {dauer}", if code == 0 { "grün" } else { "rot" }), &kennung);
+        Self::log("einer", &[("projekt", &kennung), ("wo", &projekt.ordner.to_string_lossy()), ("dauer", &dauer), ("ergebnis", &format!("Code {code}"))]);
+    }
+
+    fn ki_einsetzen(&mut self, projekt: &Projekt, text: &str, eintrag: &mut JsonWert, neu: bool) {
+        let kennung = projekt.kennung.clone();
+        let titel = projekt.titel();
+        let mut lage = self.lage(&kennung);
+        let abschluss = match self.ki.helfen(projekt, text, &mut lage) {
+            Ok(Kiergebnis::OhneSchluessel) => return,
+            Ok(Kiergebnis::Aufgeschoben { grund } | Kiergebnis::Wartet { grund }) => {
+                eintrag.setzen("ki_offen", JsonWert::Wahrheit(true));
+                self.eintragen("ki", &format!("wartet: {grund}"), &kennung);
+                if neu {
+                    self.melder.senden(&format!("Tower: KI wartet bei {titel}"), &grund, "low", "hourglass");
+                }
+                return;
+            }
+            Ok(Kiergebnis::Umgebung { name, grund }) => Err((name, grund)),
+            Ok(Kiergebnis::Fertig { abschluss, .. }) => Ok(abschluss),
+            Ok(anders) => {
+                eintrag.setzen("ki_offen", JsonWert::Wahrheit(true));
+                self.eintragen("ki", &format!("KI-Hilfe mit unerwartetem Ergebnis: {}", anders.kurz()), &kennung);
+                return;
+            }
+            Err(fehler) => {
+                eintrag.setzen("ki_offen", JsonWert::Wahrheit(true));
+                self.eintragen("ki", &format!("KI-Hilfe gescheitert: {}", Vorlage::anfang(&fehler, Self::FEHLER)), &kennung);
+                return;
+            }
+        };
+        Self::weg(eintrag, "ki_offen");
+        let (name, nachricht) = match abschluss {
+            Err((name, grund)) => (name, format!("Nur ein Problem des Towers: {grund}")),
+            Ok(abschluss) if abschluss.patch && abschluss.gruen && projekt.repo().is_some() => {
+                self.vorschlagen(vec![("art", Self::text("neu")), ("projekt", Self::text(&kennung)), ("bericht", Self::text(&abschluss.name)), ("titel", Self::text(&abschluss.titel))]);
+                (abschluss.name, "Reparatur ist grün und geht als Vorschlag an GitHub".to_owned())
+            }
+            Ok(abschluss) => (abschluss.name, "Reparatur ist nicht fertig geworden, siehe KI-Bericht".to_owned()),
+        };
+        eintrag.setzen("ki_bericht", Self::text(&name));
+        eintrag.setzen("ki_zeit", JsonWert::Komma(self.zeit()));
+        self.eintragen("ki", &format!("{nachricht} ({name})"), &kennung);
+        self.melder.senden(&format!("Tower: KI-Bericht {titel}"), &nachricht, "default", "robot");
+        self.meldung.melden(&self.ki, projekt, &format!("KI-Hilfe fertig: {nachricht}"), text, Some(&name), &mut lage);
+    }
+
+    fn pausieren(&mut self, projekt: &Projekt, mut auftrag: JsonWert, grund: &str, vorher: &str) {
+        Self::teil_setzen(&mut auftrag, vec![("status", Self::text("wartet"))]);
+        auftrag.setzen("status", Self::text("pausiert"));
+        auftrag.setzen("grund", Self::text(grund));
+        self.sichern(&projekt.kennung, &auftrag);
+        self.eintragen("auftrag", &format!("pausiert: {grund}"), &projekt.kennung);
+        self.stillstand(projekt, vorher, grund);
+    }
+
+    fn planen(&mut self, projekt: &Projekt, mut auftrag: JsonWert) -> bool {
+        let kennung = projekt.kennung.clone();
+        self.eintragen("auftrag", "Opus plant den Auftrag", &kennung);
+        let mut lage = self.lage(&kennung);
+        let ergebnis = self.ki.planen(projekt, &Self::feldtext(auftrag.feld("text")), &mut lage);
+        let grund = match ergebnis {
+            Ok(Kiergebnis::Plan { teile, weggelassen, .. }) if teile.is_empty() => {
+                let rest = Vorlage::anfang(&weggelassen.join(" "), Self::WEGGELASSEN);
+                self.beenden(projekt, auftrag, "fertig", &format!("Opus hat keinen baubaren Teil gefunden. {rest}"));
+                return false;
+            }
+            Ok(Kiergebnis::Plan { teile, weggelassen, .. }) => {
+                let anzahl = teile.len();
+                let teile = teile.into_iter().map(|text| Auswertung::tafel(vec![("text", JsonWert::Text(text)), ("status", Self::text("wartet")), ("versuche", Momentaufnahme::zahl(0))])).collect();
+                auftrag.setzen("status", Self::text("baut"));
+                auftrag.setzen("aktuell", Momentaufnahme::zahl(0));
+                auftrag.setzen("weggelassen", Momentaufnahme::textliste(weggelassen));
+                auftrag.setzen("grund", Self::text(""));
+                auftrag.setzen("teile", JsonWert::Liste(teile));
+                self.sichern(&kennung, &auftrag);
+                self.eintragen("auftrag", &format!("geplant: {anzahl} Teile"), &kennung);
+                return true;
+            }
+            Ok(Kiergebnis::Aufgeschoben { grund } | Kiergebnis::Wartet { grund }) => grund,
+            Ok(Kiergebnis::OhneSchluessel) => "kein API-Schlüssel".to_owned(),
+            Ok(anders) => format!("unerwartetes Ergebnis der Planung: {}", anders.kurz()),
+            Err(fehler) => format!("Planung gescheitert: {}", Vorlage::anfang(&fehler, Self::FEHLER)),
+        };
+        let vorher = Self::feldtext(auftrag.feld("grund"));
+        auftrag.setzen("grund", Self::text(&grund));
+        self.sichern(&kennung, &auftrag);
+        self.stillstand(projekt, &vorher, &grund);
+        false
+    }
+
+    fn alarmieren(&mut self, projekt: &Projekt, auftrag: &mut JsonWert, versuche: i64, anzahl: usize) {
+        let gemeldet = Self::teil(auftrag).map_or(-1, |teil| Momentaufnahme::ganz(teil.feld("gemeldet"), -1));
+        if versuche <= 0 || versuche % Self::ALARM_VERSUCHE != 0 || gemeldet == versuche {
+            return;
+        }
+        Self::teil_setzen(auftrag, vec![("gemeldet", Momentaufnahme::zahl(versuche))]);
+        self.sichern(&projekt.kennung, auftrag);
+        let nummer = Self::stelle(auftrag).map_or(0, |stelle| stelle + 1);
+        let text = format!("Teil {nummer} von {anzahl} ist nach {versuche} Versuchen noch nicht grün. Die Werft baut weiter daran, bis er grün ist, und überspringt ihn nie.");
+        self.eintragen("auftrag", &text, &projekt.kennung);
+        self.melder.senden(&format!("Werft: {} hängt an Teil {nummer}", projekt.titel()), &text, "high", "warning");
+    }
+
+    fn teil_bauen(&mut self, projekt: &Projekt, mut auftrag: JsonWert) -> bool {
+        let kennung = projekt.kennung.clone();
+        let (Some(stelle), JsonWert::Liste(teile)) = (Self::stelle(&auftrag), auftrag.feld("teile").cloned().unwrap_or(JsonWert::Nichts)) else {
+            Self::fehler("bauen", &kennung, "Auftrag ohne gültige Stelle oder Teile");
+            return false;
+        };
+        let anzahl = teile.len();
+        if stelle >= anzahl {
+            self.beenden(projekt, auftrag, "fertig", "Alle Teile sind gebaut, geprüft und veröffentlicht.");
+            return false;
+        }
+        let Some(teil) = Self::teil(&auftrag).cloned() else {
+            Self::fehler("bauen", &kennung, "Auftrag ohne gültigen Teil");
+            return false;
+        };
+        let versuche = Momentaufnahme::ganz(teil.feld("versuche"), 0);
+        self.alarmieren(projekt, &mut auftrag, versuche, anzahl);
+        let vorher = Self::feldtext(auftrag.feld("grund"));
+        if self.neustart.bald(self.zeit()) {
+            let zeit = self.neustart.zeit().unwrap_or(0.0);
+            let grund = format!("Der Server startet um {} neu. Danach geht es von selbst weiter.", Uhr::text(zeit));
+            auftrag.setzen("status", Self::text("pausiert"));
+            auftrag.setzen("grund", Self::text(&grund));
+            self.sichern(&kennung, &auftrag);
+            self.eintragen("auftrag", &format!("pausiert: {grund}"), &kennung);
+            return false;
+        }
+        Self::teil_setzen(&mut auftrag, vec![("status", Self::text("in Arbeit")), ("beginn", JsonWert::Komma(self.zeit()))]);
+        auftrag.setzen("status", Self::text("baut"));
+        auftrag.setzen("grund", Self::text(""));
+        self.sichern(&kennung, &auftrag);
+        self.aktiv_setzen(Some(kennung.clone()));
+        let mut lage = self.lage(&kennung);
+        let aufwand = Self::feldtext(auftrag.feld("einschaetzung").and_then(|einschaetzung| einschaetzung.feld("aufwand")));
+        let modell = Modelltafel::bauer(versuche, &aufwand, &lage.kasse.anteile());
+        let versuch = versuche.saturating_add(1);
+        self.eintragen("auftrag", &format!("{} baut Teil {} von {anzahl} (Versuch {versuch})", Claude::<Prozesse>::gross(modell), stelle + 1), &kennung);
+        let bauteil = Bauteil {
+            auftrag: Self::feldtext(auftrag.feld("text")),
+            teil: Self::feldtext(teil.feld("text")),
+            versuche: u32::try_from(versuche).unwrap_or(0),
+            grund: Self::feldtext(teil.feld("grund")),
+            vorher: Self::feldtext(teil.feld("bericht")),
+            modell,
+        };
+        let (beginn, kosten) = (Instant::now(), lage.kasse.monat_kosten(None));
+        let ergebnis = match self.ki.bauen(projekt, &bauteil, &mut lage) {
+            Ok(ergebnis) => ergebnis,
+            Err(fehler) => {
+                Self::log("bauen", &[("projekt", &kennung), ("ergebnis", &format!("Bau gescheitert: {fehler}"))]);
+                Kiergebnis::Fertig { abschluss: Abschluss { name: String::new(), gruen: false, nachpruefung: String::new(), patch: false, titel: String::new() }, grund: fehler }
+            }
+        };
+        Self::log(
+            "versuch",
+            &[
+                ("projekt", &kennung),
+                ("teil", &format!("{}/{anzahl}", stelle + 1)),
+                ("versuch", &versuch.to_string()),
+                ("modell", modell),
+                ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())),
+                ("kosten", &format!("{:.4} $", lage.kasse.monat_kosten(None) - kosten)),
+                ("ergebnis", &ergebnis.kurz()),
+            ],
+        );
+        let (abschluss, grund) = match ergebnis {
+            Kiergebnis::OhneSchluessel => {
+                self.pausieren(projekt, auftrag, "kein API-Schlüssel", &vorher);
+                return false;
+            }
+            Kiergebnis::Aufgeschoben { grund } | Kiergebnis::Wartet { grund } => {
+                self.pausieren(projekt, auftrag, &grund, &vorher);
+                return false;
+            }
+            Kiergebnis::Fertig { abschluss, grund } => (abschluss, grund),
+            anders => {
+                let abschluss = Abschluss { name: String::new(), gruen: false, nachpruefung: String::new(), patch: false, titel: String::new() };
+                (abschluss, format!("unerwartetes Ergebnis des Baus: {}", anders.kurz()))
+            }
+        };
+        Self::teil_setzen(&mut auftrag, vec![("bericht", Self::text(&abschluss.name))]);
+        if abschluss.gruen && !abschluss.patch {
+            Self::teil_setzen(&mut auftrag, vec![("status", Self::text("nichts zu ändern"))]);
+            auftrag.setzen("aktuell", Momentaufnahme::zahl(i64::try_from(stelle).unwrap_or(i64::MAX).saturating_add(1)));
+            self.sichern(&kennung, &auftrag);
+            return true;
+        }
+        if abschluss.gruen && projekt.repo().is_some() {
+            let felder =
+                vec![("status", Self::text("wird veröffentlicht")), ("titel", Self::text(&abschluss.titel)), ("bericht", Self::text(&abschluss.name)), ("gesendet", JsonWert::Komma(self.zeit()))];
+            Self::teil_setzen(&mut auftrag, felder);
+            auftrag.setzen("status", Self::text("veröffentlicht gerade"));
+            self.sichern(&kennung, &auftrag);
+            self.vorschlagen(vec![
+                ("art", Self::text("neu")),
+                ("projekt", Self::text(&kennung)),
+                ("bericht", Self::text(&abschluss.name)),
+                ("titel", Self::text(&abschluss.titel)),
+                ("auftrag", auftrag.feld("id").cloned().unwrap_or(JsonWert::Nichts)),
+            ]);
+            self.eintragen("auftrag", &format!("Teil {} ist grün und wird veröffentlicht", stelle + 1), &kennung);
+            return false;
+        }
+        let felder = vec![("status", Self::text("wird repariert")), ("versuche", Momentaufnahme::zahl(versuche.saturating_add(1))), ("grund", Self::text(&Vorlage::ende(&grund, Self::GRUND)))];
+        Self::teil_setzen(&mut auftrag, felder);
+        self.sichern(&kennung, &auftrag);
+        true
+    }
+
+    fn bauen(&mut self, projekt: &Projekt) {
+        let kennung = projekt.kennung.clone();
+        loop {
+            let (eintrag, laufend) = self.auftrag(&kennung);
+            let Some(auftrag) = laufend.filter(|auftrag| Self::BAUBAR.contains(&Self::status(auftrag).as_str())) else { return };
+            if Self::code(&eintrag) != Some(0) || Stand::oeffnen(&self.ki.orte.stand).offen(&kennung) {
+                return;
+            }
+            let weiter = if Self::status(&auftrag) == "neu" { self.planen(projekt, auftrag) } else { self.teil_bauen(projekt, auftrag) };
+            if !weiter {
+                return;
+            }
+        }
+    }
+
+    fn nacharbeit(&mut self) -> i32 {
+        let stand = Stand::oeffnen(&self.ki.orte.stand);
+        for projekt in self.alle() {
+            let kennung = projekt.kennung.clone();
+            let eintrag = stand.projekt(&kennung);
+            let alt = self.eintrag(&kennung);
+            let runde = Momentaufnahme::ganz(eintrag.feld("runde"), 0);
+            if Stand::status(&eintrag) != Some("nacharbeit") || Momentaufnahme::ganz(alt.feld("nacharbeit_runde"), 0) >= runde {
+                continue;
+            }
+            self.eintragen("ki", &format!("Opus arbeitet an {} weiter", Self::wort(eintrag.feld("version"))), &kennung);
+            let beginn = Instant::now();
+            let mut lage = self.lage(&kennung);
+            let ergebnis = match self.ki.nacharbeiten(&projekt, &eintrag, &mut lage) {
+                Ok(ergebnis) => ergebnis,
+                Err(fehler) => {
+                    Self::log("nacharbeit", &[("projekt", &kennung), ("ergebnis", &format!("Nacharbeit gescheitert: {fehler}"))]);
+                    Kiergebnis::Fertig { abschluss: Abschluss { name: String::new(), gruen: false, nachpruefung: String::new(), patch: false, titel: String::new() }, grund: fehler }
+                }
+            };
+            let abschluss = match ergebnis {
+                Kiergebnis::OhneSchluessel => {
+                    self.eintragen("ki", "Nacharbeit wartet: kein API-Schlüssel", &kennung);
+                    continue;
+                }
+                Kiergebnis::Aufgeschoben { grund } | Kiergebnis::Wartet { grund } => {
+                    self.eintragen("ki", &format!("Nacharbeit wartet: {grund}"), &kennung);
+                    continue;
+                }
+                Kiergebnis::Fertig { abschluss, .. } => abschluss,
+                anders => Abschluss { name: anders.kurz(), gruen: false, nachpruefung: String::new(), patch: false, titel: String::new() },
+            };
+            let gruen = abschluss.patch && abschluss.gruen;
+            let brief = if gruen {
+                vec![("art", Self::text("nacharbeit")), ("projekt", Self::text(&kennung)), ("bericht", Self::text(&abschluss.name)), ("runde", Momentaufnahme::zahl(runde))]
+            } else {
+                vec![
+                    ("art", Self::text("frage")),
+                    ("projekt", Self::text(&kennung)),
+                    ("runde", Momentaufnahme::zahl(runde)),
+                    ("grund", Self::text("Die KI ist nach deiner Ablehnung nicht weitergekommen.")),
+                ]
+            };
+            self.vorschlagen(brief);
+            let ende = if gruen { "grün, ein neuer Vorschlag kommt" } else { "nicht weitergekommen, die KI fragt dich, wie es weitergeht" };
+            let name = Some(abschluss.name.as_str()).filter(|name| !name.is_empty());
+            self.meldung.melden(&self.ki, &projekt, &format!("Nacharbeit nach deiner Ablehnung fertig: {ende}"), "", name, &mut lage);
+            let mut neu = self.eintrag(&kennung);
+            neu.setzen("nacharbeit_runde", Momentaufnahme::zahl(runde));
+            self.speichern(&kennung, neu);
+            Self::log("nacharbeit", &[("projekt", &kennung), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", ende)]);
+        }
+        0
     }
 }
 
@@ -13779,7 +14326,51 @@ impl AktualisierungBefehl {
     }
 }
 
-parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, ConsoleBefehl, StartpaketBefehl, VorschauBefehl, FreigabeBefehl, AktualisierungBefehl);
+struct LaufBefehl;
+
+impl LaufBefehl {
+    const LAUF: &'static str = "Aufruf: werft lauf";
+    const NACHARBEIT: &'static str = "Aufruf: werft nacharbeit";
+
+    fn lauf(args: &[String], _: &mut dyn io::Write) -> Result<i32, String> {
+        if !args.is_empty() {
+            return Err(Self::LAUF.into());
+        }
+        Ok(Self::starten("Prüflauf", Lauf::durchlauf))
+    }
+
+    fn nacharbeit(args: &[String], _: &mut dyn io::Write) -> Result<i32, String> {
+        if !args.is_empty() {
+            return Err(Self::NACHARBEIT.into());
+        }
+        Ok(Self::starten("Nacharbeit", Lauf::nacharbeiten))
+    }
+
+    fn lauf_neu() -> Result<Lauf, String> {
+        Ort::umgebung().map(|ort| Lauf::neu(&ort))
+    }
+
+    fn starten(wer: &'static str, arbeit: fn(&mut Lauf) -> i32) -> i32 {
+        let mut lauf = match Self::lauf_neu() {
+            Ok(lauf) => lauf,
+            Err(fehler) => {
+                Self::log("starten", &[("wer", wer), ("ergebnis", &fehler)]);
+                return 1;
+            }
+        };
+        let aktiv = Arc::clone(&lauf.aktiv);
+        Abschied::anmelden(wer, move || match Self::lauf_neu() {
+            Ok(lauf) => lauf.mit_aktiv(aktiv).unterbrochen(),
+            Err(fehler) => Self::log("abschied", &[("wer", wer), ("ergebnis", &fehler)]),
+        });
+        let beginn = Instant::now();
+        let code = arbeit(&mut lauf);
+        Self::log("starten", &[("wer", wer), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &format!("Code {code}"))]);
+        code
+    }
+}
+
+parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, ConsoleBefehl, StartpaketBefehl, VorschauBefehl, FreigabeBefehl, AktualisierungBefehl, LaufBefehl);
 
 struct Server;
 
@@ -13860,6 +14451,8 @@ impl Werft {
         ("werft.vorschau", VorschauBefehl::alle),
         ("werft.zeigen", VorschauBefehl::zeigen),
         ("werft.freigabe", FreigabeBefehl::run),
+        ("werft.lauf", LaufBefehl::lauf),
+        ("werft.nacharbeit", LaufBefehl::nacharbeit),
         ("werft.aktualisieren", AktualisierungBefehl::aktualisieren),
         ("werft.installieren", AktualisierungBefehl::installieren),
     ];
@@ -13963,6 +14556,54 @@ mod tests {
             for falsch in ["", " ", "abc", "65536", "-1", "44 3", "443.0", "99999999999999999999"] {
                 assert!(ort(None, Some(falsch)).is_err(), "{falsch:?}");
             }
+        }
+
+        #[test]
+        fn bauer_waehlt_die_leiter_und_haelt_die_fable_quote() {
+            use crate::Modelltafel;
+            let leer: &[(String, f64)] = &[];
+            let klein: Vec<&str> = (0..9).map(|versuch| Modelltafel::bauer(versuch, "klein", leer)).collect();
+            assert_eq!(klein, ["haiku", "sonnet", "sonnet", "sonnet", "opus", "opus", "fable", "opus", "opus"]);
+            for aufwand in ["mittel", "groß", "", "unbekannt"] {
+                let stufen: Vec<&str> = (0..8).map(|versuch| Modelltafel::bauer(versuch, aufwand, leer)).collect();
+                assert_eq!(stufen, ["sonnet", "sonnet", "sonnet", "opus", "opus", "fable", "opus", "opus"], "{aufwand}");
+            }
+            assert_eq!(Modelltafel::bauer(-1, "klein", leer), "opus", "ein negativer Versuch panikiert nie");
+            assert_eq!(Modelltafel::bauer(i64::MAX, "klein", leer), "opus");
+            let voll = [("fable".to_owned(), 5.0)];
+            let knapp = [("fable".to_owned(), 4.9)];
+            assert_eq!(Modelltafel::bauer(5, "mittel", &voll), "opus", "ab 5 % Fable baut Opus");
+            assert_eq!(Modelltafel::bauer(5, "mittel", &knapp), "fable", "Gegenprobe unter der Quote");
+            assert_eq!(Modelltafel::bauer(0, "mittel", &voll), "sonnet", "die Quote betrifft nur Fable");
+            assert!(Modelltafel::MODELLE.contains(&"fable") && Modelltafel::fuer("planen") == Ok("opus"));
+        }
+
+        #[test]
+        fn neustart_liest_die_geplante_zeit_und_meldet_bald_mit_gegenprobe() {
+            use crate::Neustart;
+            let wurzel = super::ordner("neustart");
+            let neustart = Neustart::neu(&wurzel);
+            assert!(neustart.zeit().is_none() && !neustart.bald(0.0), "ohne Datei kein Neustart");
+            fs::create_dir_all(wurzel.join("run/systemd/shutdown")).expect("Ordner");
+            let datei = wurzel.join("run/systemd/shutdown/scheduled");
+            fs::write(&datei, "USEC=1800000000500000\nMODE=reboot\n").expect("Datei");
+            assert_eq!(neustart.zeit(), Some(1_800_000_000.5));
+            assert!(neustart.bald(1_800_000_000.5 - 2_699.0));
+            assert!(!neustart.bald(1_800_000_000.5 - 2_701.0), "Gegenprobe: erst 45 Minuten vorher");
+            assert!(neustart.bald(1_900_000_000.0), "ein vergangener Zeitpunkt zählt als bald");
+            for kaputt in ["USEC=abc\n", "USEC=\n", "MODE=x\n", "", "usec=5\n"] {
+                fs::write(&datei, kaputt).expect("Datei");
+                assert!(neustart.zeit().is_none() && !neustart.bald(0.0), "{kaputt:?}");
+            }
+            fs::remove_dir_all(&wurzel).expect("aufräumen");
+        }
+
+        #[test]
+        fn abschied_meldet_sich_nur_mit_laufzeit_an() {
+            use crate::Abschied;
+            assert!(!Abschied::anmelden("Test", || {}), "ohne Laufzeit wird nichts abgefangen");
+            let laufzeit = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Laufzeit");
+            assert!(laufzeit.block_on(async { Abschied::anmelden("Test", || {}) }), "mit Laufzeit wird SIGTERM abgefangen");
         }
 
         #[test]
@@ -16166,6 +16807,31 @@ mod tests {
         }
 
         #[test]
+        fn kikasse_zaehlt_bauten_je_modell_und_rechnet_anteile_ueber_alle_kassen() {
+            let (ordner, eigen, andere) = kassen("kasse-bauten", ANDERE);
+            let mut kasse = KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH);
+            let vorher = kasse.anteile();
+            for modell in ["sonnet", "sonnet", "opus", "opus", "opus", "fable"] {
+                kasse.bau_zaehlen(modell).expect("zählen");
+            }
+            let neu = KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH);
+            let zahlen = neu.bauten();
+            let zahl = |name: &str| zahlen.iter().find(|(modell, _)| modell == name).map_or(0, |(_, zahl)| *zahl);
+            assert_eq!((zahl("sonnet"), zahl("opus"), zahl("fable")), (2, 3, 1));
+            let anteile = neu.anteile();
+            let anteil = |name: &str| anteile.iter().find(|(modell, _)| modell == name).map_or(0.0, |(_, anteil)| *anteil);
+            let summe: i64 = zahlen.iter().map(|(_, zahl)| *zahl).sum();
+            assert_eq!(anteil("fable"), (1000.0 / summe as f64).round() / 10.0);
+            assert!(anteil("opus") > anteil("sonnet") && anteil("sonnet") > anteil("fable"));
+            let mut zweites = KiKasse::oeffnen(&eigen, &andere, "chat", MITTWOCH);
+            zweites.bau_zaehlen("haiku").expect("zählen");
+            assert_eq!(zweites.bauten().iter().map(|(_, zahl)| *zahl).sum::<i64>(), summe + 1, "alle Konten zählen zusammen");
+            assert!(vorher.iter().map(|(_, anteil)| *anteil).sum::<f64>() <= 100.1, "Gegenprobe: vorher gab es höchstens die Altlast");
+            assert!(KiKasse::oeffnen(&eigen.with_extension("leer"), &[], "x", MITTWOCH).anteile().is_empty(), "ohne Bauten keine Anteile");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
         fn kikasse_sperrt_nach_denselben_grenzen_wie_python() {
             let (ordner, eigen, andere) = kassen("kasse-grenzen", ANDERE);
             let liste = projekte();
@@ -16196,9 +16862,12 @@ mod tests {
             }
             assert_eq!(beispiel.heute_reparaturen(), 29.0);
             assert_eq!(beispiel.sperre(&liste, &ruhig, true), None, "29 Reparaturen sind erlaubt");
-            beispiel.buchen_um(MITTWOCH, 0.0, true).expect("buchen");
-            assert_eq!(beispiel.sperre(&liste, &ruhig, true).as_deref(), Some("heute schon 30 Reparaturen, morgen geht es weiter"));
-            assert_eq!(beispiel.sperre(&liste, &ruhig, false), None, "ohne Reparatur keine Reparaturgrenze");
+            for _ in 0..40 {
+                beispiel.buchen_um(MITTWOCH, 0.0, true).expect("buchen");
+            }
+            assert_eq!(beispiel.heute_reparaturen(), 69.0, "Reparaturen werden nur gezählt");
+            assert_eq!(beispiel.sperre(&liste, &ruhig, true), None, "keine Tagesgrenze für Reparaturen, nur das Budget sperrt (2026-12-09)");
+            assert_eq!(beispiel.sperre(&liste, &ruhig, false), None);
             beispiel.buchen_um(MITTWOCH, 2.39, false).expect("buchen");
             assert_eq!((beispiel.woche_kosten(), beispiel.wochengeld(&liste)), (6.7816, 6.79));
             assert_eq!(beispiel.sperre(&liste, &ruhig, false), None);
@@ -19517,7 +20186,7 @@ mod tests {
                 );
                 let mitgeben = umfeld(&a.wurzel);
                 assert_eq!(a.hilfe.mitgeben("chat"), mitgeben, "Anweisungen, Überblick und Roadmap wie Python");
-                let teil = crate::Bauteil { auftrag: "Gesamt".into(), teil: "Teil eins".into(), versuche: 0, grund: String::new(), vorher: String::new() };
+                let teil = crate::Bauteil { auftrag: "Gesamt".into(), teil: "Teil eins".into(), versuche: 0, grund: String::new(), vorher: String::new(), modell: "opus" };
                 let (ergebnis, protokoll) = mitschreiben(|| a.hilfe.bauen(&a.projekt, &teil, &mut a.lage));
                 let stempel = crate::Uhr::stempel(JETZT_HILFE as i64);
                 let name = format!("chat-{stempel}");
@@ -19572,8 +20241,14 @@ mod tests {
                 let mut a = aufbau("ki-bauen-weiter", &[("Leider nicht fertig.\nERGEBNIS: ROT", 0.5)], "", Ok((0, String::new())));
                 fs::create_dir_all(a.wurzel.join("berichte/chat-alt")).expect("Bericht");
                 fs::write(a.wurzel.join("berichte/chat-alt/reparatur.patch"), "diff\n").expect("Patch");
-                let teil =
-                    crate::Bauteil { auftrag: "Gesamt".into(), teil: "\n  Erste Zeile des Teils\nzweite".into(), versuche: 2, grund: format!("{}Ende", "x".repeat(4000)), vorher: "chat-alt".into() };
+                let teil = crate::Bauteil {
+                    auftrag: "Gesamt".into(),
+                    teil: "\n  Erste Zeile des Teils\nzweite".into(),
+                    versuche: 2,
+                    grund: format!("{}Ende", "x".repeat(4000)),
+                    vorher: "chat-alt".into(),
+                    modell: "opus",
+                };
                 let ergebnis = a.hilfe.bauen(&a.projekt, &teil, &mut a.lage).expect("Ergebnis");
                 let crate::Kiergebnis::Fertig { abschluss, grund } = ergebnis else { panic!("fertig erwartet") };
                 assert!(!abschluss.gruen && !abschluss.patch && abschluss.nachpruefung.is_empty());
@@ -19679,7 +20354,7 @@ mod tests {
             fn hindernisse_und_fehlender_schluessel_starten_keine_ki() {
                 let mut a = aufbau("ki-hindernis", &[("x", 1.0)], "", Ok((0, String::new())));
                 fs::remove_file(a.wurzel.join("regeln/chat.md")).expect("Regelwerk");
-                let teil = crate::Bauteil { auftrag: "a".into(), teil: "b".into(), versuche: 0, grund: String::new(), vorher: String::new() };
+                let teil = crate::Bauteil { auftrag: "a".into(), teil: "b".into(), versuche: 0, grund: String::new(), vorher: String::new(), modell: "opus" };
                 let ergebnis = a.hilfe.bauen(&a.projekt, &teil, &mut a.lage).expect("Ergebnis");
                 assert!(matches!(&ergebnis, crate::Kiergebnis::Aufgeschoben { grund } if grund.starts_with("Für Chat gibt es kein Regelwerk")), "{ergebnis:?}");
                 assert_eq!(a.hilfe.planen(&a.projekt, "x", &mut a.lage).expect("Plan"), ergebnis);
@@ -22453,10 +23128,12 @@ mod tests {
         }
 
         mod lauf {
-            use std::{cell::RefCell, fs, path::PathBuf, rc::Rc, time::Duration};
+            use std::{cell::RefCell, collections::VecDeque, fs, path::PathBuf, rc::Rc, time::Duration};
 
             use super::super::{Kiattrappe, Netzattrappe, ordner};
-            use crate::{Ausgabe, Befehl, Briefkasten, Fehlschlag, Foundation, JsonLeser, JsonSchreiber, JsonWert, KiHilfe, Kiorte, Lauf, Melder, Part, Prozess, Tagebuch, Tier, Uhr};
+            use crate::{
+                Ausgabe, Befehl, Briefkasten, Fehlschlag, Foundation, JsonLeser, JsonSchreiber, JsonWert, KiHilfe, Kiorte, Lauf, LaufBefehl, Melder, Part, Prozess, Tagebuch, Tier, Uhr, Werft,
+            };
 
             const JETZT: f64 = 1_796_807_730.5;
             const NTFY: &str = "https://ntfy.example/werft-geheim";
@@ -22471,11 +23148,13 @@ mod tests {
 
             type Aufrufe = Rc<RefCell<Vec<Vec<String>>>>;
             type Antworten = Rc<RefCell<Vec<(Vec<String>, String)>>>;
+            type Pruefungen = Rc<RefCell<VecDeque<(i32, String)>>>;
 
             #[derive(Clone)]
             struct Prozessattrappe {
                 aufrufe: Aufrufe,
                 antworten: Antworten,
+                pruefung: Pruefungen,
             }
 
             impl Part for Prozessattrappe {
@@ -22487,6 +23166,11 @@ mod tests {
 
             impl Prozess for Prozessattrappe {
                 fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+                    if befehl.argumente.first().is_some_and(|programm| programm == "/x") {
+                        let (code, aus) = self.pruefung.borrow_mut().pop_front().unwrap_or((0, String::new()));
+                        self.aufrufe.borrow_mut().push(vec!["pruefung".to_owned()]);
+                        return Ok(Ausgabe { code, aus, fehler: String::new() });
+                    }
                     let argumente: Vec<String> = befehl.argumente.iter().skip(3).map(|teil| teil.to_string_lossy().into_owned()).collect();
                     let aus = self.antworten.borrow().iter().find(|(schluessel, _)| *schluessel == argumente).map(|(_, aus)| aus.clone()).unwrap_or_default();
                     self.aufrufe.borrow_mut().push(argumente);
@@ -22534,7 +23218,7 @@ mod tests {
                 schreiben("srv/pruef/.config/ntfy.conf", &format!("NTFY_URL={NTFY}\n"));
                 schreiben("srv/pruef/strecke/regeln/chat.md", REGELN);
                 schreiben("srv/pruef/strecke/zustand.json", zustand);
-                let git = Prozessattrappe { aufrufe: Rc::new(RefCell::new(Vec::new())), antworten: Rc::new(RefCell::new(Vec::new())) };
+                let git = Prozessattrappe { aufrufe: Rc::new(RefCell::new(Vec::new())), antworten: Rc::new(RefCell::new(Vec::new())), pruefung: Rc::new(RefCell::new(VecDeque::new())) };
                 let orte = Kiorte {
                     pruef: wurzel.join("srv/pruef"),
                     berichte: wurzel.join("srv/pruef/berichte"),
@@ -22831,7 +23515,7 @@ mod tests {
                 let mut a = aufbau("lauf-signal", &[], &auftrag("baut", teil));
                 a.lauf.unterbrochen();
                 assert!(feld(&zustand(&a, "chat"), "auftrag").contains("\"status\": \"baut\""), "ohne aktives Projekt ändert sich nichts");
-                a.lauf.aktiv = Some("chat".to_owned());
+                a.lauf.aktiv_setzen(Some("chat".to_owned()));
                 a.lauf.unterbrochen();
                 let eintrag = feld(&zustand(&a, "chat"), "auftrag");
                 assert!(eintrag.contains("\"status\": \"pausiert\"") && eintrag.contains("\"status\": \"wartet\"") && eintrag.contains("Nach dem Start geht es von selbst weiter."), "{eintrag}");
@@ -22962,7 +23646,7 @@ mod tests {
                 assert_eq!(Melder::neu(&ort).ntfy, PathBuf::from("/srv/pruef/.config/ntfy.conf"));
                 let lauf = Lauf::neu(&ort);
                 assert_eq!(lauf.wurzel, PathBuf::from("/"));
-                assert!(lauf.aktiv.is_none() && lauf.broken().is_empty());
+                assert!(lauf.aktiv.lock().expect("Sperre").is_none() && lauf.broken().is_empty());
             }
 
             #[test]
@@ -23030,6 +23714,323 @@ mod tests {
                 assert!(tagebuch(&a).contains("vom Tower entfernt: Prüfordner, KI-Kopien, Berichte, Regeln (6 Teile)"), "{}", tagebuch(&a));
                 assert!(a.lauf.melder.anfrage.gesuche().is_empty(), "Entfernen ist keine Eilmeldung");
                 fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            type Probe = Lauf<Kiattrappe, Prozessattrappe, Netzattrappe>;
+
+            fn nur_rep(a: &Aufbau, budget: &str) {
+                let liste = format!("{{\"projekte\": {{\"rep\": {{\"titel\": \"Rep\", \"budget\": {budget}, \"github\": \"o/rep\"}}}}, \"chat_budget\": 1000.0}}");
+                fs::write(a.wurzel.join("srv/seite/projekte.json"), liste).expect("Liste");
+                fs::write(a.wurzel.join("srv/pruef/strecke/regeln/rep.md"), REGELN).expect("Regeln");
+            }
+
+            fn pruefung(a: &Aufbau, ergebnisse: &[(i32, &str)]) {
+                a.git.pruefung.borrow_mut().extend(ergebnisse.iter().map(|(code, aus)| (*code, (*aus).to_owned())));
+            }
+
+            fn pruefungen(a: &Aufbau) -> usize {
+                a.git.aufrufe.borrow().iter().filter(|aufruf| aufruf.as_slice() == ["pruefung"]).count()
+            }
+
+            fn alarme(a: &Aufbau, titel: &str) -> usize {
+                let kopf = format!("=?UTF-8?B?{}?=", crate::Secret::base64(titel.as_bytes()));
+                a.lauf.melder.anfrage.gesuche().iter().filter(|gesuch| gesuch.kopfwert("Title") == Some(kopf.as_str())).count()
+            }
+
+            fn rep_zustand(status: &str, teil: &str, code: i32) -> String {
+                format!(
+                    "{{\"rep\": {{\"code\": {code}, \"auftrag\": {{\"id\": \"a1\", \"text\": \"Baue es\", \"zeit\": 1796800000.0, \"status\": \"{status}\", \"teile\": [{teil}], \"aktuell\": 0, \"weggelassen\": [], \"grund\": \"\"}}}}}}"
+                )
+            }
+
+            fn teil(versuche: u32) -> String {
+                format!("{{\"text\": \"Teil T\", \"status\": \"wartet\", \"versuche\": {versuche}, \"grund\": \"alt\"}}")
+            }
+
+            const ROT: &str = "Leider nicht fertig.\nERGEBNIS: ROT";
+
+            #[test]
+            fn roter_lauf_fuehrt_zur_reparatur_und_zum_vorschlag_an_die_freigabe() {
+                let antworten = [("{\"art\": \"code\", \"schwer\": false, \"grund\": \"Test rot\"}", 0.01), ("Repariert.\nTITEL: Fix\nERGEBNIS: GRÜN", 0.2), ("Punkte:\n- Neu ist X.", 0.01)];
+                let mut a = aufbau("lauf-rot", &antworten, "{}");
+                nur_rep(&a, "1000");
+                a.git.setzen(&["diff", "--cached", "--binary", "HEAD"], "diff --git a/x b/x\n+neu\n");
+                pruefung(&a, &[(1, "x: rot\n"), (0, "alles grün")]);
+                assert_eq!(a.lauf.durchlauf(), 0);
+                let fragen = a.lauf.ki.ki.fragen();
+                assert_eq!(fragen.iter().take(3).map(|frage| frage.0.as_str()).collect::<Vec<_>>(), ["haiku", "sonnet", "haiku"], "Sichten, Reparatur, Chronik");
+                assert_eq!(pruefungen(&a), 2, "Lauf und Nachprüfung der Reparatur");
+                let briefe = vorschlaege(&a);
+                assert_eq!(briefe.len(), 1);
+                let brief = json(&briefe[0]);
+                assert_eq!((feld(&brief, "art").as_str(), feld(&brief, "projekt").as_str(), feld(&brief, "titel").as_str()), ("\"neu\"", "\"rep\"", "\"Test rot\""));
+                assert!(feld(&brief, "bericht").starts_with("\"rep-"));
+                let eintrag = zustand(&a, "rep");
+                assert_eq!((feld(&eintrag, "code").as_str(), feld(&eintrag, "bericht").as_str()), ("1", "\"x: rot\""));
+                assert!(feld(&eintrag, "rot_spur") != "fehlt" && feld(&eintrag, "ki_bericht") != "fehlt" && feld(&eintrag, "ki_zeit") != "fehlt" && feld(&eintrag, "ki_offen") == "fehlt");
+                let protokoll = tagebuch(&a);
+                assert!(protokoll.contains("Reparatur ist grün und geht als Vorschlag an GitHub (rep-") && protokoll.contains("rot, Code 1, Dauer"), "{protokoll}");
+                assert!(!lesen(&a, "srv/pruef/strecke/tagebuch.jsonl").contains(SCHLUESSEL));
+                let kasse = lesen(&a, "srv/pruef/strecke/ki-kasse.json");
+                assert!(kasse.contains("\"rep\"") && !kasse.contains("\"bauten\""), "Reparaturen zählen als Reparatur, nicht als Bau");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn gleiche_spur_ruft_die_ki_nicht_erneut_erzwingen_schon() {
+                let antworten = [("{\"art\": \"umgebung\", \"schwer\": false, \"grund\": \"Netz\"}", 0.01), ("{\"art\": \"umgebung\", \"schwer\": false, \"grund\": \"Netz\"}", 0.01)];
+                let mut a = aufbau("lauf-spur", &antworten, "{}");
+                nur_rep(&a, "1000");
+                pruefung(&a, &[(1, "a: rot\n"), (1, "a: rot\n"), (1, "a: rot\n")]);
+                let projekt = a.lauf.projekt("rep");
+                a.lauf.einer(&projekt, false);
+                let sichtungen = |a: &Aufbau| a.lauf.ki.ki.fragen().iter().filter(|frage| frage.0 == "haiku" && frage.2.contains("Du sortierst einen roten Bericht")).count();
+                assert_eq!(sichtungen(&a), 1);
+                assert!(tagebuch(&a).contains("Nur ein Problem des Towers: Netz"));
+                a.lauf.einer(&projekt, false);
+                assert_eq!(sichtungen(&a), 1, "gleiche Spur, keine neue Hilfe");
+                a.lauf.einer(&projekt, true);
+                assert_eq!(sichtungen(&a), 2, "Gegenprobe: erzwungen ruft die KI");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn offener_vorschlag_haelt_die_reparatur_zurueck_und_gruen_nach_rot_meldet() {
+                let mut a = aufbau("lauf-offen", &[], "{}");
+                nur_rep(&a, "1000");
+                fs::write(a.wurzel.join("srv/auftrag/stand.json"), "{\"rep\": {\"status\": \"wartet\"}}").expect("Stand");
+                pruefung(&a, &[(1, "a: rot\n"), (0, "ok")]);
+                let projekt = a.lauf.projekt("rep");
+                a.lauf.einer(&projekt, false);
+                assert!(a.lauf.ki.ki.fragen().iter().all(|frage| !frage.2.contains("Du sortierst einen roten Bericht")), "keine Hilfe, solange ein Vorschlag offen ist");
+                let eintrag = zustand(&a, "rep");
+                assert_eq!(feld(&eintrag, "ki_offen"), "true");
+                assert!(tagebuch(&a).contains("wartet, bis du über den offenen Vorschlag entschieden hast"));
+                a.lauf.einer(&projekt, false);
+                let eintrag = zustand(&a, "rep");
+                assert_eq!((feld(&eintrag, "code").as_str(), feld(&eintrag, "rot_spur").as_str(), feld(&eintrag, "ki_offen").as_str()), ("0", "fehlt", "fehlt"));
+                assert!(tagebuch(&a).contains("grün, Code 0"));
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn teil_bleibt_nach_dem_zehnten_roten_versuch_in_arbeit_mit_genau_einer_eilmeldung() {
+                let mut a = aufbau("lauf-zehn", &[(ROT, 0.5)], &rep_zustand("baut", &teil(9), 0));
+                nur_rep(&a, "0.5");
+                let projekt = a.lauf.projekt("rep");
+                a.lauf.bauen(&projekt);
+                let fragen = a.lauf.ki.ki.fragen();
+                assert_eq!(fragen.len(), 1, "der elfte Versuch wird vom Budget gehalten");
+                assert_eq!(fragen[0].0, "opus", "ab dem siebten Versuch Opus");
+                let auftrag_text = feld(&zustand(&a, "rep"), "auftrag");
+                assert!(
+                    auftrag_text.contains("\"versuche\": 10")
+                        && auftrag_text.contains("\"aktuell\": 0")
+                        && auftrag_text.contains("\"status\": \"pausiert\"")
+                        && auftrag_text.contains("\"gemeldet\": 10"),
+                    "{auftrag_text}"
+                );
+                assert!(auftrag_text.contains("\"status\": \"wartet\""), "der Teil wartet, er wird nie übersprungen: {auftrag_text}");
+                assert_eq!(alarme(&a, "Werft: Rep hängt an Teil 1"), 1);
+                let gesuche = a.lauf.melder.anfrage.gesuche();
+                assert!(gesuche.iter().all(|gesuch| gesuch.kopfwert("Priority") == Some("high")));
+                assert!(tagebuch(&a).contains("Teil 1 von 1 ist nach 10 Versuchen noch nicht grün. Die Werft baut weiter daran, bis er grün ist, und überspringt ihn nie."));
+                let vorher = gesuche.len();
+                a.lauf.bauen(&projekt);
+                assert_eq!(alarme(&a, "Werft: Rep hängt an Teil 1"), 1, "kein zweiter Alarm für dieselben zehn Versuche");
+                assert_eq!(a.lauf.melder.anfrage.gesuche().len(), vorher, "auch der Stillstand meldet denselben Grund nicht noch einmal");
+                assert_eq!(a.lauf.ki.ki.fragen().len(), 1);
+                let mut b = aufbau("lauf-neun", &[(ROT, 0.5)], &rep_zustand("baut", &teil(8), 0));
+                nur_rep(&b, "0.5");
+                let projekt = b.lauf.projekt("rep");
+                b.lauf.bauen(&projekt);
+                assert_eq!(alarme(&b, "Werft: Rep hängt an Teil 1"), 0, "Gegenprobe: nach neun Versuchen gibt es keinen Alarm");
+                assert!(feld(&zustand(&b, "rep"), "auftrag").contains("\"versuche\": 9"));
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+                fs::remove_dir_all(&b.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn budgetsperre_haelt_an_meldet_einmal_und_plant_danach_weiter() {
+                let plan = "Plan:\n{\"teile\": [\"Erster Teil\"], \"weggelassen\": []}";
+                let mut a = aufbau("lauf-budget", &[(plan, 1.0)], &rep_zustand("neu", "", 0));
+                nur_rep(&a, "0");
+                let projekt = a.lauf.projekt("rep");
+                a.lauf.bauen(&projekt);
+                let auftrag_text = feld(&zustand(&a, "rep"), "auftrag");
+                assert!(auftrag_text.contains("\"status\": \"neu\"") && auftrag_text.contains("Monatsbudget von 0 $ verbraucht"), "{auftrag_text}");
+                assert!(a.lauf.ki.ki.fragen().is_empty(), "die Sperre hält die KI an");
+                assert_eq!(alarme(&a, "Werft steht: Rep"), 1);
+                a.lauf.bauen(&projekt);
+                assert_eq!(alarme(&a, "Werft steht: Rep"), 1, "derselbe Grund meldet nichts noch einmal");
+                assert!(a.lauf.ki.ki.fragen().is_empty());
+                nur_rep(&a, "1");
+                a.lauf.bauen(&projekt);
+                let auftrag_text = feld(&zustand(&a, "rep"), "auftrag");
+                assert!(auftrag_text.contains("\"text\": \"Erster Teil\"") && auftrag_text.contains("\"status\": \"pausiert\""), "geplant, danach vom Budget gehalten: {auftrag_text}");
+                assert!(tagebuch(&a).contains("geplant: 1 Teile"));
+                assert_eq!(a.lauf.ki.ki.fragen().len(), 1, "nur die Planung lief");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn gruener_teil_geht_als_vorschlag_an_die_freigabe_und_ohne_aenderung_weiter() {
+                let gruen = "Fertig.\nTITEL: Neuer Teil\nERGEBNIS: GRÜN";
+                let mut a = aufbau("lauf-gruen", &[(gruen, 0.1), ("Punkte:\n- Neu.", 0.0)], &rep_zustand("baut", &teil(0), 0));
+                nur_rep(&a, "1000");
+                a.git.setzen(&["diff", "--cached", "--binary", "HEAD"], "diff --git a/x b/x\n+neu\n");
+                pruefung(&a, &[(0, "alles grün")]);
+                let projekt = a.lauf.projekt("rep");
+                a.lauf.bauen(&projekt);
+                let auftrag_text = feld(&zustand(&a, "rep"), "auftrag");
+                assert!(
+                    auftrag_text.contains("\"status\": \"veröffentlicht gerade\"")
+                        && auftrag_text.contains("\"status\": \"wird veröffentlicht\"")
+                        && auftrag_text.contains("\"titel\": \"Neuer Teil\""),
+                    "{auftrag_text}"
+                );
+                let briefe = vorschlaege(&a);
+                assert_eq!(briefe.len(), 1);
+                assert_eq!(feld(&json(&briefe[0]), "auftrag"), "\"a1\"");
+                assert!(feld(&json(&briefe[0]), "bericht").starts_with("\"rep-"));
+                assert!(tagebuch(&a).contains("Teil 1 ist grün und wird veröffentlicht"));
+                let kasse = lesen(&a, "srv/pruef/strecke/ki-kasse.json");
+                assert!(kasse.contains("\"bauten\"") && kasse.contains("\"sonnet\": 1"), "das Bauen zählt je Modell: {kasse}");
+                assert_eq!(a.lauf.ki.ki.fragen()[0].0, "sonnet", "mittlerer Aufwand und erster Versuch: Sonnet");
+                let mut b = aufbau("lauf-nichts", &[(gruen, 0.1)], &rep_zustand("baut", &teil(0), 0));
+                nur_rep(&b, "1000");
+                pruefung(&b, &[(0, "alles grün")]);
+                let projekt = b.lauf.projekt("rep");
+                b.lauf.bauen(&projekt);
+                let ende = feld(&zustand(&b, "rep"), "erledigt");
+                assert!(ende.contains("\"status\": \"fertig\"") && ende.contains("\"status\": \"nichts zu ändern\"") && ende.contains("\"aktuell\": 1"), "{ende}");
+                assert!(vorschlaege(&b).is_empty(), "Gegenprobe: ohne Änderung kein Vorschlag");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+                fs::remove_dir_all(&b.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn geplanter_neustart_pausiert_den_auftrag_ohne_ki() {
+                let mut a = aufbau("lauf-neustart", &[], &rep_zustand("baut", &teil(0), 0));
+                nur_rep(&a, "1000");
+                let projekt = a.lauf.projekt("rep");
+                fs::create_dir_all(a.wurzel.join("run/systemd/shutdown")).expect("Ordner");
+                fs::write(a.wurzel.join("run/systemd/shutdown/scheduled"), format!("USEC={}\nWALL_MESSAGE=x\n", ((JETZT + 600.0) * 1e6) as i64)).expect("geplant");
+                a.lauf.bauen(&projekt);
+                let auftrag_text = feld(&zustand(&a, "rep"), "auftrag");
+                assert!(auftrag_text.contains("\"status\": \"pausiert\"") && auftrag_text.contains("Der Server startet um "), "{auftrag_text}");
+                assert!(a.lauf.ki.ki.fragen().is_empty());
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn zweiter_lauf_bei_gehaltener_sperre_endet_mit_null_und_tut_nichts() {
+                let mut a = aufbau("lauf-sperre", &[], "{}");
+                nur_rep(&a, "1000");
+                pruefung(&a, &[(0, "grün"), (0, "grün")]);
+                let gehalten = fs::OpenOptions::new().write(true).create(true).truncate(true).open(a.wurzel.join("srv/pruef/strecke/lauf.lock")).expect("Sperrdatei");
+                gehalten.lock().expect("halten");
+                assert_eq!(a.lauf.durchlauf(), 0);
+                assert_eq!(a.lauf.nacharbeiten(), 0);
+                assert_eq!(pruefungen(&a), 0);
+                assert_eq!(lesen(&a, "srv/pruef/strecke/zustand.json"), "{}");
+                drop(gehalten);
+                assert_eq!(a.lauf.durchlauf(), 0);
+                assert_eq!(pruefungen(&a), 1, "Gegenprobe: ohne gehaltene Sperre läuft die Prüfung");
+                assert_eq!(feld(&zustand(&a, "rep"), "code"), "0");
+                assert_eq!(a.lauf.nacharbeiten(), 0);
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn takt_von_110_minuten_je_projekt_und_wunsch_erzwingt_die_pruefung() {
+                for (alter, laeuft) in [(100.0, false), (6_600.0, false), (6_601.0, true), (86_400.0, true)] {
+                    let zustand_text = format!("{{\"rep\": {{\"beginn\": {}, \"code\": 0}}}}", JETZT - alter);
+                    let mut a = aufbau("lauf-takt", &[], &zustand_text);
+                    nur_rep(&a, "1000");
+                    einwerfen(&a, 1, "{\"art\": \"bauen\", \"projekt\": \"fremd\", \"text\": \"zu kurz\"}");
+                    assert_eq!(a.lauf.pruefen(), 0);
+                    assert_eq!(pruefungen(&a) == 1, laeuft, "Alter {alter} s");
+                    fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+                }
+                let mut a = aufbau("lauf-takt-wunsch", &[], &format!("{{\"rep\": {{\"beginn\": {}, \"code\": 0}}}}", JETZT - 10.0));
+                nur_rep(&a, "1000");
+                einwerfen(&a, 1, "{\"art\": \"pruefen\", \"projekt\": \"rep\"}");
+                assert_eq!(a.lauf.pruefen(), 0);
+                assert_eq!(pruefungen(&a), 1, "ein Prüfwunsch ignoriert den Takt");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn nacharbeit_schickt_nachlauf_oder_frage_und_merkt_die_runde() {
+                let stand = "{\"rep\": {\"status\": \"nacharbeit\", \"runde\": 2, \"zweig\": \"werft/x\", \"version\": \"0.2.0\", \"titel\": \"T\", \"bericht\": \"rep-alt\", \"ablehnungen\": [{\"grund\": \"zu groß\"}]}}";
+                let mut a = aufbau("lauf-nach", &[("Gemacht.\nERGEBNIS: GRÜN", 0.2), ("Punkte:\n- Neu.", 0.0), ("Meldung", 0.0)], "{}");
+                nur_rep(&a, "1000");
+                fs::write(a.wurzel.join("srv/auftrag/stand.json"), stand).expect("Stand");
+                a.git.setzen(&["diff", "--cached", "--binary", "HEAD"], "diff --git a/x b/x\n+neu\n");
+                pruefung(&a, &[(0, "alles grün")]);
+                assert_eq!(a.lauf.nacharbeiten(), 0);
+                let briefe = vorschlaege(&a);
+                assert_eq!(briefe.len(), 1);
+                let brief = json(&briefe[0]);
+                assert_eq!((feld(&brief, "art").as_str(), feld(&brief, "runde").as_str()), ("\"nacharbeit\"", "2"));
+                assert_eq!(feld(&zustand(&a, "rep"), "nacharbeit_runde"), "2");
+                let fragen = a.lauf.ki.ki.fragen().len();
+                assert_eq!(a.lauf.nacharbeiten(), 0);
+                assert_eq!(a.lauf.ki.ki.fragen().len(), fragen, "dieselbe Runde wird nicht noch einmal bearbeitet");
+                assert_eq!(vorschlaege(&a).len(), 1);
+                let mut b = aufbau("lauf-nach-frage", &[("Nicht geschafft.\nERGEBNIS: ROT", 0.2)], "{}");
+                nur_rep(&b, "1000");
+                fs::write(b.wurzel.join("srv/auftrag/stand.json"), stand).expect("Stand");
+                assert_eq!(b.lauf.nacharbeiten(), 0);
+                let brief = json(&vorschlaege(&b)[0]);
+                assert_eq!(
+                    (feld(&brief, "art").as_str(), feld(&brief, "grund").as_str()),
+                    ("\"frage\"", "\"Die KI ist nach deiner Ablehnung nicht weitergekommen.\""),
+                    "Gegenprobe: rot fragt den Nutzer"
+                );
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+                fs::remove_dir_all(&b.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn spur_und_rote_wie_python_re() {
+                let text = "  - foo.bar: rot\nbaz: rot\nx: rotten\n- 7y: rot extra\ntest a::b ... FAILED\ntest c d ... FAILED\nkaputt: rot";
+                assert_eq!(Probe::rote(text), ["7y", "a::b", "baz", "foo.bar", "kaputt"]);
+                assert_eq!(Probe::spur("a: rot\nb: rot"), Probe::spur("b: rot 12\n a: rot\nzeit 5"), "nur die roten Namen zählen");
+                assert!(Probe::spur("a: rot") != Probe::spur("b: rot"));
+                assert_eq!(Probe::spur("Fehler 12 bei 7"), Probe::spur("Fehler 99 bei 1"), "ohne rote Namen zählen die letzten 500 Zeichen ohne Ziffern");
+                assert!(Probe::spur("Fehler 12") != Probe::spur("Anderer Fehler 12"));
+                assert_eq!(Probe::spur("x").len(), 16);
+            }
+
+            #[test]
+            fn eigenschaft_spur_ignoriert_ziffern_und_panikiert_nie() {
+                let zeichen: Vec<char> = "ab :-.rot\n0123456789äß\t".chars().collect();
+                let mut dice = crate::Dice::new(0x5EED_6002);
+                for _ in 0..crate::Dice::rounds(5_000) {
+                    let laenge = usize::try_from(dice.zahl() % 40).unwrap_or(0);
+                    let text: String = (0..laenge).map(|_| zeichen[usize::try_from(dice.zahl() % zeichen.len() as u64).unwrap_or(0)]).collect();
+                    let spur = Probe::spur(&text);
+                    assert_eq!(spur.len(), 16, "{text:?}");
+                    let ziffernlos: String = text.chars().filter(|zeichen| !zeichen.is_ascii_digit()).collect();
+                    if Probe::rote(&text).is_empty() && Probe::rote(&ziffernlos).is_empty() {
+                        assert_eq!(spur, Probe::spur(&ziffernlos), "{text:?}");
+                    }
+                    let mut rote = Probe::rote(&text);
+                    let sortiert = rote.clone();
+                    rote.sort();
+                    rote.dedup();
+                    assert_eq!(rote, sortiert, "{text:?}");
+                }
+            }
+
+            #[test]
+            fn befehle_im_register_mit_aufrufhilfe() {
+                assert!(Werft.broken().is_empty());
+                assert!(Werft::suchen("lauf").is_some() && Werft::suchen("nacharbeit").is_some());
+                assert_eq!(Werft::ausfuehren(&["lauf".into(), "x".into()], &mut Vec::new()).expect("Befehl"), Err(LaufBefehl::LAUF.to_string()));
+                assert_eq!(Werft::ausfuehren(&["nacharbeit".into(), "x".into()], &mut Vec::new()).expect("Befehl"), Err(LaufBefehl::NACHARBEIT.to_string()));
             }
         }
     }

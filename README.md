@@ -104,6 +104,15 @@ werft installieren --pruefen   # nur prüfen, ändert nichts; Rückgabe 1, wenn 
 
 `werft aktualisieren` nimmt nur den neuesten Brief, räumt ältere weg und löscht Pakete, die älter als ein Tag sind. Das Paket wird geprüft ausgepackt: Pfade außerhalb des Ziels, Verweise und kaputte Köpfe werden abgewiesen. Die neue Fassung startet probeweise auf Port 8443 als Benutzer `seite`; erst wenn `/api/status`, `/`, `/app.js` und `/styles.css` antworten, wird `/opt/strecke` umgeschaltet. Läuft die neue Fassung danach nicht, kommt die alte zurück. Stand, Tagebuch und Rückmeldung gehen an dieselben Dateien wie bei Python. `werft installieren` geht dieselben zwölf Schritte wie `strecke.py installieren`; Adresse, Netze, gesperrte Ordner, Startpaket und die Versionen von Node (`node`) und pnpm (`pnpm`) kommen aus `/etc/werft/einstellungen.json`.
 
+Den Lauf mit KI bedient man wie bei der Python-Werft (als Benutzer `pruef`):
+
+```sh
+werft lauf                     # Briefe, Prüfung, Reparatur, Planen und Bauen aller Projekte
+werft nacharbeit               # Nacharbeit nach abgelehnten Vorschlägen
+```
+
+`werft lauf` arbeitet unter der Sperre `/srv/pruef/strecke/lauf.lock`. Hält schon ein anderer Lauf die Sperre, endet der Befehl sofort mit 0. Jedes Projekt wird höchstens alle 110 Minuten geprüft, ein Prüfwunsch ignoriert den Takt. Eine rote Prüfung ruft die KI-Hilfe einmal je neuer Fehlerspur; die Reparatur geht als Vorschlag an die Freigabe. Aufträge werden geplant und Teil für Teil gebaut: kein Teil wird übersprungen, jeder neue Versuch macht beim gesicherten Stand des vorigen weiter, und nach je 10 Versuchen geht eine Eilmeldung raus. Eine Grenze setzt nur das Budget, es gibt keine Tagesgrenze für Reparaturen und Bauversuche. Das Modell des Bauens wählt die Leiter Haiku, Sonnet, Opus und Fable nach Aufwand und Versuch; Fable baut höchstens bei 5 % der Bauten. Ein geplanter Neustart des Servers pausiert den Auftrag, ein Signal beim Beenden pausiert ihn sauber. `werft nacharbeit` bearbeitet nur die Nacharbeit und endet ebenfalls mit 0, wenn schon ein Lauf aktiv ist. Beide Befehle protokollieren jede Aktion mit Ort, Dauer, Kosten und Ergebnis, nie einen Schlüssel.
+
 ## Für alle
 
 Eine neue Alternative, um KI-Projekte in Hülle und Fülle zu erstellen.
