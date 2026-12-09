@@ -71,6 +71,15 @@ werft startpaket
 
 Kopiert wird alles außer `target`, `node_modules`, `.venv`, `__pycache__`, `.DS_Store`, `.git`, `*.db` und `*.sqlite*` nach `/srv/pruef/claude` (Ordner und Skripte 0755, sonst 0644). Der Ordner wird als Ganzes ausgetauscht. Danach stehen der Tower-Vorspann in `/srv/pruef/.claude/CLAUDE.md` und die Riegel in `/srv/pruef/.claude/settings.json`. Der Rückgabewert ist 0 bei Erfolg und 2, wenn die Quelle kein Startpaket ist oder der Befehl nicht als root läuft.
 
+Die Vorschau der Projekte bedient man wie bei der Python-Werft:
+
+```sh
+werft vorschau                 # als root: Briefe aus /srv/auftrag/vorschau abarbeiten
+werft zeigen <Projekt>         # startet die Vorschau eines Projekts (ruft die systemd-Einheit auf)
+```
+
+`werft vorschau` schreibt zuerst die Einheit `/etc/systemd/system/werft-vorschau@.service` (nur bei Änderung, mit allen Schutzzeilen und den gesperrten Ordnern aus `gesperrt` der Einstellungen). Danach liest es jeden Brief und löscht ihn; je Projekt zählt nur der neueste. Ein Brief mit `"art": "entfernen"` hält die Vorschau an und räumt Code, Daten und Stand weg. Sonst holt die Werft das Projekt von GitHub, baut es als Benutzer `vorschau` mit Zeitgrenze, startet es auf einem Port von 9001 bis 9020 und wartet bis zu 90 Sekunden auf eine Antwort. Antwortet die neue Fassung nicht, läuft die alte weiter. Der Stand steht in `/srv/vorschau/werft/stand.json` (Recht 0644), genau wie bei der Python-Werft. `werft zeigen` gibt 2 zurück, wenn für das Projekt keine Vorschau eingerichtet ist.
+
 ## Für alle
 
 Eine neue Alternative, um KI-Projekte in Hülle und Fülle zu erstellen.

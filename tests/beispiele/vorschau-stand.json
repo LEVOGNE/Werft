@@ -1,0 +1,17 @@
+{
+ "demo": {
+  "port": 9001,
+  "zustand": "läuft",
+  "meldung": "",
+  "zeit": 1796807790.125,
+  "art": "rust",
+  "programm": "demo-server",
+  "sha": "abc1234"
+ },
+ "seite": {
+  "port": 9002,
+  "zustand": "fehler",
+  "meldung": "Die neue Fassung antwortet nicht, die alte läuft weiter \"x\"",
+  "zeit": 1796807800.0
+ }
+}

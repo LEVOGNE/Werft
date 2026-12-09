@@ -1702,14 +1702,12 @@ impl Einstellungen {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct TomlLeser {
     zeichen: Vec<char>,
     stelle: usize,
     tiefe: usize,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl TomlLeser {
     const TIEFE: usize = 100;
 
@@ -2259,6 +2257,25 @@ impl Befehl {
         text.chars().skip(zahl.saturating_sub(Self::MELDUNG)).collect()
     }
 
+    fn ersetzen(&self) -> Fehlschlag {
+        use std::os::unix::process::CommandExt as _;
+        let gebrochen = self.broken();
+        let start = |grund: String| Fehlschlag::Start { kopf: self.kopf(), grund };
+        let Some((programm, argumente)) = self.argumente.split_first().filter(|_| gebrochen.is_empty()) else { return start(gebrochen.join("; ")) };
+        let mut aufruf = std::process::Command::new(programm);
+        aufruf.args(argumente);
+        if let Some(ordner) = &self.ordner {
+            aufruf.current_dir(ordner);
+        }
+        if let Some(umgebung) = &self.umgebung {
+            aufruf.env_clear().envs(umgebung.iter().map(|(name, wert)| (name, wert)));
+        }
+        Self::log(&self.kopf(), &[("wo", &self.wo()), ("ergebnis", "Prozess wird ersetzt")]);
+        let fehlschlag = start(aufruf.exec().to_string());
+        Self::log(&self.kopf(), &[("wo", &self.wo()), ("ergebnis", &fehlschlag.to_string())]);
+        fehlschlag
+    }
+
     fn ausfuehren(&self, prozess: &impl Prozess) -> Result<String, Fehlschlag> {
         let ausgabe = self.roh(prozess)?;
         if ausgabe.code != 0 {
@@ -2498,7 +2515,10 @@ impl Part for Gesuch {
     const NAME: &'static str = "Gesuch";
     const RULES: &'static [Rule<Self>] = &[
         Rule { text: "Die Methode ist ein HTTP-Wort in Großbuchstaben", holds: |gesuch| !gesuch.methode.is_empty() && gesuch.methode.bytes().all(|zeichen| zeichen.is_ascii_uppercase()) },
-        Rule { text: "Die Adresse beginnt mit https://", holds: |gesuch| gesuch.adresse.starts_with("https://") && gesuch.adresse.len() > "https://".len() },
+        Rule {
+            text: "Die Adresse beginnt mit https:// oder zielt mit http:// auf einen Port dieses Rechners",
+            holds: |gesuch| (gesuch.adresse.starts_with("https://") && gesuch.adresse.len() > "https://".len()) || Gesuch::lokal(&gesuch.adresse),
+        },
         Rule { text: "Die Zeitgrenze ist größer als null", holds: |gesuch| !gesuch.zeit.is_zero() },
     ];
 }
@@ -2507,6 +2527,15 @@ impl Foundation for Gesuch {}
 
 #[cfg_attr(not(test), expect(dead_code))]
 impl Gesuch {
+    const LOKAL: &'static str = "http://127.0.0.1:";
+    const PORTSTELLEN: usize = 5;
+
+    fn lokal(adresse: &str) -> bool {
+        let Some(rest) = adresse.strip_prefix(Self::LOKAL) else { return false };
+        let port = rest.split_once('/').map_or(rest, |(port, _)| port);
+        (1..=Self::PORTSTELLEN).contains(&port.len()) && port.bytes().all(|zeichen| zeichen.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port > 0)
+    }
+
     fn neu(methode: &str, adresse: impl Into<String>, zeit: Duration) -> Self {
         Self { methode: methode.to_string(), adresse: adresse.into(), kopf: Vec::new(), inhalt: None, zeit }
     }
@@ -5639,6 +5668,514 @@ impl<P: Prozess> Tower<P> {
     }
 }
 
+struct Vorschaubrief {
+    root: bool,
+    bekannt: bool,
+    repo: bool,
+    selbst: bool,
+}
+
+impl Part for Vorschaubrief {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Vorschaubrief";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Das Einspielen läuft als root", holds: |brief| brief.root },
+        Rule { text: "Der Brief nennt ein Projekt mit GitHub-Repo", holds: |brief| brief.bekannt && brief.repo && !brief.selbst },
+    ];
+}
+
+impl Domain for Vorschaubrief {}
+
+impl Vorschaubrief {
+    fn aus(projekt: &Projekt, root: bool) -> Self {
+        Self { root, bekannt: projekt.bekannt, repo: projekt.repo().is_some(), selbst: projekt.selbst() }
+    }
+}
+
+struct Vorschau<P: Prozess = Prozesse, A: Anfrage = Https> {
+    wurzel: PathBuf,
+    aufruf: String,
+    gesperrt: Vec<String>,
+    tagebuch: Option<Tagebuch>,
+    prozess: P,
+    anfrage: A,
+    uhr: fn() -> f64,
+    root: fn() -> bool,
+    warten: Duration,
+    nochmal: Duration,
+    takt: Duration,
+}
+
+impl<P: Prozess, A: Anfrage> Part for Vorschau<P, A> {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Vorschau";
+}
+
+impl<P: Prozess, A: Anfrage> Domain for Vorschau<P, A> {}
+
+impl Vorschau {
+    fn neu() -> Self {
+        let programm = env::current_exe().unwrap_or_else(|_| Path::new(Ort::PROGRAMM).join("werft"));
+        let tagebuch = Ort::umgebung().ok().map(|ort| Tagebuch::fuer(&ort));
+        Self::mit(PathBuf::from("/"), &Einstellungen::laden(), programm.to_string_lossy().into_owned(), tagebuch, Prozesse, Https)
+    }
+}
+
+impl<P: Prozess, A: Anfrage> Vorschau<P, A> {
+    const PORTE: std::ops::RangeInclusive<u16> = 9001..=9020;
+    const BENUTZER: &'static str = "vorschau";
+    const CODE: &'static str = "/srv/vorschau/projekte";
+    const DATEN: &'static str = "/srv/vorschau/daten";
+    const EINHEIT: &'static str = "/etc/systemd/system/werft-vorschau@.service";
+    const WARTEN: Duration = Duration::from_secs(90);
+    const TAKT: Duration = Duration::from_secs(1);
+    const VERSUCH: Duration = Duration::from_secs(5);
+    const NOCHMAL: Duration = Duration::from_secs(3);
+    const BAUZEIT: Duration = Duration::from_secs(1800);
+    const KLONZEIT: Duration = Duration::from_secs(600);
+    const KURZ: Duration = Duration::from_secs(60);
+    const DIENSTZEIT: Duration = Duration::from_secs(120);
+    const MELDUNG: usize = 800;
+    const VERMERK: usize = 600;
+    const STANDRECHT: u32 = 0o644;
+    const ORDNERRECHT: u32 = 0o755;
+    const UMGEBUNG: &'static [(&'static str, &'static str)] =
+        &[("HOME", "/srv/vorschau"), ("LANG", "C.UTF-8"), ("TMPDIR", "/tmp"), ("PATH", "/srv/vorschau/.cargo/bin:/srv/vorschau/.local/bin:/usr/local/bin:/usr/bin:/bin")];
+    const SCHUTZ_VORN: &'static [&'static str] = &[
+        "NoNewPrivileges=yes",
+        "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "RestrictSUIDSGID=yes",
+        "LockPersonality=yes",
+    ];
+    const SCHUTZ_HINTEN: &'static [&'static str] = &["MemoryMax=8G", "TasksMax=1024", "CPUQuota=800%"];
+    const UNZUGAENGLICH: &'static [&'static str] = &[Ort::PRUEF, Ort::FREIGABEHEIM, Ort::SEITENHEIM, Ort::AUFTRAG];
+    const STATISCH: &'static str = "python3";
+
+    fn mit(wurzel: PathBuf, einstellungen: &Einstellungen, aufruf: String, tagebuch: Option<Tagebuch>, prozess: P, anfrage: A) -> Self {
+        let gesperrt = match einstellungen.wert("gesperrt") {
+            Some(JsonWert::Liste(pfade)) => pfade.iter().map(|pfad| Projektliste::wort(Some(pfad))).collect(),
+            _ => Vec::new(),
+        };
+        Self { wurzel, aufruf, gesperrt, tagebuch, prozess, anfrage, uhr: Uhr::jetzt, root: Startpaket::als_root, warten: Self::WARTEN, nochmal: Self::NOCHMAL, takt: Self::TAKT }
+    }
+
+    fn ort(&self, fest: &str) -> PathBuf {
+        self.wurzel.join(fest.trim_start_matches('/'))
+    }
+
+    fn dienstname(kennung: &str) -> String {
+        format!("werft-vorschau@{kennung}.service")
+    }
+
+    fn dauer(beginn: Instant) -> String {
+        format!("{:.1} s", beginn.elapsed().as_secs_f64())
+    }
+
+    fn schutz(&self) -> Vec<String> {
+        let mut schutz: Vec<String> = Self::SCHUTZ_VORN.iter().map(|zeile| (*zeile).to_string()).collect();
+        schutz.push(format!("ReadWritePaths={}", Ort::VORSCHAU));
+        let gesperrt: Vec<String> = self.gesperrt.iter().map(|pfad| format!("-{pfad}")).collect();
+        schutz.push(format!("InaccessiblePaths={} {}", Self::UNZUGAENGLICH.join(" "), gesperrt.join(" ")));
+        schutz.push(format!("ReadOnlyPaths={}", Path::new(Ort::VORSCHAUSTAND).parent().unwrap_or(Path::new(Ort::VORSCHAU)).display()));
+        schutz.extend(Self::SCHUTZ_HINTEN.iter().map(|zeile| (*zeile).to_string()));
+        schutz
+    }
+
+    fn einheit(&self) -> String {
+        let mut zeilen: Vec<String> = ["[Unit]", "Description=Werft: Vorschau von %i", "After=network-online.target", "", "[Service]"].into_iter().map(str::to_string).collect();
+        zeilen.push(format!("User={}", Self::BENUTZER));
+        zeilen.push(format!("Group={}", Self::BENUTZER));
+        zeilen.extend(Self::UMGEBUNG.iter().map(|(name, wert)| format!("Environment={name}={wert}")));
+        zeilen.push(format!("ExecStart={} zeigen %i", self.aufruf));
+        zeilen.extend(["Restart=on-failure", "RestartSec=5"].into_iter().map(str::to_string));
+        zeilen.extend(self.schutz());
+        zeilen.extend(["", "[Install]", "WantedBy=multi-user.target", ""].into_iter().map(str::to_string));
+        zeilen.join("\n")
+    }
+
+    fn stand(&self) -> Vec<(String, JsonWert)> {
+        JsonLeser::datei_tafel::<Self>(&self.ort(Ort::VORSCHAUSTAND)).unwrap_or_default()
+    }
+
+    fn eintrag(&self, kennung: &str) -> Option<JsonWert> {
+        self.stand().into_iter().find(|(name, _)| name == kennung).map(|(_, eintrag)| eintrag).filter(|eintrag| matches!(eintrag, JsonWert::Tafel(_)))
+    }
+
+    fn ablegen(&self, stand: Vec<(String, JsonWert)>) -> io::Result<()> {
+        let datei = self.ort(Ort::VORSCHAUSTAND);
+        if let Some(eltern) = datei.parent() {
+            match std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), Self::ORDNERRECHT).create(eltern) {
+                Err(fehler) if fehler.kind() != io::ErrorKind::AlreadyExists => return Err(fehler),
+                _ => {}
+            }
+        }
+        JsonSchreiber::DATEI.ablegen_mit(&datei, &JsonWert::Tafel(stand), Some(Self::STANDRECHT))
+    }
+
+    fn merken(&self, kennung: &str, felder: Vec<(&str, JsonWert)>) -> io::Result<()> {
+        let mut stand = self.stand();
+        let mut eintrag = match stand.iter().find(|(name, _)| name == kennung) {
+            Some((_, JsonWert::Tafel(paare))) => JsonWert::Tafel(paare.clone()),
+            _ => JsonWert::Tafel(Vec::new()),
+        };
+        for (name, wert) in felder {
+            eintrag.setzen(name, wert);
+        }
+        eintrag.setzen("zeit", JsonWert::Komma((self.uhr)()));
+        match stand.iter_mut().find(|(name, _)| name == kennung) {
+            Some(paar) => paar.1 = eintrag,
+            None => stand.push((kennung.to_string(), eintrag)),
+        }
+        self.ablegen(stand)
+    }
+
+    fn vergessen(&self, kennung: &str) -> io::Result<()> {
+        let mut stand = self.stand();
+        stand.retain(|(name, _)| name != kennung);
+        self.ablegen(stand)
+    }
+
+    fn portwert(wert: Option<&JsonWert>) -> Option<u16> {
+        match wert {
+            Some(JsonWert::Ganz(ziffern)) => ziffern.parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn belegt(wert: Option<&JsonWert>) -> Option<f64> {
+        match wert {
+            Some(JsonWert::Ganz(ziffern)) => ziffern.parse().ok(),
+            Some(JsonWert::Komma(zahl)) => Some(*zahl),
+            _ => None,
+        }
+    }
+
+    fn port(&self, kennung: &str) -> Result<u16, String> {
+        let stand = self.stand();
+        let eigener = stand.iter().find(|(name, _)| name == kennung).and_then(|(_, eintrag)| Self::portwert(eintrag.feld("port")));
+        if let Some(port) = eigener.filter(|port| Self::PORTE.contains(port)) {
+            return Ok(port);
+        }
+        let belegt: Vec<f64> = stand.iter().filter_map(|(_, eintrag)| Self::belegt(eintrag.feld("port"))).collect();
+        Self::PORTE.clone().find(|port| !belegt.contains(&f64::from(*port))).ok_or_else(|| format!("Alle {} Vorschau-Ports sind belegt", Self::PORTE.len()))
+    }
+
+    fn art(ordner: &Path) -> Option<&'static str> {
+        if ordner.join("Cargo.toml").is_file() && ordner.join("src").join("main.rs").is_file() {
+            return Some("rust");
+        }
+        if ordner.join("pyproject.toml").is_file() && ordner.join("main.py").is_file() {
+            return Some("python");
+        }
+        if ordner.join("static").join("index.html").is_file() || ordner.join("index.html").is_file() {
+            return Some("statisch");
+        }
+        None
+    }
+
+    fn programm(ordner: &Path) -> Result<String, String> {
+        let fehlt = || "Cargo.toml nennt kein Paket, das sich starten lässt".to_string();
+        let text = fs::read_to_string(ordner.join("Cargo.toml")).map_err(|_| fehlt())?;
+        let manifest = TomlLeser::lesen(&text).map_err(|_| fehlt())?;
+        manifest.feld("package").and_then(|paket| paket.feld("name")).map(|name| Projektliste::wort(Some(name))).ok_or_else(fehlt)
+    }
+
+    fn finden(programm: &str) -> String {
+        if programm.contains('/') {
+            return programm.to_string();
+        }
+        let pfad = Self::UMGEBUNG.iter().find(|(name, _)| *name == "PATH").map_or("", |(_, wert)| *wert);
+        pfad.split(':')
+            .map(|ordner| Path::new(if ordner.is_empty() { "." } else { ordner }).join(programm))
+            .find(|kandidat| fs::metadata(kandidat).is_ok_and(|art| art.is_file() && art.permissions().mode() & 0o111 != 0))
+            .map_or_else(|| programm.to_string(), |kandidat| kandidat.to_string_lossy().into_owned())
+    }
+
+    fn ende(text: &str, laenge: usize) -> String {
+        let text = text.trim_matches(Projektliste::leer);
+        let zahl = text.chars().count();
+        text.chars().skip(zahl.saturating_sub(laenge)).collect()
+    }
+
+    fn als(&self, befehl: &[OsString], ordner: &Path, zeit: Duration) -> Result<String, String> {
+        let kopf = befehl.iter().take(3).map(|teil| teil.to_string_lossy()).collect::<Vec<_>>().join(" ");
+        let (programm, rest) = befehl.split_first().ok_or_else(|| "Kein Befehl zum Ausführen".to_string())?;
+        let mut argumente: Vec<OsString> = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect"].into_iter().map(OsString::from).collect();
+        argumente.push(format!("--uid={}", Self::BENUTZER).into());
+        argumente.push(format!("--gid={}", Self::BENUTZER).into());
+        let mut arbeitsordner = OsString::from("--working-directory=");
+        arbeitsordner.push(ordner);
+        argumente.push(arbeitsordner);
+        argumente.extend(self.schutz().into_iter().map(|zeile| OsString::from(format!("--property={zeile}"))));
+        argumente.extend(Self::UMGEBUNG.iter().map(|(name, wert)| OsString::from(format!("--setenv={name}={wert}"))));
+        argumente.push(Self::finden(&programm.to_string_lossy()).into());
+        argumente.extend(rest.iter().cloned());
+        let ausgabe = Befehl::neu(argumente).mit_zeit(zeit).roh(&self.prozess).map_err(|fehlschlag| fehlschlag.to_string())?;
+        if ausgabe.code != 0 {
+            let meldung = if ausgabe.fehler.is_empty() { &ausgabe.aus } else { &ausgabe.fehler };
+            return Err(format!("{kopf} scheiterte: {}", Self::ende(meldung, Self::MELDUNG)));
+        }
+        Ok(ausgabe.aus.trim_matches(Projektliste::leer).to_string())
+    }
+
+    fn worte(teile: &[&str]) -> Vec<OsString> {
+        teile.iter().map(OsString::from).collect()
+    }
+
+    fn bauen(&self, art: &str, ordner: &Path) -> Result<(), String> {
+        match art {
+            "rust" => {
+                self.als(&Self::worte(&["cargo", "build", "--release", "--quiet"]), ordner, Self::BAUZEIT)?;
+                if !ordner.join("target").join("release").join(Self::programm(ordner)?).is_file() {
+                    return Err("Nach dem Bauen fehlt das Programm".into());
+                }
+            }
+            "python" => {
+                let mut befehl = Self::worte(&["uv", "sync", "--quiet"]);
+                if ordner.join("uv.lock").is_file() {
+                    befehl.push("--frozen".into());
+                }
+                self.als(&befehl, ordner, Self::BAUZEIT)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn antwortet(&self, port: u16, warten: Duration) -> bool {
+        let ende = Instant::now() + warten;
+        let gesuch = Gesuch::neu("GET", format!("http://127.0.0.1:{port}/"), Self::VERSUCH);
+        while Instant::now() < ende {
+            if gesuch.schicken(&self.anfrage).is_ok() {
+                return true;
+            }
+            std::thread::sleep(self.takt.min(ende.saturating_duration_since(Instant::now())));
+        }
+        false
+    }
+
+    fn dienst(&self, argumente: &[&str]) -> Result<(), String> {
+        let mut alle = vec!["systemctl"];
+        alle.extend_from_slice(argumente);
+        Befehl::neu(alle).mit_zeit(Self::DIENSTZEIT).roh(&self.prozess).map(|_| ()).map_err(|fehlschlag| fehlschlag.to_string())
+    }
+
+    fn einrichten(&self) -> Result<(), String> {
+        let text = self.einheit();
+        let ziel = self.ort(Self::EINHEIT);
+        if ziel.is_file() && fs::read(&ziel).is_ok_and(|alt| alt == text.as_bytes()) {
+            return Ok(());
+        }
+        let zwischen = ziel.with_file_name(".werft-vorschau@.service.neu");
+        let schreiben = || -> io::Result<()> {
+            fs::write(&zwischen, &text)?;
+            fs::set_permissions(&zwischen, fs::Permissions::from_mode(Self::STANDRECHT))?;
+            fs::rename(&zwischen, &ziel)
+        };
+        schreiben().map_err(|fehler| format!("{} ließ sich nicht schreiben: {fehler}", ziel.display()))?;
+        Self::log("einheit", &[("wo", &ziel.to_string_lossy()), ("ergebnis", "neu geschrieben")]);
+        self.dienst(&["daemon-reload"])
+    }
+
+    fn melden(&self, text: &str, kennung: &str) {
+        Self::log("meldung", &[("wo", kennung), ("ergebnis", text)]);
+        let Some(tagebuch) = &self.tagebuch else { return };
+        if let Err(fehler) = tagebuch.schreiben("vorschau", text, kennung) {
+            Self::log("tagebuch", &[("wo", kennung), ("ergebnis", &format!("nicht geschrieben: {fehler}"))]);
+        }
+    }
+
+    fn alle(&self) -> i32 {
+        let beginn = Instant::now();
+        if let Err(fehler) = self.einrichten() {
+            Self::log("alle", &[("wo", Self::EINHEIT), ("dauer", &Self::dauer(beginn)), ("ergebnis", &fehler)]);
+            return 1;
+        }
+        let kasten = self.ort(Ort::VORSCHAUBRIEFE);
+        let briefe = match Briefkasten::neu(&kasten).briefe() {
+            Ok(briefe) => briefe,
+            Err(fehler) => {
+                Self::log("alle", &[("wo", &kasten.to_string_lossy()), ("dauer", &Self::dauer(beginn)), ("ergebnis", &format!("Briefkasten nicht lesbar: {fehler}"))]);
+                return 1;
+            }
+        };
+        let mut neueste: Vec<(String, JsonWert)> = Vec::new();
+        for brief in &briefe {
+            if let Err(fehler) = fs::remove_file(&brief.pfad).or_else(|fehler| if fehler.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(fehler) }) {
+                Self::log("brief", &[("wo", &brief.pfad.to_string_lossy()), ("ergebnis", &format!("bleibt liegen: {fehler}"))]);
+            }
+            let Ok(paare) = &brief.inhalt else {
+                Self::log("brief", &[("wo", &brief.pfad.to_string_lossy()), ("ergebnis", "unlesbar, verworfen")]);
+                continue;
+            };
+            let daten = JsonWert::Tafel(paare.clone());
+            let kennung = Projektliste::wort(daten.feld("projekt"));
+            if !Projektliste::kennung_passt(&kennung) {
+                Self::log("brief", &[("wo", &brief.pfad.to_string_lossy()), ("ergebnis", "ohne gültige Kennung, verworfen")]);
+                continue;
+            }
+            match neueste.iter_mut().find(|(bekannt, _)| *bekannt == kennung) {
+                Some(paar) => paar.1 = daten,
+                None => neueste.push((kennung, daten)),
+            }
+        }
+        let liste = Projektliste::oeffnen(&self.ort(Ort::PROJEKTLISTE));
+        let programm = env::current_exe().unwrap_or_else(|_| Path::new(Ort::PROGRAMM).join("werft"));
+        for (kennung, brief) in &neueste {
+            if matches!(brief.feld("art"), Some(JsonWert::Text(art)) if art == "entfernen") {
+                if let Err(fehler) = self.entfernen(kennung) {
+                    Self::log("entfernen", &[("wo", kennung), ("ergebnis", &fehler)]);
+                }
+                continue;
+            }
+            let projekt = Projekt::aus(&liste, kennung, &self.ort(Ort::PROJEKTE), &self.ort(Ort::REGELN), programm.clone());
+            let fehlt = Vorschaubrief::aus(&projekt, (self.root)()).broken();
+            if !fehlt.is_empty() {
+                Self::log("abgelehnt", &[("wo", kennung), ("ergebnis", &format!("Vorschau {kennung} abgelehnt: {}", fehlt.join(", ")))]);
+                continue;
+            }
+            self.einspielen(&projekt);
+        }
+        Self::log("alle", &[("wo", &kasten.to_string_lossy()), ("dauer", &Self::dauer(beginn)), ("ergebnis", &format!("{} Briefe, {} Projekte", briefe.len(), neueste.len()))]);
+        0
+    }
+
+    fn einspielen(&self, projekt: &Projekt) {
+        let beginn = Instant::now();
+        let kennung = projekt.kennung.as_str();
+        let code = self.ort(Self::CODE);
+        let neu = code.join(format!("{kennung}.neu"));
+        let ergebnis = self.erneuern(projekt);
+        let bericht = match &ergebnis {
+            Ok(text) => text.clone(),
+            Err(fehler) => {
+                let _ = fs::remove_dir_all(&neu);
+                let port = self.eintrag(kennung).and_then(|eintrag| Self::portwert(eintrag.feld("port"))).filter(|port| *port > 0);
+                let bereit = port.is_some_and(|port| self.antwortet(port, self.nochmal));
+                let meldung: String = fehler.chars().take(Self::VERMERK).collect();
+                let zustand = if bereit { "läuft" } else { "fehler" };
+                if let Err(grund) = self.merken(kennung, vec![("zustand", JsonWert::Text(zustand.into())), ("meldung", JsonWert::Text(meldung))]) {
+                    Self::log("stand", &[("wo", kennung), ("ergebnis", &format!("nicht geschrieben: {grund}"))]);
+                }
+                let text = format!("{}: Vorschau nicht erneuert: {fehler}", projekt.titel());
+                self.melden(&text, kennung);
+                text
+            }
+        };
+        Self::log("einspielen", &[("wo", kennung), ("dauer", &Self::dauer(beginn)), ("ergebnis", &bericht)]);
+    }
+
+    fn erneuern(&self, projekt: &Projekt) -> Result<String, String> {
+        let kennung = projekt.kennung.as_str();
+        let repo = projekt.repo().ok_or_else(|| "Das Projekt hat kein GitHub-Repo".to_string())?;
+        let code = self.ort(Self::CODE);
+        let (ziel, neu, alt) = (code.join(kennung), code.join(format!("{kennung}.neu")), code.join(format!("{kennung}.alt")));
+        let vorher = ziel.is_dir();
+        let fehler = |fehler: io::Error| fehler.to_string();
+        let port = self.port(kennung)?;
+        self.merken(kennung, vec![("port", JsonWert::Ganz(port.to_string())), ("zustand", JsonWert::Text("baut".into())), ("meldung", JsonWert::Text(String::new()))]).map_err(fehler)?;
+        self.als(&[OsString::from("mkdir"), "-p".into(), code.clone().into(), self.ort(Self::DATEN).join(kennung).into()], &self.ort(Ort::VORSCHAU), Self::KURZ)?;
+        let _ = fs::remove_dir_all(&neu);
+        let quelle = format!("https://github.com/{repo}.git");
+        self.als(&[OsString::from("git"), "clone".into(), "--quiet".into(), "--depth".into(), "1".into(), quelle.into(), neu.clone().into()], &code, Self::KLONZEIT)?;
+        let Some(art) = Self::art(&neu) else {
+            let _ = fs::remove_dir_all(&neu);
+            let leer = JsonWert::Text(String::new());
+            self.merken(kennung, vec![("zustand", JsonWert::Text("keine".into())), ("art", leer), ("meldung", JsonWert::Text("Kein Server und keine Seite zum Zeigen.".into()))]).map_err(fehler)?;
+            return Ok("Kein Server und keine Seite zum Zeigen.".into());
+        };
+        self.bauen(art, &neu)?;
+        let sha = self.als(&[OsString::from("git"), "-C".into(), neu.clone().into(), "rev-parse".into(), "--short".into(), "HEAD".into()], &code, Self::KURZ)?;
+        let frueher = self.eintrag(kennung).unwrap_or(JsonWert::Tafel(Vec::new()));
+        let _ = fs::remove_dir_all(&alt);
+        if vorher {
+            fs::rename(&ziel, &alt).map_err(fehler)?;
+        }
+        fs::rename(&neu, &ziel).map_err(fehler)?;
+        let programm = if art == "rust" { Self::programm(&ziel)? } else { String::new() };
+        self.merken(kennung, vec![("art", JsonWert::Text(art.into())), ("programm", JsonWert::Text(programm))]).map_err(fehler)?;
+        let dienst = Self::dienstname(kennung);
+        self.dienst(&["enable", "--quiet", &dienst])?;
+        self.dienst(&["restart", &dienst])?;
+        if !self.antwortet(port, self.warten) {
+            self.zurueck(kennung, &frueher, vorher)?;
+            return Err(format!("Die neue Fassung antwortet nicht{}", if vorher { ", die alte läuft weiter" } else { "" }));
+        }
+        self.merken(kennung, vec![("zustand", JsonWert::Text("läuft".into())), ("sha", JsonWert::Text(sha.clone())), ("meldung", JsonWert::Text(String::new()))]).map_err(fehler)?;
+        let text = format!("{}: Vorschau läuft auf Port {port} ({sha})", projekt.titel());
+        self.melden(&text, kennung);
+        Ok(text)
+    }
+
+    fn zurueck(&self, kennung: &str, frueher: &JsonWert, vorher: bool) -> Result<(), String> {
+        if !vorher {
+            return Ok(());
+        }
+        let code = self.ort(Self::CODE);
+        let (ziel, alt, kaputt) = (code.join(kennung), code.join(format!("{kennung}.alt")), code.join(format!("{kennung}.kaputt")));
+        let _ = fs::remove_dir_all(&kaputt);
+        fs::rename(&ziel, &kaputt).and_then(|()| fs::rename(&alt, &ziel)).map_err(|fehler| format!("Rückfall auf die alte Fassung gescheitert: {fehler}"))?;
+        let felder: Vec<(&str, JsonWert)> = ["art", "programm"].into_iter().filter_map(|name| frueher.feld(name).map(|wert| (name, wert.clone()))).collect();
+        if !felder.is_empty() {
+            self.merken(kennung, felder).map_err(|fehler| fehler.to_string())?;
+        }
+        Self::log("zurueck", &[("wo", &ziel.to_string_lossy()), ("ergebnis", "alte Fassung wieder eingesetzt")]);
+        self.dienst(&["restart", &Self::dienstname(kennung)])
+    }
+
+    fn entfernen(&self, kennung: &str) -> Result<(), String> {
+        self.dienst(&["disable", "--now", &Self::dienstname(kennung)])?;
+        let code = self.ort(Self::CODE);
+        for ordner in [code.join(kennung), code.join(format!("{kennung}.neu")), code.join(format!("{kennung}.alt")), code.join(format!("{kennung}.kaputt")), self.ort(Self::DATEN).join(kennung)] {
+            let _ = fs::remove_dir_all(ordner);
+        }
+        self.vergessen(kennung).map_err(|fehler| fehler.to_string())?;
+        self.melden("Vorschau entfernt", kennung);
+        Ok(())
+    }
+
+    fn zeigen(&self, kennung: &str) -> Result<Befehl, String> {
+        let eintrag = if Projektliste::kennung_passt(kennung) { self.eintrag(kennung) } else { None };
+        let Some((eintrag, port)) = eintrag.and_then(|eintrag| Self::portwert(eintrag.feld("port")).filter(|port| Self::PORTE.contains(port)).map(|port| (eintrag, port))) else {
+            return Err(format!("Für {kennung} ist keine Vorschau eingerichtet"));
+        };
+        let ordner = self.ort(Self::CODE).join(kennung);
+        let befehl: Vec<OsString> = match eintrag.feld("art") {
+            Some(JsonWert::Text(art)) if art == "rust" => vec![ordner.join("target").join("release").join(Projektliste::wort(eintrag.feld("programm"))).into()],
+            Some(JsonWert::Text(art)) if art == "python" => {
+                let mut befehl = Self::worte(&["uv", "run", "--quiet"]);
+                if ordner.join("uv.lock").is_file() {
+                    befehl.push("--frozen".into());
+                }
+                befehl.push("main.py".into());
+                befehl
+            }
+            Some(JsonWert::Text(art)) if art == "statisch" => {
+                let seite = if ordner.join("static").is_dir() { ordner.join("static") } else { ordner.clone() };
+                let mut befehl = Self::worte(&[Self::STATISCH, "-m", "http.server", &port.to_string(), "--bind", "0.0.0.0", "--directory"]);
+                befehl.push(seite.into());
+                befehl
+            }
+            _ => return Err(format!("{kennung} hat nichts zum Zeigen")),
+        };
+        let mut umgebung: Vec<(OsString, OsString)> = env::vars_os().collect();
+        let datenbank = self.ort(Self::DATEN).join(kennung).join("daten.sqlite");
+        for (name, wert) in [("APP_HOST", OsString::from("0.0.0.0")), ("APP_PORT", port.to_string().into()), ("APP_ENV", "development".into()), ("APP_DB", datenbank.into())] {
+            match umgebung.iter_mut().find(|(bekannt, _)| bekannt == name) {
+                Some((_, alt)) => *alt = wert,
+                None => umgebung.push((name.into(), wert)),
+            }
+        }
+        Ok(Befehl::neu(befehl).im(ordner).mit_umgebung(umgebung))
+    }
+}
+
 #[derive(Clone)]
 struct Account {
     id: i64,
@@ -6775,7 +7312,37 @@ impl StartpaketBefehl {
     }
 }
 
-parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, StartpaketBefehl);
+struct VorschauBefehl;
+
+impl VorschauBefehl {
+    const ALLE: &'static str = "Aufruf: werft vorschau";
+    const ZEIGEN: &'static str = "Aufruf: werft zeigen <Projekt>";
+    const KEINE: i32 = 2;
+
+    fn alle(args: &[String], _: &mut dyn io::Write) -> Result<i32, String> {
+        if !args.is_empty() {
+            return Err(Self::ALLE.into());
+        }
+        Ok(Vorschau::neu().alle())
+    }
+
+    fn zeigen(args: &[String], aus: &mut dyn io::Write) -> Result<i32, String> {
+        let kennung = match args {
+            [] => "",
+            [kennung] => kennung.as_str(),
+            _ => return Err(Self::ZEIGEN.into()),
+        };
+        match Vorschau::neu().zeigen(kennung) {
+            Ok(befehl) => Err(befehl.ersetzen().to_string()),
+            Err(grund) => {
+                writeln!(aus, "{grund}").map_err(|fehler| format!("Ausgabe nicht möglich: {fehler}"))?;
+                Ok(Self::KEINE)
+            }
+        }
+    }
+}
+
+parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, StartpaketBefehl, VorschauBefehl);
 
 struct Server;
 
@@ -6852,6 +7419,8 @@ impl Werft {
         ("werft.tresor", TresorBefehl::einlagern),
         ("werft.tresorbestand", TresorBefehl::bestand),
         ("werft.startpaket", StartpaketBefehl::run),
+        ("werft.vorschau", VorschauBefehl::alle),
+        ("werft.zeigen", VorschauBefehl::zeigen),
     ];
     const SCHREIBWEISEN: &'static [(&'static str, &'static str)] = &[("tresor-bestand", "tresorbestand")];
 
@@ -8018,13 +8587,24 @@ mod tests {
 
         #[test]
         fn gesuch_regeln_halten_kaputte_anfragen_vor_dem_netz_auf() {
+            const HTTPS: &str = "Die Adresse beginnt mit https:// oder zielt mit http:// auf einen Port dieses Rechners";
             let gut = Gesuch::neu("GET", "https://crates.io/api/v1/crates/serde", Duration::from_secs(5));
             assert!(gut.broken().is_empty());
+            for lokal in ["http://127.0.0.1:9001/", "http://127.0.0.1:9020", "http://127.0.0.1:1/pfad@x"] {
+                assert!(Gesuch::neu("GET", lokal, Duration::from_secs(5)).broken().is_empty(), "{lokal}");
+            }
             let faelle = [
                 (Gesuch::neu("get", "https://x", Duration::from_secs(1)), "Die Methode ist ein HTTP-Wort in Großbuchstaben"),
                 (Gesuch::neu("", "https://x", Duration::from_secs(1)), "Die Methode ist ein HTTP-Wort in Großbuchstaben"),
-                (Gesuch::neu("GET", "http://x", Duration::from_secs(1)), "Die Adresse beginnt mit https://"),
-                (Gesuch::neu("GET", "https://", Duration::from_secs(1)), "Die Adresse beginnt mit https://"),
+                (Gesuch::neu("GET", "http://x", Duration::from_secs(1)), HTTPS),
+                (Gesuch::neu("GET", "https://", Duration::from_secs(1)), HTTPS),
+                (Gesuch::neu("GET", "http://127.0.0.1", Duration::from_secs(1)), HTTPS),
+                (Gesuch::neu("GET", "http://127.0.0.1:/", Duration::from_secs(1)), HTTPS),
+                (Gesuch::neu("GET", "http://127.0.0.1:0/", Duration::from_secs(1)), HTTPS),
+                (Gesuch::neu("GET", "http://127.0.0.1:65536/", Duration::from_secs(1)), HTTPS),
+                (Gesuch::neu("GET", "http://127.0.0.1:9001@example.org/", Duration::from_secs(1)), HTTPS),
+                (Gesuch::neu("GET", "http://127.0.0.1.example.org:9001/", Duration::from_secs(1)), HTTPS),
+                (Gesuch::neu("GET", "http://localhost:9001/", Duration::from_secs(1)), HTTPS),
                 (Gesuch::neu("GET", "https://x", Duration::ZERO), "Die Zeitgrenze ist größer als null"),
             ];
             for (gesuch, regel) in faelle {
@@ -9216,6 +9796,86 @@ mod tests {
         }
 
         type Leer = crate::tests::Netzattrappe;
+
+        fn vorschauwert(dice: &mut Dice) -> String {
+            match dice.bis(7) {
+                0 => (9001 + dice.bis(24)).to_string(),
+                1 => dice.bis(70_000).to_string(),
+                2 => format!("{}.5", 9000 + dice.bis(25)),
+                3 => format!("\"{}\"", 9001 + dice.bis(20)),
+                4 => "null".into(),
+                5 => "true".into(),
+                _ => format!("[{}]", dice.bis(9)),
+            }
+        }
+
+        fn vorschaustand(dice: &mut Dice) -> String {
+            const ARTEN: &[&str] = &["\"rust\"", "\"python\"", "\"statisch\"", "\"\"", "5", "null", "{}"];
+            let eintraege: Vec<String> = (0..dice.bis(24))
+                .map(|stelle| {
+                    let mut felder = Vec::new();
+                    if dice.bis(5) > 0 {
+                        felder.push(format!("\"port\": {}", vorschauwert(dice)));
+                    }
+                    if dice.bis(3) > 0 {
+                        felder.push(format!("\"art\": {}", ARTEN[dice.bis(ARTEN.len() as u64) as usize]));
+                    }
+                    if dice.bis(2) > 0 {
+                        felder.push(format!("\"programm\": {}", JsonSchreiber::ZEILE.text(&JsonWert::Text(zufallstext(dice, 12)))));
+                    }
+                    let eintrag = if dice.bis(9) == 0 { vorschauwert(dice) } else { format!("{{{}}}", felder.join(", ")) };
+                    format!("\"{}{stelle}\": {eintrag}", kleinname(dice))
+                })
+                .collect();
+            format!("{{{}}}", eintraege.join(", "))
+        }
+
+        #[test]
+        fn vorschau_stand_leser_haelt_zufaellige_und_verdorbene_staende_aus() {
+            type V = crate::Vorschau<crate::Prozesse, crate::tests::Netzattrappe>;
+            let wurzel = crate::tests::ordner("leser-vorschau");
+            let datei = wurzel.join("srv/vorschau/werft/stand.json");
+            fs::create_dir_all(datei.parent().expect("Ordner")).expect("Ordner");
+            let mut vorschau = V::mit(wurzel.clone(), &Einstellungen::standard(), "werft".into(), None, crate::Prozesse, crate::tests::Netzattrappe::mit(Vec::new()));
+            vorschau.uhr = || 1_796_807_730.75;
+            let mut dice = Dice::new(0x5EED_7005);
+            for runde in 0..Dice::rounds(400) {
+                let mut inhalt = vorschaustand(&mut dice).into_bytes();
+                match dice.bis(4) {
+                    0 => inhalt = (0..dice.bis(64)).map(|_| dice.bis(256) as u8).collect(),
+                    1 if !inhalt.is_empty() => {
+                        let stelle = dice.bis(inhalt.len() as u64) as usize;
+                        inhalt[stelle] = dice.bis(256) as u8;
+                    }
+                    2 => inhalt.truncate(dice.bis(inhalt.len() as u64 + 1) as usize),
+                    _ => {}
+                }
+                fs::write(&datei, &inhalt).expect("Stand");
+                let vorher = vorschau.stand();
+                let kennung =
+                    if dice.bis(2) == 0 { vorher.get(dice.bis(vorher.len() as u64 + 1) as usize).map_or_else(|| kleinname(&mut dice), |(name, _)| name.clone()) } else { kleinname(&mut dice) };
+                match vorschau.port(&kennung) {
+                    Ok(port) => assert!((9001..=9020).contains(&port), "Runde {runde}: {port}"),
+                    Err(fehler) => assert_eq!(fehler, "Alle 20 Vorschau-Ports sind belegt", "Runde {runde}"),
+                }
+                if let Ok(befehl) = vorschau.zeigen(&kennung) {
+                    assert!(befehl.broken().is_empty(), "Runde {runde}");
+                    assert!(befehl.ordner.as_deref().is_some_and(|ordner| ordner.ends_with(&kennung)), "Runde {runde}");
+                }
+                let zustand = zufallstext(&mut dice, 20);
+                vorschau.merken(&kennung, vec![("zustand", JsonWert::Text(zustand.clone()))]).expect("merken");
+                let geschrieben = fs::read(&datei).expect("lesen");
+                let danach = vorschau.stand();
+                assert_eq!(JsonSchreiber::DATEI.text(&JsonWert::Tafel(danach.clone())).into_bytes(), geschrieben, "Runde {runde}: Rundreise");
+                assert_eq!(danach.len(), vorher.len() + usize::from(!vorher.iter().any(|(name, _)| *name == kennung)), "Runde {runde}: nichts geht verloren");
+                let eintrag = vorschau.eintrag(&kennung).expect("Eintrag");
+                assert!(matches!(eintrag.feld("zustand"), Some(JsonWert::Text(text)) if *text == zustand), "Runde {runde}");
+                assert!(matches!(eintrag.feld("zeit"), Some(JsonWert::Komma(_))), "Runde {runde}");
+                vorschau.vergessen(&kennung).expect("vergessen");
+                assert!(vorschau.eintrag(&kennung).is_none() && vorschau.stand().len() + 1 == danach.len(), "Runde {runde}");
+            }
+            fs::remove_dir_all(&wurzel).expect("aufräumen");
+        }
 
         #[test]
         fn console_antwort_leser_haelt_zufaellige_antworten_aus() {
@@ -11409,6 +12069,530 @@ mod tests {
                 assert!(Tower::neu().dienste.len() >= Tower::<Schaltpult>::DIENSTE.len(), "feste Liste plus Einstellungen");
                 assert_eq!(Console::neu("").wurzel, Path::new("/"));
                 fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+        }
+
+        mod vorschau {
+            use std::{
+                cell::RefCell,
+                fs,
+                os::unix::fs::PermissionsExt,
+                path::{Path, PathBuf},
+                sync::atomic::{AtomicUsize, Ordering},
+                time::Duration,
+            };
+
+            use crate::{
+                Antwort, Ausgabe, Befehl, Einstellungen, Fehlschlag, Foundation, Gesuch, JsonLeser, JsonSchreiber, JsonWert, Netzfehler, Ort, Part, Projekt, Projektliste, Prozess, Tagebuch, Tier,
+                Vorschau, VorschauBefehl, Vorschaubrief, Werft, tests::Netzattrappe,
+            };
+
+            const EINHEIT: &str = include_str!("../tests/beispiele/vorschau-einheit.service");
+            const STAND: &[u8] = include_bytes!("../tests/beispiele/vorschau-stand.json");
+            const PYTHON: &str = "/usr/bin/python3 -B /opt/strecke/strecke.py";
+            const LISTE: &str = r#"{"projekte": {"demo": {"titel": "Demo", "github": "beispiel/demo"}, "ohne": {"titel": "Ohne Repo"}}}"#;
+
+            struct Bauhof {
+                aufrufe: RefCell<Vec<Vec<String>>>,
+                fassung: RefCell<(&'static str, bool)>,
+                scheitern: Option<&'static str>,
+            }
+
+            impl Part for Bauhof {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Bauhof";
+            }
+
+            impl Foundation for Bauhof {}
+
+            impl Prozess for Bauhof {
+                fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+                    let teile: Vec<String> = befehl.argumente.iter().map(|teil| teil.to_string_lossy().into_owned()).collect();
+                    self.aufrufe.borrow_mut().push(teile.clone());
+                    let hat = |wort: &str| teile.iter().any(|teil| teil == wort);
+                    if self.scheitern.is_some_and(hat) {
+                        return Ok(Ausgabe { code: 1, aus: "aus\n".into(), fehler: format!("  {}kaputt\n", "x".repeat(900)) });
+                    }
+                    let (programm, gut) = *self.fassung.borrow();
+                    if hat("clone") {
+                        let ziel = PathBuf::from(teile.last().expect("Ziel"));
+                        fs::create_dir_all(ziel.join("src")).expect("Ordner");
+                        fs::write(ziel.join("Cargo.toml"), format!("[package]\nname = \"{programm}\"\n")).expect("Manifest");
+                        fs::write(ziel.join("src/main.rs"), "fn main() {}\n").expect("Quelle");
+                        if gut {
+                            fs::write(ziel.join("gut"), "").expect("Marke");
+                        }
+                    }
+                    if hat("build") {
+                        let ordner = teile.iter().find_map(|teil| teil.strip_prefix("--working-directory=")).expect("Arbeitsordner");
+                        let release = Path::new(ordner).join("target/release");
+                        fs::create_dir_all(&release).expect("Ordner");
+                        fs::write(release.join(programm), "").expect("Programm");
+                    }
+                    Ok(Ausgabe { code: 0, aus: if hat("rev-parse") { "abc1234\n".into() } else { String::new() }, fehler: String::new() })
+                }
+            }
+
+            struct Pforte {
+                code: PathBuf,
+            }
+
+            impl Part for Pforte {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Pforte";
+            }
+
+            impl Foundation for Pforte {}
+
+            impl crate::Anfrage for Pforte {
+                fn senden(&self, gesuch: &Gesuch) -> Result<Antwort, Netzfehler> {
+                    assert_eq!(gesuch.adresse, "http://127.0.0.1:9001/");
+                    assert_eq!(gesuch.zeit, Duration::from_secs(5));
+                    if self.code.join("demo/gut").is_file() { Ok(Antwort { code: 404, inhalt: Vec::new() }) } else { Err(Netzfehler::Verbindung { wo: gesuch.wo(), grund: "still".into() }) }
+                }
+            }
+
+            fn einstellungen(gesperrt: &[&str]) -> Einstellungen {
+                let mut einstellungen = Einstellungen::standard();
+                einstellungen.mischen(vec![("gesperrt".into(), JsonWert::Liste(gesperrt.iter().map(|pfad| JsonWert::Text((*pfad).into())).collect()))]);
+                einstellungen
+            }
+
+            fn werft(name: &str) -> (PathBuf, Vorschau<Bauhof, Pforte>) {
+                let wurzel = crate::tests::ordner(&format!("vorschau-{name}"));
+                for ordner in ["srv/vorschau/projekte", "srv/auftrag/vorschau", "srv/seite", "etc/systemd/system"] {
+                    fs::create_dir_all(wurzel.join(ordner)).expect("Ordner");
+                }
+                fs::write(wurzel.join("srv/seite/projekte.json"), LISTE).expect("Liste");
+                let tagebuch = Tagebuch { ziel: Some(wurzel.join("tagebuch.jsonl")), quellen: vec![wurzel.join("tagebuch.jsonl")] };
+                let bauhof = Bauhof { aufrufe: RefCell::new(Vec::new()), fassung: RefCell::new(("demo-alt", true)), scheitern: None };
+                let pforte = Pforte { code: wurzel.join("srv/vorschau/projekte") };
+                let mut vorschau = Vorschau::mit(wurzel.clone(), &einstellungen(&["/srv/geheim"]), PYTHON.into(), Some(tagebuch), bauhof, pforte);
+                vorschau.uhr = || 1_796_807_730.5;
+                vorschau.root = || true;
+                vorschau.warten = Duration::from_millis(40);
+                vorschau.nochmal = Duration::from_millis(40);
+                vorschau.takt = Duration::from_millis(5);
+                (wurzel, vorschau)
+            }
+
+            fn projekt(vorschau: &Vorschau<Bauhof, Pforte>, kennung: &str) -> Projekt {
+                let liste = Projektliste::oeffnen(&vorschau.ort(Ort::PROJEKTLISTE));
+                Projekt::aus(&liste, kennung, &vorschau.ort(Ort::PROJEKTE), &vorschau.ort(Ort::REGELN), PathBuf::from("/opt/strecke/werft"))
+            }
+
+            fn feld(vorschau: &Vorschau<Bauhof, Pforte>, kennung: &str, name: &str) -> String {
+                Projektliste::wort(vorschau.eintrag(kennung).expect("Eintrag").feld(name))
+            }
+
+            fn aufrufe(vorschau: &Vorschau<Bauhof, Pforte>) -> Vec<Vec<String>> {
+                vorschau.prozess.aufrufe.borrow_mut().drain(..).collect()
+            }
+
+            fn kern(aufruf: &[String]) -> Vec<String> {
+                match aufruf.iter().position(|teil| !teil.starts_with("--") && teil != "systemd-run") {
+                    Some(stelle) if aufruf[0] == "systemd-run" => aufruf[stelle..].to_vec(),
+                    _ => aufruf.to_vec(),
+                }
+            }
+
+            #[test]
+            fn regeln_mit_gegenprobe() {
+                let (wurzel, vorschau) = werft("regeln");
+                let gut = Vorschaubrief::aus(&projekt(&vorschau, "demo"), true);
+                assert!(gut.broken().is_empty(), "Gegenprobe: alles erfüllt");
+                assert_eq!(Vorschaubrief::aus(&projekt(&vorschau, "demo"), false).broken(), vec!["Das Einspielen läuft als root"]);
+                for kennung in ["ohne", "fremd", "werft"] {
+                    assert_eq!(Vorschaubrief::aus(&projekt(&vorschau, kennung), true).broken(), vec!["Der Brief nennt ein Projekt mit GitHub-Repo"], "{kennung}");
+                }
+                let mut selbst = Vorschaubrief::aus(&projekt(&vorschau, "demo"), true);
+                selbst.selbst = true;
+                assert_eq!(selbst.broken(), vec!["Der Brief nennt ein Projekt mit GitHub-Repo"]);
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn einheit_byte_fuer_byte_wie_python() {
+                let (wurzel, mut vorschau) = werft("einheit");
+                vorschau.gesperrt = vec!["/srv/geheim".into(), "/home/zweiter rechner".into()];
+                assert_eq!(vorschau.einheit(), EINHEIT);
+                let ohne = Vorschau::mit(wurzel.clone(), &einstellungen(&[]), PYTHON.into(), None, Prozess0, Netzattrappe::mit(Vec::new()));
+                assert!(ohne.einheit().contains("\nInaccessiblePaths=/srv/pruef /srv/freigabe /srv/seite /srv/auftrag \nReadOnlyPaths=/srv/vorschau/werft\n"), "wie Python mit Leerzeichen am Ende");
+                let mut zahl = Einstellungen::standard();
+                zahl.mischen(vec![("gesperrt".into(), JsonWert::Liste(vec![JsonWert::Ganz("5".into())]))]);
+                assert_eq!(Vorschau::mit(wurzel.clone(), &zahl, PYTHON.into(), None, Prozess0, Netzattrappe::mit(Vec::new())).gesperrt, vec!["5"]);
+                let mut kaputt = Einstellungen::standard();
+                kaputt.mischen(vec![("gesperrt".into(), JsonWert::Text("/x".into()))]);
+                assert!(Vorschau::mit(wurzel.clone(), &kaputt, PYTHON.into(), None, Prozess0, Netzattrappe::mit(Vec::new())).gesperrt.is_empty());
+                assert!(Vorschau::neu().einheit().contains(" zeigen %i\n"));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            struct Prozess0;
+
+            impl Part for Prozess0 {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Prozess0";
+            }
+
+            impl Foundation for Prozess0 {}
+
+            impl Prozess for Prozess0 {
+                fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+                    Err(Fehlschlag::Zeit { kopf: befehl.kopf(), wo: befehl.wo(), sekunden: befehl.zeit.as_secs() })
+                }
+            }
+
+            #[test]
+            fn einrichten_schreibt_nur_bei_aenderung() {
+                let (wurzel, vorschau) = werft("einrichten");
+                vorschau.einrichten().expect("einrichten");
+                let datei = wurzel.join("etc/systemd/system/werft-vorschau@.service");
+                assert_eq!(fs::read_to_string(&datei).expect("Einheit"), vorschau.einheit());
+                assert_eq!(fs::metadata(&datei).expect("Recht").permissions().mode() & 0o777, 0o644);
+                assert_eq!(aufrufe(&vorschau), vec![vec!["systemctl".to_string(), "daemon-reload".into()]]);
+                vorschau.einrichten().expect("zweites Mal");
+                assert!(aufrufe(&vorschau).is_empty(), "gleicher Text: kein daemon-reload");
+                fs::write(&datei, "alt").expect("verändern");
+                vorschau.einrichten().expect("drittes Mal");
+                assert_eq!(aufrufe(&vorschau).len(), 1, "Gegenprobe: geänderter Text wird erneuert");
+                assert!(!wurzel.join("etc/systemd/system/.werft-vorschau@.service.neu").exists());
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            static SCHRITT: AtomicUsize = AtomicUsize::new(0);
+
+            fn python_uhr() -> f64 {
+                [1_796_807_730.25, 1_796_807_731.5, 1_796_807_790.125, 1_796_807_800.0, 1_796_807_801.0][SCHRITT.fetch_add(1, Ordering::SeqCst)]
+            }
+
+            #[test]
+            fn standdatei_byte_fuer_byte_wie_python() {
+                let (wurzel, mut vorschau) = werft("stand");
+                vorschau.uhr = python_uhr;
+                let text = |wert: &str| JsonWert::Text(wert.into());
+                vorschau.merken("demo", vec![("port", JsonWert::Ganz("9001".into())), ("zustand", text("baut")), ("meldung", text(""))]).expect("merken");
+                vorschau.merken("demo", vec![("art", text("rust")), ("programm", text("demo-server"))]).expect("merken");
+                vorschau.merken("demo", vec![("zustand", text("läuft")), ("sha", text("abc1234")), ("meldung", text(""))]).expect("merken");
+                vorschau
+                    .merken("seite", vec![("port", JsonWert::Ganz("9002".into())), ("zustand", text("fehler")), ("meldung", text("Die neue Fassung antwortet nicht, die alte läuft weiter \"x\""))])
+                    .expect("merken");
+                vorschau.merken("weg", vec![("port", JsonWert::Ganz("9003".into())), ("zustand", text("baut")), ("meldung", text(""))]).expect("merken");
+                vorschau.vergessen("weg").expect("vergessen");
+                let datei = wurzel.join("srv/vorschau/werft/stand.json");
+                assert_eq!(fs::read(&datei).expect("Stand"), STAND);
+                assert_eq!(fs::metadata(&datei).expect("Recht").permissions().mode() & 0o777, 0o644);
+                assert_eq!(fs::metadata(datei.parent().expect("Ordner")).expect("Recht").permissions().mode() & 0o777, 0o755);
+                let gelesen = Vorschau::<Bauhof, Pforte>::mit(wurzel.clone(), &einstellungen(&[]), PYTHON.into(), None, vorschau.prozess, vorschau.anfrage);
+                assert_eq!(JsonSchreiber::DATEI.text(&JsonWert::Tafel(gelesen.stand())).as_bytes(), STAND, "Rundreise");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn portwahl_aus_neun_tausend_eins_bis_zwanzig() {
+                let (wurzel, vorschau) = werft("port");
+                let datei = wurzel.join("srv/vorschau/werft/stand.json");
+                fs::create_dir_all(datei.parent().expect("Ordner")).expect("Ordner");
+                assert_eq!(vorschau.port("demo"), Ok(9001));
+                fs::write(&datei, r#"{"a": {"port": 9001}, "b": {"port": 9002.0}, "c": {"port": "9003"}, "demo": {"port": 9100}, "d": 5}"#).expect("Stand");
+                assert_eq!(vorschau.port("demo"), Ok(9003), "eigener Port außerhalb des Bereichs zählt nicht, Text belegt nichts");
+                assert_eq!(vorschau.port("a"), Ok(9001), "eigener Port bleibt");
+                assert_eq!(vorschau.port("b"), Ok(9003), "Kommazahl ist kein eigener Port, belegt aber");
+                let voll: Vec<String> = (9001..=9020).map(|port| format!("\"p{port}\": {{\"port\": {port}}}")).collect();
+                fs::write(&datei, format!("{{{}}}", voll.join(", "))).expect("Stand");
+                assert_eq!(vorschau.port("neu"), Err("Alle 20 Vorschau-Ports sind belegt".into()));
+                assert_eq!(vorschau.port("p9020"), Ok(9020));
+                fs::write(&datei, "[1, 2]").expect("Stand");
+                assert_eq!(vorschau.port("neu"), Ok(9001), "kaputter Stand gilt als leer");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn art_und_programm_erkennen() {
+                let wurzel = crate::tests::ordner("vorschau-art");
+                let leer = |name: &str| {
+                    let ordner = wurzel.join(name);
+                    fs::create_dir_all(&ordner).expect("Ordner");
+                    ordner
+                };
+                type V = Vorschau<Prozess0, Netzattrappe>;
+                let rust = leer("rust");
+                fs::write(rust.join("Cargo.toml"), "[package]\nname = \"server\"\n").expect("Manifest");
+                assert_eq!(V::art(&rust), None, "ohne src/main.rs kein Rust-Server");
+                fs::create_dir_all(rust.join("src")).expect("Ordner");
+                fs::write(rust.join("src/main.rs"), "").expect("Quelle");
+                assert_eq!(V::art(&rust), Some("rust"));
+                assert_eq!(V::programm(&rust), Ok("server".into()));
+                let python = leer("python");
+                fs::write(python.join("pyproject.toml"), "").expect("Projekt");
+                assert_eq!(V::art(&python), None);
+                fs::write(python.join("main.py"), "").expect("Programm");
+                assert_eq!(V::art(&python), Some("python"));
+                let statisch = leer("statisch");
+                fs::create_dir_all(statisch.join("static")).expect("Ordner");
+                fs::write(statisch.join("static/index.html"), "").expect("Seite");
+                assert_eq!(V::art(&statisch), Some("statisch"));
+                let flach = leer("flach");
+                fs::write(flach.join("index.html"), "").expect("Seite");
+                assert_eq!(V::art(&flach), Some("statisch"));
+                assert_eq!(V::art(&leer("nichts")), None);
+                let fehlt = Err("Cargo.toml nennt kein Paket, das sich starten lässt".to_string());
+                assert_eq!(V::programm(&python), fehlt);
+                for kaputt in ["[package]\n", "[package\nname = 1", "name = \"x\"\n"] {
+                    fs::write(rust.join("Cargo.toml"), kaputt).expect("Manifest");
+                    assert_eq!(V::programm(&rust), fehlt, "{kaputt:?}");
+                }
+                fs::write(rust.join("Cargo.toml"), "[package]\nname = 5\n").expect("Manifest");
+                assert_eq!(V::programm(&rust), Ok("5".into()), "wie Pythons str()");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn bauen_als_vorschau_mit_zeitgrenze_und_schutz() {
+                let (wurzel, mut vorschau) = werft("als");
+                let ordner = wurzel.join("srv/vorschau/projekte/demo.neu");
+                fs::create_dir_all(&ordner).expect("Ordner");
+                fs::write(ordner.join("uv.lock"), "").expect("Sperre");
+                vorschau.bauen("python", &ordner).expect("bauen");
+                let aufruf = aufrufe(&vorschau).remove(0);
+                let mut erwartet: Vec<String> = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--uid=vorschau", "--gid=vorschau"].map(String::from).to_vec();
+                erwartet.push(format!("--working-directory={}", ordner.display()));
+                erwartet.extend(vorschau.schutz().into_iter().map(|zeile| format!("--property={zeile}")));
+                erwartet.extend(Vorschau::<Bauhof, Pforte>::UMGEBUNG.iter().map(|(name, wert)| format!("--setenv={name}={wert}")));
+                assert_eq!(aufruf[..erwartet.len()], erwartet[..]);
+                assert!(aufruf[erwartet.len()].ends_with("uv"), "{aufruf:?}");
+                assert_eq!(aufruf[erwartet.len() + 1..], ["sync", "--quiet", "--frozen"]);
+                assert!(erwartet.contains(&"--property=InaccessiblePaths=/srv/pruef /srv/freigabe /srv/seite /srv/auftrag -/srv/geheim".to_string()));
+                assert_eq!(Vorschau::<Bauhof, Pforte>::finden("/bin/ein programm"), "/bin/ein programm");
+                assert_eq!(Vorschau::<Bauhof, Pforte>::finden("gibt-es-nicht-werft"), "gibt-es-nicht-werft");
+                vorschau.prozess.scheitern = Some("build");
+                let fehler = vorschau.bauen("rust", &ordner).expect_err("scheitert");
+                assert!(fehler.starts_with("cargo build --release scheiterte: "), "{fehler}");
+                assert_eq!(fehler.chars().count(), "cargo build --release scheiterte: ".chars().count() + 800);
+                assert!(fehler.ends_with("xkaputt"), "{fehler}");
+                vorschau.prozess.scheitern = None;
+                fs::write(ordner.join("Cargo.toml"), "[package]\nname = \"anders\"\n").expect("Manifest");
+                assert_eq!(vorschau.bauen("rust", &ordner), Err("Nach dem Bauen fehlt das Programm".into()));
+                assert_eq!(vorschau.bauen("statisch", &ordner), Ok(()));
+                let langsam = Vorschau::mit(wurzel.clone(), &einstellungen(&[]), PYTHON.into(), None, Prozess0, Netzattrappe::mit(Vec::new()));
+                let zeit = langsam.bauen("python", &ordner).expect_err("Zeitgrenze");
+                assert!(zeit.contains("Zeitlimit 1800 s"), "{zeit}");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn antwort_abwarten() {
+                let wurzel = crate::tests::ordner("vorschau-antwort");
+                let mut vorschau = Vorschau::mit(wurzel.clone(), &einstellungen(&[]), PYTHON.into(), None, Prozess0, Netzattrappe::mit(vec![Netzattrappe::antwort(500, b"")]));
+                vorschau.takt = Duration::from_millis(1);
+                assert!(vorschau.antwortet(9005, Duration::from_millis(30)), "jede HTTP-Antwort zählt, auch 500");
+                assert!(!vorschau.antwortet(9005, Duration::from_millis(30)), "ohne Antwort bis zur Grenze");
+                assert!(!vorschau.antwortet(9005, Duration::ZERO));
+                let gesuche = vorschau.anfrage.gesuche();
+                assert!(gesuche.len() >= 2);
+                assert!(gesuche.iter().all(|gesuch| gesuch.adresse == "http://127.0.0.1:9005/" && gesuch.methode == "GET"));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn einspielen_und_rueckfall_auf_den_alten_stand() {
+                let (wurzel, vorschau) = werft("einspielen");
+                let code = wurzel.join("srv/vorschau/projekte");
+                let demo = projekt(&vorschau, "demo");
+                vorschau.einspielen(&demo);
+                assert_eq!(feld(&vorschau, "demo", "zustand"), "läuft");
+                assert_eq!(feld(&vorschau, "demo", "sha"), "abc1234");
+                assert_eq!(feld(&vorschau, "demo", "port"), "9001");
+                assert_eq!(feld(&vorschau, "demo", "art"), "rust");
+                assert_eq!(feld(&vorschau, "demo", "programm"), "demo-alt");
+                assert!(code.join("demo/gut").is_file() && !code.join("demo.neu").exists());
+                let erste: Vec<Vec<String>> = aufrufe(&vorschau).iter().map(|aufruf| kern(aufruf)).collect();
+                let ziel = code.join("demo.neu").display().to_string();
+                assert!(erste[0][0].ends_with("mkdir"), "{:?}", erste[0]);
+                assert_eq!(erste[0][1..], ["-p".to_string(), code.display().to_string(), wurzel.join("srv/vorschau/daten/demo").display().to_string()]);
+                assert_eq!(erste[1][1..], ["clone", "--quiet", "--depth", "1", "https://github.com/beispiel/demo.git", ziel.as_str()]);
+                assert_eq!(erste[2][1..], ["build", "--release", "--quiet"]);
+                assert_eq!(erste[3][1..], ["-C", ziel.as_str(), "rev-parse", "--short", "HEAD"]);
+                assert_eq!(
+                    erste[4..],
+                    [["systemctl", "enable", "--quiet", "werft-vorschau@demo.service"].map(String::from).to_vec(), ["systemctl", "restart", "werft-vorschau@demo.service"].map(String::from).to_vec()]
+                );
+                *vorschau.prozess.fassung.borrow_mut() = ("demo-neu", false);
+                vorschau.einspielen(&demo);
+                assert_eq!(feld(&vorschau, "demo", "zustand"), "läuft", "die alte Fassung antwortet");
+                assert_eq!(feld(&vorschau, "demo", "meldung"), "Die neue Fassung antwortet nicht, die alte läuft weiter");
+                assert_eq!(feld(&vorschau, "demo", "programm"), "demo-alt", "Stand zeigt wieder auf das alte Programm");
+                assert_eq!(feld(&vorschau, "demo", "sha"), "abc1234");
+                assert!(code.join("demo/gut").is_file(), "alter Stand wieder eingesetzt");
+                assert!(code.join("demo.kaputt/target/release/demo-neu").is_file(), "neue Fassung beiseite gelegt");
+                assert!(!code.join("demo.alt").exists() && !code.join("demo.neu").exists());
+                let zweite: Vec<Vec<String>> = aufrufe(&vorschau).iter().map(|aufruf| kern(aufruf)).collect();
+                let neustarts = zweite.iter().filter(|aufruf| aufruf[..] == ["systemctl", "restart", "werft-vorschau@demo.service"]).count();
+                assert_eq!(neustarts, 2, "neu starten, dann alt zurück starten");
+                let tagebuch = fs::read_to_string(wurzel.join("tagebuch.jsonl")).expect("Tagebuch");
+                assert!(tagebuch.contains("\"art\": \"vorschau\", \"projekt\": \"demo\", \"text\": \"Demo: Vorschau läuft auf Port 9001 (abc1234)\""), "{tagebuch}");
+                assert!(tagebuch.contains("Demo: Vorschau nicht erneuert: Die neue Fassung antwortet nicht, die alte läuft weiter"), "{tagebuch}");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn erster_start_ohne_antwort_ist_fehler_ohne_rueckfall() {
+                let (wurzel, vorschau) = werft("erstfehler");
+                *vorschau.prozess.fassung.borrow_mut() = ("demo-neu", false);
+                vorschau.einspielen(&projekt(&vorschau, "demo"));
+                assert_eq!(feld(&vorschau, "demo", "zustand"), "fehler");
+                assert_eq!(feld(&vorschau, "demo", "meldung"), "Die neue Fassung antwortet nicht");
+                let code = wurzel.join("srv/vorschau/projekte");
+                assert!(code.join("demo/src/main.rs").is_file() && !code.join("demo.kaputt").exists(), "nichts zum Zurückfallen");
+                let (wurzel2, mut kaputt) = werft("klonfehler");
+                kaputt.prozess.scheitern = Some("clone");
+                kaputt.einspielen(&projekt(&kaputt, "demo"));
+                assert_eq!(feld(&kaputt, "demo", "zustand"), "fehler");
+                assert!(feld(&kaputt, "demo", "meldung").starts_with("git clone --quiet scheiterte: "));
+                assert_eq!(feld(&kaputt, "demo", "meldung").chars().count(), 600, "auf 600 Zeichen gekürzt");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+                fs::remove_dir_all(&wurzel2).expect("aufräumen");
+            }
+
+            #[test]
+            fn ohne_server_und_seite_keine_vorschau() {
+                let (wurzel, vorschau) = werft("keine");
+                let code = wurzel.join("srv/vorschau/projekte");
+                fs::create_dir_all(code.join("demo.neu")).expect("Rest");
+                struct Leer;
+                impl Part for Leer {
+                    type Level = Tier<1>;
+                    const NAME: &'static str = "Leer";
+                }
+                impl Foundation for Leer {}
+                impl Prozess for Leer {
+                    fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+                        if befehl.argumente.iter().any(|teil| teil == "clone") {
+                            fs::create_dir_all(befehl.argumente.last().expect("Ziel")).expect("Ordner");
+                        }
+                        Ok(Ausgabe { code: 0, aus: String::new(), fehler: String::new() })
+                    }
+                }
+                let demo = projekt(&vorschau, "demo");
+                let leer = Vorschau::mit(wurzel.clone(), &einstellungen(&[]), PYTHON.into(), None, Leer, vorschau.anfrage);
+                leer.einspielen(&demo);
+                let eintrag = JsonLeser::datei_tafel::<Leer>(&wurzel.join("srv/vorschau/werft/stand.json")).expect("Stand");
+                let eintrag = JsonWert::Tafel(eintrag);
+                let demo = eintrag.feld("demo").expect("demo");
+                assert_eq!(Projektliste::wort(demo.feld("zustand")), "keine");
+                assert_eq!(Projektliste::wort(demo.feld("meldung")), "Kein Server und keine Seite zum Zeigen.");
+                assert_eq!(Projektliste::wort(demo.feld("art")), "");
+                assert!(!code.join("demo.neu").exists());
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn briefe_aus_dem_vorschau_briefkasten() {
+                let (wurzel, mut vorschau) = werft("briefe");
+                let kasten = wurzel.join("srv/auftrag/vorschau");
+                let briefe = [
+                    ("20261209-000001-1-1.json", r#"{"projekt": "demo", "sha": "alt"}"#),
+                    ("20261209-000002-1-1.json", r#"{"projekt": "fremd"}"#),
+                    ("20261209-000003-1-1.json", r#"{"projekt": "Böse/../x"}"#),
+                    ("20261209-000004-1-1.json", "kaputt"),
+                    ("20261209-000005-1-1.json", r#"{"projekt": "ohne"}"#),
+                    ("20261209-000006-1-1.json", r#"{"projekt": "werft"}"#),
+                    ("20261209-000007-1-1.json", r#"{"projekt": "demo", "sha": "neu"}"#),
+                    ("20261209-000008-1-1.json", r#"{"projekt": "weg", "art": "entfernen"}"#),
+                    (".versteckt.json", r#"{"projekt": "demo"}"#),
+                ];
+                let schreiben = || {
+                    for (name, inhalt) in briefe {
+                        fs::write(kasten.join(name), inhalt).expect("Brief");
+                    }
+                };
+                let code = wurzel.join("srv/vorschau/projekte");
+                for ordner in ["weg", "weg.neu", "weg.alt", "weg.kaputt"] {
+                    fs::create_dir_all(code.join(ordner)).expect("Ordner");
+                }
+                fs::create_dir_all(wurzel.join("srv/vorschau/daten/weg")).expect("Daten");
+                vorschau.merken("weg", vec![("port", JsonWert::Ganz("9002".into()))]).expect("merken");
+                vorschau.root = || false;
+                schreiben();
+                assert_eq!(vorschau.alle(), 0);
+                let ohne_root = aufrufe(&vorschau);
+                assert!(!ohne_root.iter().any(|aufruf| aufruf.iter().any(|teil| teil == "clone")), "ohne root wird nichts eingespielt");
+                assert!(ohne_root.contains(&["systemctl", "disable", "--now", "werft-vorschau@weg.service"].map(String::from).to_vec()));
+                assert!(!code.join("weg").exists() && !code.join("weg.kaputt").exists() && !wurzel.join("srv/vorschau/daten/weg").exists());
+                assert!(vorschau.eintrag("weg").is_none(), "aus dem Stand entfernt");
+                let rest: Vec<String> = fs::read_dir(&kasten).expect("Kasten").map(|eintrag| eintrag.expect("Eintrag").file_name().to_string_lossy().into_owned()).collect();
+                assert_eq!(rest, vec![".versteckt.json"], "jeder sichtbare Brief gelöscht");
+                vorschau.root = || true;
+                schreiben();
+                assert_eq!(vorschau.alle(), 0);
+                let klone: Vec<Vec<String>> = aufrufe(&vorschau).into_iter().map(|aufruf| kern(&aufruf)).filter(|aufruf| aufruf.get(1).is_some_and(|teil| teil == "clone")).collect();
+                assert_eq!(klone.len(), 1, "Gegenprobe als root: nur demo, und nur einmal trotz zwei Briefen");
+                assert!(klone[0].contains(&"https://github.com/beispiel/demo.git".to_string()));
+                assert_eq!(feld(&vorschau, "demo", "zustand"), "läuft");
+                let tagebuch = fs::read_to_string(wurzel.join("tagebuch.jsonl")).expect("Tagebuch");
+                assert!(tagebuch.contains("\"projekt\": \"weg\", \"text\": \"Vorschau entfernt\""), "{tagebuch}");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn ohne_einheit_kein_lauf() {
+                let (wurzel, vorschau) = werft("ohneeinheit");
+                fs::remove_dir_all(wurzel.join("etc")).expect("löschen");
+                fs::write(wurzel.join("srv/auftrag/vorschau/20261209-000001-1-1.json"), r#"{"projekt": "demo"}"#).expect("Brief");
+                assert_eq!(vorschau.alle(), 1);
+                assert!(wurzel.join("srv/auftrag/vorschau/20261209-000001-1-1.json").is_file(), "Brief bleibt für den nächsten Lauf");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn zeigen_startet_je_art() {
+                let (wurzel, vorschau) = werft("zeigen");
+                let code = wurzel.join("srv/vorschau/projekte");
+                let datei = wurzel.join("srv/vorschau/werft/stand.json");
+                fs::create_dir_all(datei.parent().expect("Ordner")).expect("Ordner");
+                fs::write(
+                    &datei,
+                    r#"{"r": {"port": 9001, "art": "rust", "programm": "server"}, "p": {"port": 9002, "art": "python"}, "s": {"port": 9003, "art": "statisch"}, "f": {"port": 9004, "art": "flach"}, "x": {"port": 9100, "art": "rust"}, "k": {"port": 9005, "art": "statisch"}}"#,
+                )
+                .expect("Stand");
+                fs::create_dir_all(code.join("p")).expect("Ordner");
+                fs::write(code.join("p/uv.lock"), "").expect("Sperre");
+                fs::create_dir_all(code.join("s/static")).expect("Ordner");
+                let teile = |befehl: &Befehl| befehl.argumente.iter().map(|teil| teil.to_string_lossy().into_owned()).collect::<Vec<_>>();
+                let rust = vorschau.zeigen("r").expect("rust");
+                assert_eq!(teile(&rust), vec![code.join("r/target/release/server").display().to_string()]);
+                assert_eq!(rust.ordner.as_deref(), Some(code.join("r").as_path()));
+                let umgebung = rust.umgebung.as_ref().expect("Umgebung");
+                let wert = |name: &str| umgebung.iter().filter(|(bekannt, _)| bekannt == name).map(|(_, wert)| wert.to_string_lossy().into_owned()).collect::<Vec<_>>();
+                assert_eq!(wert("APP_HOST"), vec!["0.0.0.0"]);
+                assert_eq!(wert("APP_PORT"), vec!["9001"]);
+                assert_eq!(wert("APP_ENV"), vec!["development"]);
+                assert_eq!(wert("APP_DB"), vec![wurzel.join("srv/vorschau/daten/r/daten.sqlite").display().to_string()]);
+                assert!(!wert("PATH").is_empty(), "übrige Umgebung bleibt");
+                assert_eq!(teile(&vorschau.zeigen("p").expect("python")), ["uv", "run", "--quiet", "--frozen", "main.py"]);
+                let statisch = ["python3", "-m", "http.server", "9003", "--bind", "0.0.0.0", "--directory"].map(String::from);
+                assert_eq!(teile(&vorschau.zeigen("s").expect("statisch")), [&statisch[..], &[code.join("s/static").display().to_string()]].concat());
+                assert_eq!(teile(&vorschau.zeigen("k").expect("flach")).last(), Some(&code.join("k").display().to_string()));
+                assert_eq!(vorschau.zeigen("f").err(), Some("f hat nichts zum Zeigen".into()));
+                assert_eq!(vorschau.zeigen("x").err(), Some("Für x ist keine Vorschau eingerichtet".into()));
+                assert_eq!(vorschau.zeigen("fehlt").err(), Some("Für fehlt ist keine Vorschau eingerichtet".into()));
+                assert_eq!(vorschau.zeigen("../r").err(), Some("Für ../r ist keine Vorschau eingerichtet".into()));
+                assert_eq!(vorschau.zeigen("r\n").err(), Some("Für r\n ist keine Vorschau eingerichtet".into()));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn werft_kennt_vorschau_und_zeigen() {
+                assert!(Werft.broken().is_empty());
+                assert!(Werft::suchen("vorschau").is_some() && Werft::suchen("zeigen").is_some());
+                assert_eq!(Werft::ausfuehren(&["vorschau".into(), "x".into()], &mut Vec::new()).expect("Befehl"), Err(VorschauBefehl::ALLE.to_string()));
+                assert_eq!(Werft::ausfuehren(&["zeigen".into(), "a".into(), "b".into()], &mut Vec::new()).expect("Befehl"), Err(VorschauBefehl::ZEIGEN.to_string()));
+                let mut aus = Vec::new();
+                assert_eq!(Werft::ausfuehren(&["zeigen".into(), "../kaputt".into()], &mut aus).expect("Befehl"), Ok(2));
+                assert_eq!(String::from_utf8_lossy(&aus), "Für ../kaputt ist keine Vorschau eingerichtet\n");
+                let gescheitert = Befehl::neu(["/gibt/es/nicht/werft"]).ersetzen().to_string();
+                assert!(gescheitert.starts_with("/gibt/es/nicht/werft ließ sich nicht starten: "), "{gescheitert}");
+                assert!(Befehl::neu(Vec::<String>::new()).ersetzen().to_string().contains("Ein Programm ist angegeben"));
             }
         }
     }
