@@ -3300,13 +3300,15 @@ class Lauf(Domain):
                 self.beenden(projekt, auftrag, "fertig", "Alle Teile sind gebaut, geprüft und veröffentlicht.")
                 return
             teil = auftrag["teile"][auftrag["aktuell"]]
-            if teil.get("versuche", 0) >= self.VERSUCHE:
-                teil["status"] = "nicht grün geworden"
-                auftrag["aktuell"] += 1
+            versuche = teil.get("versuche", 0)
+            if versuche and versuche % self.VERSUCHE == 0 and teil.get("gemeldet") != versuche:
+                teil["gemeldet"] = versuche
                 self.sichern(projekt.kennung, auftrag)
-                self.tagebuch.schreiben("auftrag", f"Teil {auftrag['aktuell']} nach {self.VERSUCHE} Versuchen "
-                                                   f"übersprungen", projekt.kennung)
-                continue
+                text = (f"Teil {auftrag['aktuell'] + 1} von {len(auftrag['teile'])} ist nach {versuche} Versuchen noch "
+                        f"nicht grün. Die Werft baut weiter daran, bis er grün ist, und überspringt ihn nie.")
+                self.tagebuch.schreiben("auftrag", text, projekt.kennung)
+                self.melder.senden(f"Werft: {projekt.titel} hängt an Teil {auftrag['aktuell'] + 1}", text, "high",
+                                   "warning")
             neustart = Server().neustart()
             if Server().bald():
                 auftrag.update(status="pausiert", grund=f"Der Server startet um {self.uhr.text(neustart)} neu. "
