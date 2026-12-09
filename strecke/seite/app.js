@@ -2796,7 +2796,7 @@ class TowerView extends View {
       setup,
       Dom.el('div', { class: 'cost__hero' }, [
         Dom.el('span', { class: 'setup__meta', text: `${TowerView.until(gesamt.beginn)} bis ${TowerView.until(gesamt.ende)} · Arbeitsbereich ${tower.name} · ${tower.anfragen} Anfragen` }),
-        Dom.el('strong', { class: 'cost__big', text: money(gesamt.verbraucht) }),
+        Dom.el('strong', { class: `cost__big rail__rest--${gesamt.rest <= 0 ? 'danger' : 'warning'}`, text: money(gesamt.verbraucht) }),
         Dom.el('span', { class: 'setup__meta', text: `Console ${money(tower.kosten)} bis ${gesamt.console.bis} · Tower zählt live ${money(this.data.gesamt.verbraucht)} · es gilt die höhere` }),
         bar(gesamt.verbraucht, gesamt.budget),
         Dom.el('span', { class: 'setup__meta', text: `${money(gesamt.rest)} übrig von ${money(gesamt.budget)} bis ${TowerView.until(gesamt.ende)}` })
