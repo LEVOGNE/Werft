@@ -1,0 +1,95 @@
+{
+ "zeit": 1796807730.25,
+ "monat": "2026-12",
+ "bereiche": [
+  {
+   "id": "ws1",
+   "name": "Default",
+   "tower": false,
+   "kosten": 2.0,
+   "heute": 0.0,
+   "anfragen": 2
+  },
+  {
+   "id": "ws2",
+   "name": "Werft",
+   "tower": true,
+   "kosten": 11.85,
+   "heute": 0.26,
+   "anfragen": 14
+  },
+  {
+   "id": "ws3",
+   "name": "",
+   "tower": false,
+   "kosten": 0.0,
+   "heute": 0.0,
+   "anfragen": 0
+  }
+ ],
+ "tower": {
+  "id": "ws2",
+  "name": "Werft",
+  "tower": true,
+  "kosten": 11.85,
+  "heute": 0.26,
+  "anfragen": 14
+ },
+ "stand": "2026-12-09T10:00:00Z",
+ "gesamt": 13.85,
+ "anfragen": 16,
+ "heute": 0.26,
+ "vormonat": 100.0,
+ "modelle": [
+  {
+   "name": "claude-haiku",
+   "kosten": 9.0,
+   "anfragen": 4
+  },
+  {
+   "name": "claude-opus",
+   "kosten": 7.0,
+   "anfragen": 0
+  },
+  {
+   "name": "claude-sonnet",
+   "kosten": 0.0,
+   "anfragen": 0
+  }
+ ],
+ "schluessel": [
+  {
+   "id": "k1",
+   "name": "Tower",
+   "hinweis": "sk-ant-api03-Wer...XYZ",
+   "status": "active",
+   "kosten": 13.35,
+   "anfragen": 13
+  },
+  {
+   "id": "k2",
+   "name": "Alt",
+   "hinweis": "sk-ant-api03-abc...def",
+   "status": "inactive",
+   "kosten": 0.0,
+   "anfragen": 0
+  },
+  {
+   "id": "ohne",
+   "name": "ohne Schlüssel",
+   "hinweis": "",
+   "status": "",
+   "kosten": 0.5,
+   "anfragen": 2
+  },
+  {
+   "id": "k9",
+   "name": "gelöschter Schlüssel",
+   "hinweis": "",
+   "status": "",
+   "kosten": 0.0,
+   "anfragen": 1
+  }
+ ],
+ "fehler": ""
+}

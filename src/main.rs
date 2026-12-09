@@ -933,6 +933,18 @@ impl Uhr {
         Self::tage(jahr, monat + 1, 1)
     }
 
+    fn mitternacht(tage: i64) -> i64 {
+        let lokal = tage.clamp(Self::ERSTE.div_euclid(Self::TAG), Self::LETZTE.div_euclid(Self::TAG)) * Self::TAG;
+        [Self::WINTERZEIT, Self::SOMMERZEIT].into_iter().map(|versatz| lokal - versatz).find(|utc| lokal - Self::versatz(*utc) == *utc).unwrap_or(lokal - Self::WINTERZEIT)
+    }
+
+    fn utc_text(sekunden: i64) -> String {
+        let sekunden = sekunden.clamp(Self::ERSTE, Self::LETZTE);
+        let (jahr, monat, tag) = Self::datum(sekunden.div_euclid(Self::TAG));
+        let rest = sekunden.rem_euclid(Self::TAG);
+        format!("{jahr:04}-{monat:02}-{tag:02}T{:02}:{:02}:{:02}Z", rest / 3_600, rest % 3_600 / 60, rest % 60)
+    }
+
     fn wochentag(tage: i64) -> i64 {
         (tage + 3).rem_euclid(7)
     }
@@ -2248,6 +2260,15 @@ impl Befehl {
     }
 
     fn ausfuehren(&self, prozess: &impl Prozess) -> Result<String, Fehlschlag> {
+        let ausgabe = self.roh(prozess)?;
+        if ausgabe.code != 0 {
+            let meldung = if ausgabe.fehler.is_empty() { &ausgabe.aus } else { &ausgabe.fehler };
+            return Err(Fehlschlag::Code { kopf: self.kopf(), meldung: Self::ende(meldung) });
+        }
+        Ok(ausgabe.aus.trim().to_string())
+    }
+
+    fn roh(&self, prozess: &impl Prozess) -> Result<Ausgabe, Fehlschlag> {
         let gebrochen = self.broken();
         if !gebrochen.is_empty() {
             let fehlschlag = Fehlschlag::Start { kopf: self.kopf(), grund: gebrochen.join("; ") };
@@ -2262,12 +2283,7 @@ impl Befehl {
             Err(fehlschlag) => fehlschlag.to_string(),
         };
         Self::log(&self.kopf(), &[("wo", &self.wo()), ("dauer", &dauer), ("ergebnis", &bericht)]);
-        let ausgabe = ergebnis?;
-        if ausgabe.code != 0 {
-            let meldung = if ausgabe.fehler.is_empty() { &ausgabe.aus } else { &ausgabe.fehler };
-            return Err(Fehlschlag::Code { kopf: self.kopf(), meldung: Self::ende(meldung) });
-        }
-        Ok(ausgabe.aus.trim().to_string())
+        ergebnis
     }
 }
 
@@ -4783,6 +4799,846 @@ impl<A: Anfrage, B: Besitzer> Tresor<A, B> {
     }
 }
 
+type Posten = (JsonWert, f64, i64);
+
+struct Console<A: Anfrage = Https> {
+    schluessel: String,
+    wurzel: PathBuf,
+    anfrage: A,
+    uhr: fn() -> f64,
+}
+
+impl<A: Anfrage> Part for Console<A> {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Console";
+}
+
+impl<A: Anfrage> Domain for Console<A> {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Console {
+    fn neu(schluessel: &str) -> Self {
+        Self::mit(schluessel, PathBuf::from("/"), Https, Uhr::jetzt)
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<A: Anfrage> Console<A> {
+    const API: &'static str = "https://api.anthropic.com/v1/organizations";
+    const BETA: &'static str = "analytics-usage-cost-2026-08-24";
+    const VERSION: &'static str = "2023-06-01";
+    const ZEIT: Duration = Duration::from_secs(30);
+    const AUSZUG: usize = 200;
+    const FEHLERTEXT: usize = 300;
+    const KOSTENSEITE: &'static str = "1000";
+    const LISTENSEITE: &'static str = "100";
+    const STUNDE: i64 = 3_600;
+    const CENT: f64 = 100.0;
+    const RECHT: u32 = 0o644;
+    const OHNE: &'static str = "ohne";
+    const GESAMT: &'static str = "gesamt";
+    const STANDARD: &'static str = "Default";
+
+    fn mit(schluessel: &str, wurzel: PathBuf, anfrage: A, uhr: fn() -> f64) -> Self {
+        if !schluessel.is_empty() {
+            Log::verbergen(schluessel);
+        }
+        Self { schluessel: schluessel.to_string(), wurzel, anfrage, uhr }
+    }
+
+    fn ort(&self, fest: &str) -> PathBuf {
+        self.wurzel.join(fest.trim_start_matches('/'))
+    }
+
+    fn kodieren(parameter: &[(&str, String)]) -> String {
+        let plus = |text: &str| {
+            let mut aus = String::new();
+            for byte in text.bytes() {
+                match byte {
+                    b' ' => aus.push('+'),
+                    _ if byte.is_ascii_alphanumeric() || b"_.-~".contains(&byte) => aus.push(char::from(byte)),
+                    _ => {
+                        let _ = write!(aus, "%{byte:02X}");
+                    }
+                }
+            }
+            aus
+        };
+        parameter.iter().map(|(name, wert)| format!("{}={}", plus(name), plus(wert))).collect::<Vec<_>>().join("&")
+    }
+
+    fn text(wert: &JsonWert) -> String {
+        match wert {
+            JsonWert::Text(text) => text.clone(),
+            anders => JsonSchreiber::ZEILE.text(anders),
+        }
+    }
+
+    fn selbe(links: &JsonWert, rechts: &JsonWert) -> bool {
+        JsonSchreiber::ZEILE.text(links) == JsonSchreiber::ZEILE.text(rechts)
+    }
+
+    fn holen(&self, pfad: &str, parameter: &[(&str, String)]) -> Result<JsonWert, String> {
+        let gesuch = Gesuch::neu("GET", format!("{}{pfad}?{}", Self::API, Self::kodieren(parameter)), Self::ZEIT)
+            .mit_kopf("x-api-key", &self.schluessel)
+            .mit_kopf("anthropic-version", Self::VERSION)
+            .mit_kopf("anthropic-beta", Self::BETA);
+        let antwort = gesuch.schicken(&self.anfrage).map_err(|fehler| fehler.to_string())?;
+        Self::antwort(&antwort)
+    }
+
+    fn antwort(antwort: &Antwort) -> Result<JsonWert, String> {
+        if !antwort.erfolg() {
+            let auszug = &antwort.inhalt[..antwort.inhalt.len().min(Self::AUSZUG)];
+            return Err(format!("Console antwortet mit Code {}: {}", antwort.code, String::from_utf8_lossy(auszug)));
+        }
+        if antwort.inhalt.is_empty() {
+            return Ok(JsonWert::Tafel(Vec::new()));
+        }
+        match JsonLeser::lesen(&antwort.inhalt).map_err(|grund| format!("Console-Antwort ist kein JSON: {grund}"))? {
+            tafel @ JsonWert::Tafel(_) => Ok(tafel),
+            _ => Err("Console-Antwort ist keine Tafel".into()),
+        }
+    }
+
+    fn liste<'a>(daten: &'a JsonWert, feld: &str) -> Result<&'a [JsonWert], String> {
+        match daten.feld(feld) {
+            None => Ok(&[]),
+            Some(JsonWert::Liste(werte)) => Ok(werte),
+            Some(_) => Err(format!("Console-Antwort: {feld} ist keine Liste")),
+        }
+    }
+
+    fn tafel<'a>(wert: Option<&'a JsonWert>, was: &str) -> Result<Option<&'a JsonWert>, String> {
+        match wert {
+            Some(tafel @ JsonWert::Tafel(_)) => Ok(Some(tafel)),
+            Some(anders) if KiKasse::wahr(anders) => Err(format!("Console-Antwort: {was} ist keine Tafel")),
+            _ => Ok(None),
+        }
+    }
+
+    fn betrag(wert: Option<&JsonWert>) -> Result<f64, String> {
+        let wert = wert.filter(|wert| KiKasse::wahr(wert));
+        match wert {
+            None => Ok(0.0),
+            Some(JsonWert::Wahrheit(wahr)) => Ok(f64::from(u8::from(*wahr))),
+            Some(JsonWert::Komma(zahl)) => Ok(*zahl),
+            Some(JsonWert::Ganz(ziffern)) => ziffern.parse().map_err(|_| format!("Betrag ist keine Zahl: {ziffern}")),
+            Some(JsonWert::Text(text)) => text.trim().parse().map_err(|_| format!("could not convert string to float: '{text}'")),
+            Some(_) => Err("Betrag ist keine Zahl".into()),
+        }
+    }
+
+    fn anzahl(wert: Option<&JsonWert>) -> Result<i64, String> {
+        let wert = wert.filter(|wert| KiKasse::wahr(wert));
+        match wert {
+            None => Ok(0),
+            Some(JsonWert::Wahrheit(wahr)) => Ok(i64::from(*wahr)),
+            Some(JsonWert::Ganz(ziffern)) => ziffern.parse().map_err(|_| format!("Anfragen außerhalb des Bereichs: {ziffern}")),
+            Some(JsonWert::Komma(zahl)) if zahl.is_finite() && zahl.trunc().abs() < 9.0e18 => Ok(zahl.trunc() as i64),
+            Some(JsonWert::Text(text)) => text.trim().parse().map_err(|_| format!("invalid literal for int() with base 10: '{text}'")),
+            Some(_) => Err("Anfragen sind keine ganze Zahl".into()),
+        }
+    }
+
+    fn buchen(summen: &mut Vec<Posten>, kennung: JsonWert, kosten: f64, anfragen: i64) {
+        match summen.iter_mut().find(|(vorhanden, _, _)| Self::selbe(vorhanden, &kennung)) {
+            Some(posten) => {
+                posten.1 += kosten;
+                posten.2 = posten.2.saturating_add(anfragen);
+            }
+            None => summen.push((kennung, kosten, anfragen)),
+        }
+    }
+
+    fn seite(daten: &JsonWert, gruppe: Option<&str>, summen: &mut Vec<Posten>) -> Result<(), String> {
+        for zeile in Self::liste(daten, "data")? {
+            if !matches!(zeile, JsonWert::Tafel(_)) {
+                return Err("Console-Antwort: Zeile ist keine Tafel".into());
+            }
+            let kosten = Self::tafel(zeile.feld("cost"), "cost")?;
+            let kennung = match gruppe {
+                Some(gruppe) => Self::tafel(zeile.feld("group"), "group")?.and_then(|tafel| tafel.feld(gruppe)).cloned().unwrap_or(JsonWert::Nichts),
+                None => JsonWert::Text(Self::GESAMT.into()),
+            };
+            let kennung = if KiKasse::wahr(&kennung) { kennung } else { JsonWert::Text(Self::OHNE.into()) };
+            let betrag = Self::betrag(kosten.and_then(|kosten| kosten.feld("amount")))? / Self::CENT;
+            let anfragen = Self::anzahl(kosten.and_then(|kosten| kosten.feld("requests")))?;
+            Self::buchen(summen, kennung, betrag, anfragen);
+        }
+        Ok(())
+    }
+
+    fn kosten(&self, anfang: i64, ende: i64, gruppe: Option<&str>) -> Result<(Vec<Posten>, JsonWert), String> {
+        let mut summen = Vec::new();
+        let mut stand = JsonWert::Nichts;
+        if anfang >= ende {
+            return Ok((summen, stand));
+        }
+        let mut seite: Option<JsonWert> = None;
+        loop {
+            let mut parameter = vec![("starting_at", Uhr::utc_text(anfang)), ("ending_at", Uhr::utc_text(ende)), ("limit", Self::KOSTENSEITE.into())];
+            if let Some(gruppe) = gruppe {
+                parameter.push(("group_by[]", gruppe.into()));
+            }
+            if let Some(seite) = seite.as_ref().filter(|seite| KiKasse::wahr(seite)) {
+                parameter.push(("page", Self::text(seite)));
+            }
+            let daten = self.holen("/analytics/cost", &parameter)?;
+            if let Some(neu) = daten.feld("data_refreshed_at").filter(|neu| KiKasse::wahr(neu)) {
+                stand = neu.clone();
+            }
+            Self::seite(&daten, gruppe, &mut summen)?;
+            if !daten.feld("has_more").is_some_and(KiKasse::wahr) {
+                return Ok((summen, stand));
+            }
+            let weiter = daten.feld("next_page").cloned().filter(KiKasse::wahr);
+            if weiter.is_none() {
+                return Err("Console meldet weitere Seiten ohne next_page".into());
+            }
+            seite = weiter;
+        }
+    }
+
+    fn summe(summen: &[Posten]) -> (f64, i64) {
+        (Projektliste::runden(KiKasse::summe(summen.iter().map(|posten| posten.1))), summen.iter().fold(0_i64, |summe, posten| summe.saturating_add(posten.2)))
+    }
+
+    fn posten<'a>(summen: &'a [Posten], kennung: &JsonWert) -> Option<&'a Posten> {
+        summen.iter().find(|(vorhanden, _, _)| Self::selbe(vorhanden, kennung))
+    }
+
+    fn schluessel_liste(&self) -> Result<Vec<JsonWert>, String> {
+        let mut liste: Vec<JsonWert> = Vec::new();
+        let mut nach: Option<JsonWert> = None;
+        loop {
+            let mut parameter = vec![("limit", Self::LISTENSEITE.to_string())];
+            if let Some(nach) = &nach {
+                parameter.push(("after_id", Self::text(nach)));
+            }
+            let daten = self.holen("/api_keys", &parameter)?;
+            liste.extend(Self::liste(&daten, "data")?.iter().cloned());
+            if !daten.feld("has_more").is_some_and(KiKasse::wahr) || liste.is_empty() {
+                return Ok(liste);
+            }
+            let weiter = daten.feld("last_id").filter(|wert| KiKasse::wahr(wert)).or_else(|| liste.last().and_then(|letzter| letzter.feld("id"))).cloned().filter(KiKasse::wahr);
+            if weiter.is_none() {
+                return Err("Console meldet weitere Schlüssel ohne last_id".into());
+            }
+            nach = weiter;
+        }
+    }
+
+    fn hinweis(&self) -> String {
+        let tresor = Tresor::mit(self.wurzel.clone(), Https, Chown, self.uhr);
+        match tresor.stand().feld(&Tresor::<Https, Chown>::platz("", "anthropic-key")).and_then(|eintrag| eintrag.feld("hinweis")) {
+            Some(JsonWert::Text(hinweis)) => hinweis.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn bereiche(&self, anfang: i64, tag: i64, jetzt: i64, schluessel: &[JsonWert]) -> Result<Vec<JsonWert>, String> {
+        let daten = self.holen("/workspaces", &[("include_default", "true".into()), ("limit", Self::LISTENSEITE.into())])?;
+        let liste = Self::liste(&daten, "data")?;
+        let kennung = |bereich: &JsonWert| bereich.feld("id").cloned().ok_or_else(|| "Console-Antwort: Arbeitsbereich ohne id".to_string());
+        let standard = match liste.iter().find(|bereich| matches!(bereich.feld("name"), Some(JsonWert::Text(name)) if name == Self::STANDARD)) {
+            Some(bereich) => kennung(bereich)?,
+            None => JsonWert::Text(Self::OHNE.into()),
+        };
+        let (monat, _) = self.kosten(anfang, jetzt, Some("workspace_id"))?;
+        let (heute, _) = self.kosten(tag, jetzt, Some("workspace_id"))?;
+        let hinweis = self.hinweis();
+        let tower = schluessel
+            .iter()
+            .find(|eintrag| !hinweis.is_empty() && matches!(eintrag.feld("partial_key_hint"), Some(JsonWert::Text(teil)) if Tresor::<Https, Chown>::gleich(&hinweis, teil)))
+            .map(|eintrag| eintrag.feld("workspace_id").filter(|wert| KiKasse::wahr(wert)).cloned().unwrap_or_else(|| standard.clone()));
+        let mut ergebnis = Vec::new();
+        for bereich in liste {
+            let id = kennung(bereich)?;
+            let platz = if Self::selbe(&id, &standard) { JsonWert::Text(Self::OHNE.into()) } else { id.clone() };
+            let im_monat = Self::posten(&monat, &platz);
+            let ist_tower = tower.as_ref().is_some_and(|tower| Self::selbe(&id, tower));
+            ergebnis.push(JsonWert::Tafel(vec![
+                ("id".into(), id),
+                ("name".into(), bereich.feld("name").cloned().unwrap_or_else(|| JsonWert::Text(String::new()))),
+                ("tower".into(), JsonWert::Wahrheit(ist_tower)),
+                ("kosten".into(), JsonWert::Komma(Projektliste::runden(im_monat.map_or(0.0, |posten| posten.1)))),
+                ("heute".into(), JsonWert::Komma(Projektliste::runden(Self::posten(&heute, &platz).map_or(0.0, |posten| posten.1)))),
+                ("anfragen".into(), JsonWert::Ganz(im_monat.map_or(0, |posten| posten.2).to_string())),
+            ]));
+        }
+        Ok(ergebnis)
+    }
+
+    fn eintrag(id: JsonWert, name: JsonWert, hinweis: JsonWert, status: JsonWert, kosten: f64, anfragen: i64) -> JsonWert {
+        JsonWert::Tafel(vec![
+            ("id".into(), id),
+            ("name".into(), name),
+            ("hinweis".into(), hinweis),
+            ("status".into(), status),
+            ("kosten".into(), JsonWert::Komma(Projektliste::runden(kosten))),
+            ("anfragen".into(), JsonWert::Ganz(anfragen.to_string())),
+        ])
+    }
+
+    fn bericht(&self, jetzt: f64) -> Result<JsonWert, String> {
+        let sekunde = if jetzt.is_finite() { (jetzt.floor() as i64).clamp(Uhr::ERSTE, Uhr::LETZTE - Self::STUNDE) } else { 0 };
+        let heute_tag = Uhr::ortstag(sekunde);
+        let monatsanfang = Uhr::monatsanfang(heute_tag);
+        let ende = sekunde.div_euclid(Self::STUNDE) * Self::STUNDE + Self::STUNDE;
+        let anfang = Uhr::mitternacht(monatsanfang);
+        let tag = Uhr::mitternacht(heute_tag);
+        let vorher = Uhr::mitternacht(Uhr::monatsanfang(monatsanfang - 1));
+        let (mut schluesselkosten, stand) = self.kosten(anfang, ende, Some("api_key_id"))?;
+        let (modelle, _) = self.kosten(anfang, ende, Some("model"))?;
+        let (heute, _) = self.kosten(tag, ende, None)?;
+        let (vormonat, _) = self.kosten(vorher, anfang, None)?;
+        let roh = self.schluessel_liste()?;
+        let bereiche = self.bereiche(anfang, tag, ende, &roh)?;
+        let leer = || JsonWert::Text(String::new());
+        let mut schluessel = Vec::new();
+        for eintrag in &roh {
+            if !matches!(eintrag, JsonWert::Tafel(_)) {
+                return Err("Console-Antwort: Schlüssel ist keine Tafel".into());
+            }
+            let id = eintrag.feld("id").cloned().unwrap_or(JsonWert::Nichts);
+            let stelle = if matches!(id, JsonWert::Nichts) { None } else { schluesselkosten.iter().position(|(kennung, _, _)| Self::selbe(kennung, &id)) };
+            let (_, kosten, anfragen) = stelle.map_or((JsonWert::Nichts, 0.0, 0), |stelle| schluesselkosten.remove(stelle));
+            let feld = |name: &str| eintrag.feld(name).cloned().unwrap_or_else(leer);
+            schluessel.push(Self::eintrag(id, feld("name"), feld("partial_key_hint"), feld("status"), kosten, anfragen));
+        }
+        for (kennung, kosten, anfragen) in schluesselkosten {
+            let name = if Self::selbe(&kennung, &JsonWert::Text(Self::OHNE.into())) { "ohne Schlüssel" } else { "gelöschter Schlüssel" };
+            schluessel.push(Self::eintrag(kennung, JsonWert::Text(name.into()), leer(), leer(), kosten, anfragen));
+        }
+        let mut je_id: Vec<Posten> = Vec::new();
+        for eintrag in &schluessel {
+            let id = eintrag.feld("id").cloned().unwrap_or(JsonWert::Nichts);
+            let kosten = KiKasse::zahl(eintrag.feld("kosten"));
+            let anfragen = Self::anzahl(eintrag.feld("anfragen"))?;
+            match je_id.iter_mut().find(|(vorhanden, _, _)| Self::selbe(vorhanden, &id)) {
+                Some(posten) => {
+                    posten.1 = kosten;
+                    posten.2 = anfragen;
+                }
+                None => je_id.push((id, kosten, anfragen)),
+            }
+        }
+        let monat = Self::summe(&je_id);
+        let ganz = Self::summe(&self.kosten(anfang, ende, None)?.0);
+        let monat = if ganz.0 > monat.0 { ganz } else { monat };
+        let tower = bereiche.iter().find(|bereich| matches!(bereich.feld("tower"), Some(JsonWert::Wahrheit(true)))).cloned().unwrap_or(JsonWert::Nichts);
+        let mut modellliste: Vec<Posten> = modelle.into_iter().map(|(name, kosten, anfragen)| (name, Projektliste::runden(kosten), anfragen)).collect();
+        modellliste.sort_by(|links, rechts| (-links.1).partial_cmp(&-rechts.1).unwrap_or(std::cmp::Ordering::Equal));
+        let modelle = modellliste
+            .into_iter()
+            .map(|(name, kosten, anfragen)| JsonWert::Tafel(vec![("name".into(), name), ("kosten".into(), JsonWert::Komma(kosten)), ("anfragen".into(), JsonWert::Ganz(anfragen.to_string()))]))
+            .collect();
+        Ok(JsonWert::Tafel(vec![
+            ("zeit".into(), JsonWert::Komma(jetzt)),
+            ("monat".into(), JsonWert::Text(Uhr::monattext(heute_tag))),
+            ("bereiche".into(), JsonWert::Liste(bereiche)),
+            ("tower".into(), tower),
+            ("stand".into(), stand),
+            ("gesamt".into(), JsonWert::Komma(monat.0)),
+            ("anfragen".into(), JsonWert::Ganz(monat.1.to_string())),
+            ("heute".into(), JsonWert::Komma(Self::summe(&heute).0)),
+            ("vormonat".into(), JsonWert::Komma(Self::summe(&vormonat).0)),
+            ("modelle".into(), JsonWert::Liste(modelle)),
+            ("schluessel".into(), JsonWert::Liste(schluessel)),
+            ("fehler".into(), JsonWert::Text(String::new())),
+        ]))
+    }
+
+    fn abfragen(&self) -> Result<i32, String> {
+        let beginn = Instant::now();
+        let jetzt = (self.uhr)();
+        let ergebnis = self.bericht(jetzt).unwrap_or_else(|fehler| {
+            let fehler: String = fehler.chars().take(Self::FEHLERTEXT).collect();
+            JsonWert::Tafel(vec![("zeit".into(), JsonWert::Komma(jetzt)), ("fehler".into(), JsonWert::Text(fehler))])
+        });
+        let ziel = self.ort(Ort::CONSOLE);
+        JsonSchreiber::DATEI.ablegen_mit(&ziel, &ergebnis, Some(Self::RECHT)).map_err(|fehler| format!("{} nicht geschrieben: {fehler}", ziel.display()))?;
+        let bericht = match ergebnis.feld("fehler") {
+            Some(JsonWert::Text(fehler)) if !fehler.is_empty() => format!("gescheitert: {fehler}"),
+            _ => format!(
+                "Monat {} €, {} Anfragen",
+                JsonSchreiber::ZEILE.text(ergebnis.feld("gesamt").unwrap_or(&JsonWert::Nichts)),
+                JsonSchreiber::ZEILE.text(ergebnis.feld("anfragen").unwrap_or(&JsonWert::Nichts))
+            ),
+        };
+        Self::log("abfragen", &[("wo", &ziel.to_string_lossy()), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &bericht)]);
+        Ok(0)
+    }
+}
+
+struct Startpaket {
+    quelle: PathBuf,
+    heim: PathBuf,
+    root: fn() -> bool,
+}
+
+impl Part for Startpaket {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Startpaket";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule {
+            text: "Die Quelle ist ein Startpaket mit CLAUDE.md, starter/ und Riegeln",
+            holds: |paket| {
+                paket.quelle.join("CLAUDE.md").is_file() && paket.quelle.join("starter").join("app.js").is_file() && paket.quelle.join(".claude").join("hooks").join("design-guard.sh").is_file()
+            },
+        },
+        Rule { text: "Das Einrichten läuft als root, damit die KI ihre Gesetze nicht ändern kann", holds: |paket| (paket.root)() },
+    ];
+}
+
+impl Domain for Startpaket {}
+
+impl Startpaket {
+    const TEXT: &'static [&'static str] = &["md", "sh", "js", "mjs", "css", "html", "py", "rs", "toml", "json", "webmanifest", "svg", "txt", "yml", "yaml"];
+    const WEG: &'static [&'static str] = &["target", "node_modules", ".venv", "__pycache__", ".DS_Store", ".git", "*.db", "*.sqlite*"];
+    const RIEGEL: &'static str = "/.claude/hooks/";
+    const HERKUNFT: &'static str = "liegt zentral unter `";
+    const SKRIPT: &'static str = "sh";
+    const SPRACHE_MAC: &'static str = "en_US.UTF-8";
+    const SPRACHE_TOWER: &'static str = "C.UTF-8";
+    const ORDNERRECHT: u32 = 0o755;
+    const SKRIPTRECHT: u32 = 0o755;
+    const DATEIRECHT: u32 = 0o644;
+    const HAKENZEIT: &'static str = "10";
+    const STATUS: &'static str = "/proc/self/status";
+    const TOWER: &'static str = concat!(
+        "# TOWER-BETRIEB\n\n",
+        "Gilt zusätzlich zu allen Gesetzen unten und geht bei Widerspruch vor.\n\n",
+        "- Du arbeitest unbeaufsichtigt auf dem Tower, im Auftrag der Prüfstrecke. Niemand kann dir antworten: ",
+        "keine Rückfragen, kein Dev-Server zum Zeigen, kein MVP zum Bestätigen. Wo die Gesetze „vorher fragen“ ",
+        "oder „Optionen vorlegen“ verlangen, wählst du die Empfehlung und schreibst Wahl und Grund in deinen ",
+        "Bericht.\n",
+        "- Du committest, pushst und veröffentlichst nie. Das macht allein das feste Programm des Towers, erst ",
+        "nachdem Format, Clippy, Tests, Miri und Fuzz grün sind.\n",
+        "- QND und BIN WEG gibt es hier nicht. Es gilt immer der vollständige, professionelle Ausbau.\n",
+        "- Das Startpaket liegt unter `/srv/pruef/claude`. Jeder Verweis auf `STARTUP.md`, `ORDNUNG.md`, ",
+        "`DESIGN.md`, `DEPS.md`, `starter/` und die Riegel meint die Dateien dort. Die Erfahrungen des Nutzers ",
+        "stehen in `/srv/pruef/claude/tasks/lessons.md`: Lies sie, bevor du baust, und wende sie an.\n",
+        "- Die Entwicklungsumgebung ist hier Linux (Ubuntu), nicht macOS. Werkzeuge und Package-Manager-Gesetz ",
+        "gelten trotzdem. Vorhanden: Rust über rustup (cargo, clippy, rustfmt, Miri), Python 3.14 mit uv und ",
+        "pyright, Node 24.20.0 über NVM mit pnpm 11.24.0, Playwright mit Chromium Headless für Oberflächentests ",
+        "(nur headless, nie ein sichtbares Fenster). Die Projektsprache steht am Anfang jedes Auftrags.\n",
+        "- Gibt es im Projekt eine eigene `CLAUDE.md`, gilt sie für das Projekt; diese Gesetze gelten darüber.\n\n",
+        "---\n\n",
+    );
+
+    fn neu(quelle: PathBuf) -> Self {
+        Self::mit(quelle, PathBuf::from(Ort::PRUEF), Self::als_root)
+    }
+
+    fn mit(quelle: PathBuf, heim: PathBuf, root: fn() -> bool) -> Self {
+        Self { quelle, heim, root }
+    }
+
+    fn als_root() -> bool {
+        fs::read_to_string(Self::STATUS).ok().and_then(|text| Self::effektiv(&text)) == Some(0)
+    }
+
+    fn effektiv(status: &str) -> Option<u32> {
+        let zeile = status.lines().find_map(|zeile| zeile.strip_prefix("Uid:"))?;
+        zeile.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    fn ziel(&self) -> PathBuf {
+        self.heim.join("claude")
+    }
+
+    fn konfig(&self) -> PathBuf {
+        self.heim.join(".claude")
+    }
+
+    fn herkunft(text: &str) -> String {
+        let mut rest = text;
+        while let Some(stelle) = rest.find(Self::HERKUNFT) {
+            rest = &rest[stelle + Self::HERKUNFT.len()..];
+            if let Some(ende) = rest.find('`').filter(|ende| *ende > 0) {
+                return rest[..ende].trim_end_matches('/').to_string();
+            }
+        }
+        String::new()
+    }
+
+    fn weg(name: &OsStr) -> bool {
+        let name = name.to_string_lossy();
+        Self::WEG.iter().any(|muster| Projekt::passt(&name, muster))
+    }
+
+    fn anpassen(&self, datei: &Path, roh: &[u8], herkunft: &str) -> Option<String> {
+        let endung = datei.extension().and_then(OsStr::to_str)?;
+        if !Self::TEXT.contains(&endung) {
+            return None;
+        }
+        let text = String::from_utf8_lossy(roh);
+        let mut angepasst = if herkunft.is_empty() { text.to_string() } else { text.replace(herkunft, &self.ziel().to_string_lossy()) };
+        if endung == Self::SKRIPT {
+            angepasst = angepasst.replace(Self::SPRACHE_MAC, Self::SPRACHE_TOWER);
+        }
+        (angepasst != text).then_some(angepasst)
+    }
+
+    fn zeiten(quelle: &fs::Metadata, ziel: &Path) -> io::Result<()> {
+        let zeiten = fs::FileTimes::new().set_accessed(quelle.accessed()?).set_modified(quelle.modified()?);
+        fs::File::open(ziel)?.set_times(zeiten)
+    }
+
+    fn kopieren(&self, von: &Path, nach: &Path, herkunft: &str) -> io::Result<usize> {
+        fs::create_dir(nach)?;
+        let mut eintraege: Vec<fs::DirEntry> = fs::read_dir(von)?.collect::<io::Result<_>>()?;
+        eintraege.sort_by_key(fs::DirEntry::file_name);
+        let mut dateien = 0;
+        for eintrag in eintraege {
+            if Self::weg(&eintrag.file_name()) {
+                continue;
+            }
+            let quelle = eintrag.path();
+            let ziel = nach.join(eintrag.file_name());
+            let art = eintrag.file_type()?;
+            if art.is_symlink() {
+                Self::log("ausgelassen", &[("wo", &quelle.to_string_lossy()), ("ergebnis", "Verweis wird nicht kopiert")]);
+            } else if art.is_dir() {
+                dateien += self.kopieren(&quelle, &ziel, herkunft)?;
+            } else if art.is_file() {
+                let roh = fs::read(&quelle)?;
+                let angepasst = self.anpassen(&quelle, &roh, herkunft);
+                fs::write(&ziel, angepasst.as_ref().map_or(roh.as_slice(), String::as_bytes))?;
+                let skript = ziel.extension() == Some(OsStr::new(Self::SKRIPT));
+                fs::set_permissions(&ziel, fs::Permissions::from_mode(if skript { Self::SKRIPTRECHT } else { Self::DATEIRECHT }))?;
+                if angepasst.is_none() {
+                    Self::zeiten(&eintrag.metadata()?, &ziel)?;
+                }
+                dateien += 1;
+            }
+        }
+        fs::set_permissions(nach, fs::Permissions::from_mode(Self::ORDNERRECHT))?;
+        Self::zeiten(&fs::metadata(von)?, nach)?;
+        Ok(dateien)
+    }
+
+    fn riegel(ziel: &Path) -> JsonWert {
+        let pfad = format!("{}{}", ziel.to_string_lossy(), Self::RIEGEL);
+        let haken = |befehl: &str| {
+            JsonWert::Tafel(vec![
+                ("type".into(), JsonWert::Text("command".into())),
+                ("command".into(), JsonWert::Text(format!("{pfad}{befehl}"))),
+                ("timeout".into(), JsonWert::Ganz(Self::HAKENZEIT.into())),
+            ])
+        };
+        let gruppe = |matcher: Option<&str>, haken: Vec<JsonWert>| {
+            let mut paare = matcher.map(|matcher| vec![("matcher".to_string(), JsonWert::Text(matcher.into()))]).unwrap_or_default();
+            paare.push(("hooks".into(), JsonWert::Liste(haken)));
+            JsonWert::Tafel(paare)
+        };
+        JsonWert::Tafel(vec![(
+            "hooks".into(),
+            JsonWert::Tafel(vec![
+                ("SessionStart".into(), JsonWert::Liste(vec![gruppe(None, vec![haken("design-guard.sh session")])])),
+                (
+                    "PreToolUse".into(),
+                    JsonWert::Liste(vec![
+                        gruppe(Some("Bash"), vec![haken("shell-guard.sh"), haken("design-guard.sh bash")]),
+                        gruppe(Some("Write|Edit|NotebookEdit|MultiEdit"), vec![haken("design-guard.sh write")]),
+                    ]),
+                ),
+            ]),
+        )])
+    }
+
+    fn schreiben(ziel: &Path, inhalt: &str) -> io::Result<()> {
+        let mut name = ziel.file_name().map(OsStr::to_os_string).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Ziel ohne Dateinamen"))?;
+        name.push(".neu");
+        let zwischen = ziel.with_file_name(name);
+        fs::write(&zwischen, inhalt)?;
+        fs::set_permissions(&zwischen, fs::Permissions::from_mode(Self::DATEIRECHT))?;
+        fs::rename(&zwischen, ziel)
+    }
+
+    fn austauschen(&self, herkunft: &str) -> io::Result<usize> {
+        let ziel = self.ziel();
+        let neu = self.heim.join("claude.neu");
+        let alt = self.heim.join("claude.alt");
+        for ordner in [&neu, &alt] {
+            let _ = fs::remove_dir_all(ordner);
+        }
+        let dateien = match self.kopieren(&self.quelle, &neu, herkunft) {
+            Ok(dateien) => dateien,
+            Err(fehler) => {
+                let _ = fs::remove_dir_all(&neu);
+                return Err(fehler);
+            }
+        };
+        if ziel.exists() {
+            fs::rename(&ziel, &alt)?;
+        }
+        fs::rename(&neu, &ziel)?;
+        let _ = fs::remove_dir_all(&alt);
+        Ok(dateien)
+    }
+
+    fn einrichten(&self, aus: &mut dyn io::Write) -> Result<i32, String> {
+        let beginn = Instant::now();
+        let wo = self.quelle.to_string_lossy().into_owned();
+        let gebrochen = self.broken();
+        if !gebrochen.is_empty() {
+            let grund = gebrochen.join("; ");
+            Self::log("einrichten", &[("wo", &wo), ("dauer", "0.0 s"), ("ergebnis", &format!("abgelehnt: {grund}"))]);
+            writeln!(aus, "{grund}").map_err(|fehler| format!("Ausgabe nicht möglich: {fehler}"))?;
+            return Ok(2);
+        }
+        let ergebnis = self.ausfuehren();
+        let bericht = match &ergebnis {
+            Ok(dateien) => format!("Startpaket eingerichtet: {dateien} Dateien, Gesetze und Riegel für die KI aktiv"),
+            Err(fehler) => format!("gescheitert: {fehler}"),
+        };
+        Self::log("einrichten", &[("wo", &wo), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &bericht)]);
+        ergebnis.map_err(|fehler| format!("Startpaket aus {wo} nicht eingerichtet: {fehler}"))?;
+        writeln!(aus, "{bericht}").map_err(|fehler| format!("Ausgabe nicht möglich: {fehler}"))?;
+        Ok(0)
+    }
+
+    fn ausfuehren(&self) -> io::Result<usize> {
+        let herkunft = Self::herkunft(&String::from_utf8_lossy(&fs::read(self.quelle.join("CLAUDE.md"))?));
+        let dateien = self.austauschen(&herkunft)?;
+        let konfig = self.konfig();
+        if let Err(fehler) = fs::create_dir(&konfig)
+            && !(fehler.kind() == io::ErrorKind::AlreadyExists && konfig.is_dir())
+        {
+            return Err(fehler);
+        }
+        let gesetze = fs::read_to_string(self.ziel().join("CLAUDE.md"))?;
+        Self::schreiben(&konfig.join("CLAUDE.md"), &format!("{}{gesetze}", Self::TOWER))?;
+        Self::schreiben(&konfig.join("settings.json"), &JsonSchreiber::DATEI.text(&Self::riegel(&self.ziel())))?;
+        Ok(dateien)
+    }
+}
+
+struct Tower<P: Prozess = Prozesse> {
+    wurzel: PathBuf,
+    dienste: Vec<(String, String)>,
+    prozess: P,
+}
+
+impl<P: Prozess> Part for Tower<P> {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Tower";
+}
+
+impl<P: Prozess> Domain for Tower<P> {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Tower {
+    fn neu() -> Self {
+        Self::mit(PathBuf::from("/"), &Einstellungen::laden(), Prozesse)
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<P: Prozess> Tower<P> {
+    const DIENSTE: &'static [(&'static str, &'static str)] = &[
+        ("pruef-lauf.timer", "Prüfstrecke"),
+        ("pruef-nacharbeit.path", "Nacharbeit"),
+        ("freigabe.path", "Briefträger"),
+        ("tresor.path", "Tresor"),
+        ("console.timer", "Console-Abfrage"),
+        ("pruef-seite.service", "Diese Seite"),
+        ("werft-update.path", "Selbst-Update"),
+        ("werft-vorschau-bau.path", "Vorschau"),
+    ];
+    const FUEHLER: &'static [&'static str] = &["k10temp", "coretemp", "zenpower"];
+    const TAETIGKEITEN: &'static [(&'static str, &'static str)] = &[
+        ("strecke.py lauf", "Prüflauf aller Projekte"),
+        ("strecke.py nacharbeit", "Nacharbeit nach einer Ablehnung"),
+        ("claude -p", "KI {modell} arbeitet{ort}"),
+        ("pruefung.py", "Teststeuerung läuft{ort}"),
+        ("miri", "Miri prüft{ort}"),
+        ("fuzz", "Fuzzing läuft{ort}"),
+        ("cargo test", "Tests laufen{ort}"),
+        ("clippy", "Clippy läuft{ort}"),
+    ];
+    const MODELL: &'static str = "--model ";
+    const UNBEKANNT: &'static str = "unbekannt";
+    const BENUTZER: &'static str = "pruef";
+    const TIMER: &'static str = "pruef-lauf.timer";
+    const ZEIT: Duration = Duration::from_secs(5);
+    const KIB: u64 = 1_024;
+    const TAUSEND: f64 = 1_000.0;
+
+    fn mit(wurzel: PathBuf, einstellungen: &Einstellungen, prozess: P) -> Self {
+        let mut dienste: Vec<(String, String)> = Self::DIENSTE.iter().map(|(einheit, titel)| ((*einheit).to_string(), (*titel).to_string())).collect();
+        if let Some(JsonWert::Liste(zusaetzlich)) = einstellungen.wert("dienste") {
+            for eintrag in zusaetzlich {
+                match eintrag {
+                    JsonWert::Liste(paar) if paar.len() == 2 => dienste.push((Console::<Https>::text(&paar[0]), Console::<Https>::text(&paar[1]))),
+                    anders => Self::log("dienst_ungueltig", &[("wo", Ort::EINSTELLUNGEN), ("ergebnis", &JsonSchreiber::ZEILE.text(anders))]),
+                }
+            }
+        }
+        Self { wurzel, dienste, prozess }
+    }
+
+    fn ort(&self, fest: &str) -> PathBuf {
+        self.wurzel.join(fest.trim_start_matches('/'))
+    }
+
+    fn lesen(&self, fest: &str) -> Result<String, String> {
+        let pfad = self.ort(fest);
+        fs::read(&pfad).map(|roh| String::from_utf8_lossy(&roh).into_owned()).map_err(|fehler| format!("{} nicht lesbar: {fehler}", pfad.display()))
+    }
+
+    fn speicher(text: &str) -> Result<Vec<(String, u64)>, String> {
+        text.lines()
+            .map(|zeile| {
+                let (schluessel, rest) = zeile.split_once(':').unwrap_or((zeile, ""));
+                let zahl: i64 = rest.split_whitespace().next().ok_or_else(|| format!("meminfo: Zeile ohne Wert: {zeile}"))?.parse().map_err(|_| format!("meminfo: kein Wert in {zeile}"))?;
+                let bytes = u64::try_from(zahl).ok().and_then(|zahl| zahl.checked_mul(Self::KIB)).ok_or_else(|| format!("meminfo: Wert außerhalb des Bereichs in {zeile}"))?;
+                Ok((schluessel.to_string(), bytes))
+            })
+            .collect()
+    }
+
+    fn erstes(text: &str, datei: &str) -> Result<String, String> {
+        text.split_whitespace().next().map(str::to_string).ok_or_else(|| format!("{datei} ist leer"))
+    }
+
+    fn kerne(text: &str) -> Option<u64> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        text.split(',').try_fold(0_u64, |summe, teil| {
+            let (von, bis) = teil.split_once('-').unwrap_or((teil, teil));
+            let (von, bis): (u64, u64) = (von.parse().ok()?, bis.parse().ok()?);
+            summe.checked_add(bis.checked_sub(von)?.checked_add(1)?)
+        })
+    }
+
+    fn platten(text: &str) -> Result<[(u64, u64); 2], String> {
+        let mut zeilen = text.lines().skip(1).map(|zeile| {
+            let mut teile = zeile.split_whitespace().map(str::parse::<u64>);
+            match (teile.next(), teile.next(), teile.next()) {
+                (Some(Ok(gesamt)), Some(Ok(frei)), None) => Ok((frei, gesamt)),
+                _ => Err(format!("df: unlesbare Zeile: {zeile}")),
+            }
+        });
+        let daten = zeilen.next().ok_or("df: Zeile für /srv fehlt")??;
+        let system = zeilen.next().ok_or("df: Zeile für / fehlt")??;
+        Ok([daten, system])
+    }
+
+    fn zahlen(&self) -> Result<JsonWert, String> {
+        let speicher = Self::speicher(&self.lesen("/proc/meminfo")?)?;
+        let wert = |name: &str| speicher.iter().rev().find(|(schluessel, _)| schluessel == name).map_or(0, |(_, wert)| *wert);
+        let laeuft: f64 = Self::erstes(&self.lesen("/proc/uptime")?, "uptime")?.parse().map_err(|_| "uptime: keine Zahl".to_string())?;
+        let last = Self::erstes(&self.lesen("/proc/loadavg")?, "loadavg")?;
+        let kerne =
+            self.lesen("/sys/devices/system/cpu/online").ok().and_then(|text| Self::kerne(&text)).or_else(|| std::thread::available_parallelism().ok().and_then(|zahl| u64::try_from(zahl.get()).ok()));
+        let df = Befehl::neu([OsString::from("df"), "-B1".into(), "--output=size,avail".into(), self.ort("/srv").into_os_string(), self.ort("/").into_os_string()]).mit_zeit(Self::ZEIT);
+        let [daten, system] = Self::platten(&df.ausfuehren(&self.prozess).map_err(|fehler| fehler.to_string())?)?;
+        let ganz = |zahl: u64| JsonWert::Ganz(zahl.to_string());
+        Ok(JsonWert::Tafel(vec![
+            ("laeuft".into(), JsonWert::Komma(laeuft)),
+            ("last".into(), JsonWert::Text(last)),
+            ("kerne".into(), kerne.map_or(JsonWert::Nichts, ganz)),
+            ("ram_frei".into(), ganz(wert("MemAvailable"))),
+            ("ram_gesamt".into(), ganz(wert("MemTotal"))),
+            ("daten_frei".into(), ganz(daten.0)),
+            ("daten_gesamt".into(), ganz(daten.1)),
+            ("ssd_frei".into(), ganz(system.0)),
+            ("ssd_gesamt".into(), ganz(system.1)),
+            ("temp".into(), self.temperatur().map_or(JsonWert::Nichts, JsonWert::Komma)),
+        ]))
+    }
+
+    fn temperatur(&self) -> Option<f64> {
+        let mut ordner: Vec<PathBuf> =
+            fs::read_dir(self.ort("/sys/class/hwmon")).ok()?.flatten().filter(|eintrag| eintrag.file_name().to_string_lossy().starts_with("hwmon")).map(|eintrag| eintrag.path()).collect();
+        ordner.sort();
+        ordner.iter().find_map(|ordner| {
+            let name = fs::read_to_string(ordner.join("name")).ok()?;
+            if !Self::FUEHLER.contains(&name.trim()) {
+                return None;
+            }
+            let wert: i64 = fs::read_to_string(ordner.join("temp1_input")).ok()?.trim().parse().ok()?;
+            Some(wert as f64 / Self::TAUSEND)
+        })
+    }
+
+    fn dienste(&self) -> JsonWert {
+        let befehl = Befehl::neu(["systemctl", "is-active"].into_iter().map(str::to_string).chain(self.dienste.iter().map(|(einheit, _)| einheit.clone()))).mit_zeit(Self::ZEIT);
+        let antwort = befehl.roh(&self.prozess).map(|ausgabe| ausgabe.aus).unwrap_or_default();
+        let mut zustaende = antwort.split_whitespace().map(str::to_string);
+        JsonWert::Liste(
+            self.dienste.iter().map(|(_, titel)| JsonWert::Liste(vec![JsonWert::Text(titel.clone()), JsonWert::Text(zustaende.next().unwrap_or_else(|| Self::UNBEKANNT.to_string()))])).collect(),
+        )
+    }
+
+    fn wort(text: &str, vor: &str, zeichen: fn(char) -> bool) -> Option<String> {
+        let mut rest = text;
+        while let Some(stelle) = rest.find(vor) {
+            rest = &rest[stelle + vor.len()..];
+            let wort: String = rest.chars().take_while(|einzeln| zeichen(*einzeln)).collect();
+            if !wort.is_empty() {
+                return Some(wort);
+            }
+        }
+        None
+    }
+
+    fn gross(wort: &str) -> String {
+        let mut zeichen = wort.chars();
+        zeichen.next().map_or_else(String::new, |erstes| erstes.to_uppercase().chain(zeichen.flat_map(char::to_lowercase)).collect())
+    }
+
+    fn taetigkeiten(text: &str) -> Vec<(String, u64)> {
+        let kopie = format!("{}/", Ort::KI);
+        let mut gefunden: Vec<(String, u64)> = Vec::new();
+        for zeile in text.lines() {
+            let (sekunden, befehl) = zeile.trim().split_once(' ').unwrap_or((zeile.trim(), ""));
+            let Some((_, vorlage)) = Self::TAETIGKEITEN.iter().find(|(muster, _)| befehl.contains(muster)) else { continue };
+            let modell = Self::wort(befehl, Self::MODELL, |zeichen| zeichen.is_alphanumeric() || zeichen == '_').map(|modell| Self::gross(&modell)).unwrap_or_default();
+            let ort =
+                Self::wort(befehl, &kopie, |zeichen| zeichen.is_ascii_lowercase() || zeichen.is_ascii_digit() || zeichen == '-').map(|kopie| format!(" in der Kopie {kopie}")).unwrap_or_default();
+            let was = vorlage.replace("{modell}", &modell).replace("{ort}", &ort);
+            let zeit = if !sekunden.is_empty() && sekunden.bytes().all(|zeichen| zeichen.is_ascii_digit()) { sekunden.parse().unwrap_or(u64::MAX) } else { 0 };
+            match gefunden.iter_mut().find(|(bekannt, _)| *bekannt == was) {
+                Some(eintrag) => eintrag.1 = eintrag.1.max(zeit),
+                None => gefunden.push((was, zeit)),
+            }
+        }
+        gefunden
+    }
+
+    fn arbeit(&self) -> JsonWert {
+        let befehl = Befehl::neu(["ps", "-u", Self::BENUTZER, "-o", "etimes=,args="]).mit_zeit(Self::ZEIT);
+        let Ok(ausgabe) = befehl.roh(&self.prozess) else { return JsonWert::Liste(Vec::new()) };
+        JsonWert::Liste(
+            Self::taetigkeiten(&ausgabe.aus)
+                .into_iter()
+                .map(|(was, sekunden)| JsonWert::Tafel(vec![("was".into(), JsonWert::Text(was)), ("sekunden".into(), JsonWert::Ganz(sekunden.to_string()))]))
+                .collect(),
+        )
+    }
+
+    fn zeitpunkt(text: &str) -> Option<f64> {
+        let wert = text.trim().trim_start_matches('@');
+        let ziffern = wert.replace('.', "");
+        if ziffern.is_empty() || !ziffern.bytes().all(|zeichen| zeichen.is_ascii_digit()) {
+            return None;
+        }
+        wert.parse().ok()
+    }
+
+    fn naechster_lauf(&self) -> Option<f64> {
+        let befehl = Befehl::neu(["systemctl", "show", Self::TIMER, "-p", "NextElapseUSecRealtime", "--value", "--timestamp=unix"]).mit_zeit(Self::ZEIT);
+        befehl.roh(&self.prozess).ok().and_then(|ausgabe| Self::zeitpunkt(&ausgabe.aus))
+    }
+}
+
 #[derive(Clone)]
 struct Account {
     id: i64,
@@ -5905,7 +6761,21 @@ impl TresorBefehl {
     }
 }
 
-parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl);
+struct StartpaketBefehl;
+
+impl StartpaketBefehl {
+    const USAGE: &'static str = "Aufruf: werft startpaket (im Ordner des Startpakets)";
+
+    fn run(args: &[String], aus: &mut dyn io::Write) -> Result<i32, String> {
+        if !args.is_empty() {
+            return Err(Self::USAGE.into());
+        }
+        let quelle = env::current_dir().map_err(|fehler| format!("Arbeitsordner nicht lesbar: {fehler}"))?;
+        Startpaket::neu(quelle).einrichten(aus)
+    }
+}
+
+parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, StartpaketBefehl);
 
 struct Server;
 
@@ -5981,6 +6851,7 @@ impl Werft {
         ("werft.standard", StandardBefehl::run),
         ("werft.tresor", TresorBefehl::einlagern),
         ("werft.tresorbestand", TresorBefehl::bestand),
+        ("werft.startpaket", StartpaketBefehl::run),
     ];
     const SCHREIBWEISEN: &'static [(&'static str, &'static str)] = &[("tresor-bestand", "tresorbestand")];
 
@@ -8339,6 +9210,128 @@ mod tests {
             (0..1 + dice.bis(6)).map(|_| char::from(b'a' + dice.bis(4) as u8)).collect()
         }
 
+        fn zufallstext(dice: &mut Dice, laenge: u64) -> String {
+            const ZEICHEN: &[char] = &['a', 'Z', '0', '9', ':', ' ', '\t', '\n', '-', ',', '.', '@', '/', '`', '_', 'ü', '…', '{', '"', 'k', 'B'];
+            (0..dice.bis(laenge)).map(|_| ZEICHEN[dice.bis(ZEICHEN.len() as u64) as usize]).collect()
+        }
+
+        type Leer = crate::tests::Netzattrappe;
+
+        #[test]
+        fn console_antwort_leser_haelt_zufaellige_antworten_aus() {
+            let mut dice = Dice::new(0x5EED_0C01);
+            for _ in 0..Dice::rounds(2_000) {
+                let code = [200_u16, 204, 299, 400, 403, 404, 429, 500][dice.bis(8) as usize];
+                let inhalt: Vec<u8> = match dice.bis(3) {
+                    0 => (0..dice.bis(400)).map(|_| dice.zahl() as u8).collect(),
+                    1 => zufallstext(&mut dice, 300).into_bytes(),
+                    _ => format!(r#"{{"data": [], "has_more": {}}}"#, dice.bis(2) == 0).into_bytes(),
+                };
+                let ergebnis = crate::Console::<Leer>::antwort(&Antwort { code, inhalt: inhalt.clone() });
+                if code >= 300 {
+                    let fehler = ergebnis.expect_err("Fehlercode");
+                    let kopf = format!("Console antwortet mit Code {code}: ");
+                    assert!(fehler.starts_with(&kopf));
+                    assert_eq!(fehler[kopf.len()..], *String::from_utf8_lossy(&inhalt[..inhalt.len().min(200)]));
+                } else if let Ok(wert) = ergebnis {
+                    assert!(matches!(wert, JsonWert::Tafel(_)), "nur Tafeln kommen durch");
+                }
+            }
+        }
+
+        #[test]
+        fn console_seite_summiert_zufaellige_zeilen_wie_python() {
+            let mut dice = Dice::new(0x5EED_0C02);
+            let gruppen = ["k1", "k2", "", "ws-ü"];
+            for _ in 0..Dice::rounds(500) {
+                let mut zeilen = Vec::new();
+                let mut erwartet: Vec<(String, f64, i64)> = Vec::new();
+                for _ in 0..dice.bis(12) {
+                    let gruppe = dice.bis(5);
+                    let schluessel = gruppen.get(gruppe as usize).copied();
+                    let cent = dice.bis(1_000_000) as f64 / 7.0;
+                    let anfragen = dice.bis(1_000) as i64;
+                    let betrag = match dice.bis(3) {
+                        0 => JsonSchreiber::ZEILE.text(&JsonWert::Komma(cent)),
+                        1 => format!("\"{}\"", JsonSchreiber::ZEILE.text(&JsonWert::Komma(cent))),
+                        _ => format!("{}", cent.floor()),
+                    };
+                    let cent = if betrag.contains('.') || betrag.starts_with('"') { cent } else { cent.floor() };
+                    let anzahl = if dice.bis(2) == 0 { anfragen.to_string() } else { format!("\"{anfragen}\"") };
+                    let gruppe_text = schluessel.map_or_else(|| "null".to_string(), |text| format!("\"{text}\""));
+                    zeilen.push(format!(r#"{{"group": {{"api_key_id": {gruppe_text}}}, "cost": {{"amount": {betrag}, "requests": {anzahl}}}}}"#));
+                    let kennung = schluessel.filter(|text| !text.is_empty()).unwrap_or("ohne").to_string();
+                    match erwartet.iter_mut().find(|(name, _, _)| *name == kennung) {
+                        Some(posten) => {
+                            posten.1 += cent / 100.0;
+                            posten.2 += anfragen;
+                        }
+                        None => erwartet.push((kennung, cent / 100.0, anfragen)),
+                    }
+                }
+                let seite = JsonLeser::lesen(format!(r#"{{"data": [{}]}}"#, zeilen.join(", ")).as_bytes()).expect("Seite");
+                let mut summen = Vec::new();
+                crate::Console::<Leer>::seite(&seite, Some("api_key_id"), &mut summen).expect("Seite");
+                let gelesen: Vec<(String, f64, i64)> = summen.iter().map(|(kennung, kosten, anfragen)| (crate::Console::<Leer>::text(kennung), *kosten, *anfragen)).collect();
+                assert_eq!(gelesen, erwartet);
+                let mut verdorben = JsonSchreiber::ZEILE.text(&seite).into_bytes();
+                for _ in 0..1 + dice.bis(4) {
+                    if !verdorben.is_empty() {
+                        let stelle = dice.bis(verdorben.len() as u64) as usize;
+                        verdorben[stelle] = b"{}[],:\"0aZ"[dice.bis(10) as usize];
+                    }
+                }
+                if let Ok(wert) = JsonLeser::lesen(&verdorben) {
+                    let _ = crate::Console::<Leer>::seite(&wert, Some("api_key_id"), &mut Vec::new());
+                    let _ = crate::Console::<Leer>::seite(&wert, None, &mut Vec::new());
+                }
+            }
+        }
+
+        #[test]
+        fn proc_leser_halten_zufaellige_und_echte_eingaben_aus() {
+            type Rechner = crate::Tower<crate::Prozesse>;
+            let mut dice = Dice::new(0x5EED_0C03);
+            for _ in 0..Dice::rounds(2_000) {
+                let text = zufallstext(&mut dice, 120);
+                let _ = Rechner::speicher(&text);
+                let _ = Rechner::kerne(&text);
+                let _ = Rechner::platten(&text);
+                let _ = Rechner::zeitpunkt(&text);
+                let _ = crate::Startpaket::effektiv(&text);
+                let _ = crate::Startpaket::herkunft(&text);
+                for (was, _) in Rechner::taetigkeiten(&text) {
+                    assert!(!was.is_empty());
+                }
+                let werte: Vec<(String, u64)> = (0..1 + dice.bis(6)).map(|_| (kleinname(&mut dice), dice.bis(1 << 40))).collect();
+                let meminfo: String = werte.iter().map(|(name, wert)| format!("{name}:{}{wert} kB\n", " ".repeat(1 + dice.bis(8) as usize))).collect();
+                let gelesen = Rechner::speicher(&meminfo).expect("meminfo");
+                assert_eq!(gelesen, werte.iter().map(|(name, wert)| (name.clone(), wert * 1024)).collect::<Vec<_>>());
+                let mut kerne = 0;
+                let mut teile = Vec::new();
+                let mut anfang = 0;
+                for _ in 0..1 + dice.bis(4) {
+                    let breite = dice.bis(64);
+                    teile.push(if breite == 0 { anfang.to_string() } else { format!("{anfang}-{}", anfang + breite) });
+                    kerne += breite + 1;
+                    anfang += breite + 2;
+                }
+                assert_eq!(Rechner::kerne(&format!("{}\n", teile.join(","))), Some(kerne));
+                let platten = [(dice.zahl(), dice.zahl()), (dice.zahl(), dice.zahl())];
+                let df = format!("1B-blocks Avail\n{} {}\n  {}   {}\n", platten[0].1, platten[0].0, platten[1].1, platten[1].0);
+                assert_eq!(Rechner::platten(&df), Ok(platten));
+                let sekunden = dice.bis(1 << 40);
+                let bruch = dice.bis(1_000_000);
+                assert_eq!(Rechner::zeitpunkt(&format!("@{sekunden}.{bruch:06}\n")), format!("{sekunden}.{bruch:06}").parse().ok());
+                let uid = dice.zahl() as u32;
+                assert_eq!(crate::Startpaket::effektiv(&format!("Name:\tx\nUid:\t{}\t{uid}\t0\t0\n", dice.zahl() as u32)), Some(uid));
+                let dauer = dice.bis(1 << 30);
+                let kopie = kleinname(&mut dice);
+                let ps = format!("{dauer} {} claude -p --model sonnet /srv/pruef/ki/{kopie}/x\n", zufallstext(&mut dice, 20).replace(['\n', '\t'], " "));
+                assert_eq!(Rechner::taetigkeiten(&ps), vec![(format!("KI Sonnet arbeitet in der Kopie {kopie}"), dauer)], "{ps}");
+            }
+        }
+
         #[test]
         fn benutzerdatenbank_findet_den_ersten_gueltigen_eintrag_in_zufaelligen_dateien() {
             let mut dice = Dice::new(0x5EED_0601);
@@ -10068,6 +11061,354 @@ mod tests {
                 assert_eq!(Werft::ausfuehren(&["tresor".into(), "x".into()], &mut Vec::new()).expect("Befehl"), Err(TresorBefehl::EINLAGERN.to_string()));
                 assert_eq!(Werft::ausfuehren(&["tresor-bestand".into(), "x".into()], &mut Vec::new()).expect("Befehl"), Err(TresorBefehl::BESTAND.to_string()));
                 assert!(Brief::lesen(PathBuf::from("/gibt/es/nicht.json")).inhalt.is_err());
+            }
+        }
+
+        mod betrieb {
+            use std::{
+                cell::RefCell,
+                fs,
+                os::unix::fs::{PermissionsExt, symlink},
+                path::{Path, PathBuf},
+                time::{Duration, SystemTime},
+            };
+
+            use crate::{
+                Ausgabe, Befehl, Console, Einstellungen, Fehlschlag, Foundation, JsonLeser, JsonSchreiber, JsonWert, Part, Prozess, Prozesse, Startpaket, StartpaketBefehl, Tier, Tower, Uhr, Werft,
+                tests::{Netzattrappe, fundament::mitschreiben},
+            };
+
+            const ANTWORTEN: &[u8] = include_bytes!("../tests/beispiele/console-antworten.json");
+            const ERWARTET: &[u8] = include_bytes!("../tests/beispiele/console.json");
+            const ADRESSEN: &str = include_str!("../tests/beispiele/console-adressen.txt");
+            const SETTINGS: &[u8] = include_bytes!("../tests/beispiele/startpaket-settings.json");
+            const VORSPANN: &str = include_str!("../tests/beispiele/startpaket-vorspann.md");
+            const JETZT: f64 = 1_796_807_730.25;
+            const SCHLUESSEL: &str = "sk-ant-admin01-Console0123456789abcdef";
+            const TRESOR: &str = r#"{"_:anthropic-key": {"hinweis": "sk-ant-api03-Werft012345|0123456789abcdefXYZ"}}"#;
+            const HERKUNFT: &str = "/Users/jemand/Desktop/claude";
+
+            fn recht(pfad: &Path) -> u32 {
+                fs::metadata(pfad).expect("Metadaten").permissions().mode() & 0o777
+            }
+
+            fn aufbauen(name: &str, antworten: Vec<Result<crate::Antwort, crate::Netzfehler>>) -> (PathBuf, Console<Netzattrappe>) {
+                let wurzel = crate::tests::ordner(&format!("console-{name}"));
+                fs::create_dir_all(wurzel.join("srv/auftrag")).expect("Ordner");
+                fs::write(wurzel.join("srv/auftrag/tresor.json"), TRESOR).expect("Tresor");
+                let console = Console::mit(SCHLUESSEL, wurzel.clone(), Netzattrappe::mit(antworten), || JETZT);
+                (wurzel, console)
+            }
+
+            fn antworten() -> Vec<Result<crate::Antwort, crate::Netzfehler>> {
+                let JsonWert::Liste(seiten) = JsonLeser::lesen(ANTWORTEN).expect("Antworten") else { panic!("Liste") };
+                seiten.iter().map(|seite| Netzattrappe::antwort(200, JsonSchreiber::ZEILE.text(seite).as_bytes())).collect()
+            }
+
+            #[test]
+            fn console_summiert_seitenweise_byte_genau_wie_python() {
+                let (wurzel, console) = aufbauen("python", antworten());
+                let (code, protokoll) = mitschreiben(|| console.abfragen());
+                assert_eq!(code, Ok(0));
+                let ziel = wurzel.join("srv/auftrag/console.json");
+                assert_eq!(String::from_utf8_lossy(&fs::read(&ziel).expect("console.json")), String::from_utf8_lossy(ERWARTET));
+                assert_eq!(recht(&ziel), 0o644);
+                let gesuche = console.anfrage.gesuche();
+                let adressen: Vec<&str> = gesuche.iter().map(|gesuch| gesuch.adresse.as_str()).collect();
+                assert_eq!(adressen, ADRESSEN.lines().collect::<Vec<_>>(), "Seitenwechsel, Gruppen und Monatsgrenzen wie Python");
+                for gesuch in &gesuche {
+                    assert_eq!(gesuch.methode, "GET");
+                    assert_eq!(gesuch.kopfwert("x-api-key"), Some(SCHLUESSEL));
+                    assert_eq!(gesuch.kopfwert("anthropic-version"), Some("2023-06-01"));
+                    assert_eq!(gesuch.kopfwert("anthropic-beta"), Some("analytics-usage-cost-2026-08-24"));
+                    assert_eq!(gesuch.zeit, Duration::from_secs(30));
+                }
+                assert!(!protokoll.contains(SCHLUESSEL), "kein Schlüssel im Protokoll: {protokoll}");
+                assert!(protokoll.contains("abfragen") && protokoll.contains("console.json"), "{protokoll}");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn console_schreibt_fehler_wie_python() {
+                let lang = format!("{}ENDE", "x".repeat(200));
+                let (wurzel, console) = aufbauen("fehler", vec![Netzattrappe::antwort(403, lang.as_bytes())]);
+                assert_eq!(console.abfragen(), Ok(0));
+                let erwartet = format!("{{\n \"zeit\": 1796807730.25,\n \"fehler\": \"Console antwortet mit Code 403: {}\"\n}}", "x".repeat(200));
+                assert_eq!(fs::read_to_string(wurzel.join("srv/auftrag/console.json")).expect("console.json"), erwartet);
+                let ohne_weiter = Netzattrappe::antwort(200, br#"{"has_more": true, "data": []}"#);
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+                let (wurzel, console) = aufbauen("ohne-weiter", vec![ohne_weiter]);
+                assert_eq!(console.abfragen(), Ok(0));
+                let stand = JsonLeser::lesen(&fs::read(wurzel.join("srv/auftrag/console.json")).expect("console.json")).expect("JSON");
+                assert!(matches!(stand.feld("fehler"), Some(JsonWert::Text(text)) if text.contains("next_page")), "keine Endlosschleife");
+                assert_eq!(console.anfrage.gesuche().len(), 1);
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+                for (inhalt, teil) in [(&b"[1]"[..], "keine Tafel"), (b"{kaputt", "kein JSON"), (br#"{"data": {"a": 1}}"#, "keine Liste"), (br#"{"data": [{"cost": {"amount": "abc"}}]}"#, "float")] {
+                    let (wurzel, console) = aufbauen("kaputt", vec![Netzattrappe::antwort(200, inhalt)]);
+                    assert_eq!(console.abfragen(), Ok(0));
+                    let stand = JsonLeser::lesen(&fs::read(wurzel.join("srv/auftrag/console.json")).expect("console.json")).expect("JSON");
+                    assert!(matches!(stand.feld("fehler"), Some(JsonWert::Text(text)) if text.contains(teil)), "{teil}: {}", JsonSchreiber::ZEILE.text(&stand));
+                    fs::remove_dir_all(&wurzel).expect("aufräumen");
+                }
+            }
+
+            #[test]
+            fn uhr_rechnet_berliner_monatsgrenzen_wie_zoneinfo() {
+                let faelle = [
+                    ((2026, 12, 1), "2026-11-30T23:00:00Z"),
+                    ((2026, 7, 1), "2026-06-30T22:00:00Z"),
+                    ((2026, 3, 29), "2026-03-28T23:00:00Z"),
+                    ((2026, 3, 30), "2026-03-29T22:00:00Z"),
+                    ((2026, 10, 25), "2026-10-24T22:00:00Z"),
+                    ((2026, 10, 26), "2026-10-25T23:00:00Z"),
+                    ((1970, 1, 1), "1969-12-31T23:00:00Z"),
+                ];
+                for ((jahr, monat, tag), erwartet) in faelle {
+                    assert_eq!(Uhr::utc_text(Uhr::mitternacht(Uhr::tage(jahr, monat, tag))), erwartet, "{jahr}-{monat}-{tag}");
+                }
+                assert_eq!(Uhr::utc_text(0), "1970-01-01T00:00:00Z");
+                assert_eq!(Uhr::utc_text(i64::MAX), "9999-12-31T23:59:59Z");
+                assert_eq!(Uhr::utc_text(Uhr::mitternacht(i64::MIN)), "0001-01-01T00:00:00Z");
+            }
+
+            fn paket(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+                let wurzel = crate::tests::ordner(&format!("startpaket-{name}"));
+                let quelle = wurzel.join("quelle");
+                let heim = wurzel.join("heim");
+                let dateien: Vec<(&str, Vec<u8>)> = vec![
+                    ("CLAUDE.md", format!("# Gesetze\n\nDas Startpaket liegt zentral unter `{HERKUNFT}/`. Lies `{HERKUNFT}/STARTUP.md`.\n").into_bytes()),
+                    ("starter/app.js", format!("class App {{}} // {HERKUNFT}\n").into_bytes()),
+                    (".claude/hooks/design-guard.sh", format!("export LANG=en_US.UTF-8\n{HERKUNFT}/x\n").into_bytes()),
+                    ("neues-projekt.sh", b"echo ok\n".to_vec()),
+                    ("bild.png", format!("\u{89}PNG {HERKUNFT}").into_bytes()),
+                    ("kaputt.md", b"\xff\xfe nicht utf8\n".to_vec()),
+                    ("tasks/lessons.md", b"# Lessons\n".to_vec()),
+                    ("target/debug/x", b"weg".to_vec()),
+                    ("node_modules/a.js", b"weg".to_vec()),
+                    (".git/HEAD", b"weg".to_vec()),
+                    (".venv/bin/python", b"weg".to_vec()),
+                    ("server-python/__pycache__/x.pyc", b"weg".to_vec()),
+                    ("server-python/.DS_Store", b"weg".to_vec()),
+                    ("server-python/daten.db", b"weg".to_vec()),
+                    ("server-python/daten.sqlite3-wal", b"weg".to_vec()),
+                    ("server-python/main.py", b"print(1)\n".to_vec()),
+                ];
+                for (datei, inhalt) in &dateien {
+                    let ziel = quelle.join(datei);
+                    fs::create_dir_all(ziel.parent().expect("Ordner")).expect("Ordner");
+                    fs::write(&ziel, inhalt).expect("schreiben");
+                }
+                symlink("/etc/passwd", quelle.join("verweis.md")).expect("Verweis");
+                fs::create_dir_all(heim.join("claude")).expect("altes Paket");
+                fs::write(heim.join("claude/alt.txt"), "alt").expect("alt");
+                (wurzel, quelle, heim)
+            }
+
+            #[test]
+            fn startpaket_kopiert_ersetzt_setzt_rechte_und_tauscht_aus() {
+                let (wurzel, quelle, heim) = paket("voll");
+                let alt = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+                fs::File::options().write(true).open(quelle.join("tasks/lessons.md")).expect("öffnen").set_modified(alt).expect("Zeit");
+                let mut aus = Vec::new();
+                let (code, protokoll) = mitschreiben(|| Startpaket::mit(quelle.clone(), heim.clone(), || true).einrichten(&mut aus));
+                assert_eq!(code, Ok(0));
+                assert_eq!(String::from_utf8_lossy(&aus), "Startpaket eingerichtet: 8 Dateien, Gesetze und Riegel für die KI aktiv\n");
+                assert!(protokoll.contains("einrichten") && protokoll.contains("8 Dateien"), "{protokoll}");
+                let ziel = heim.join("claude");
+                let ziel_text = ziel.to_string_lossy().into_owned();
+                let lesen = |datei: &str| fs::read(ziel.join(datei)).unwrap_or_else(|fehler| panic!("{datei}: {fehler}"));
+                let gesetze = format!("# Gesetze\n\nDas Startpaket liegt zentral unter `{ziel_text}/`. Lies `{ziel_text}/STARTUP.md`.\n");
+                assert_eq!(String::from_utf8_lossy(&lesen("CLAUDE.md")), gesetze);
+                assert_eq!(String::from_utf8_lossy(&lesen("starter/app.js")), format!("class App {{}} // {ziel_text}\n"));
+                assert_eq!(String::from_utf8_lossy(&lesen(".claude/hooks/design-guard.sh")), format!("export LANG=C.UTF-8\n{ziel_text}/x\n"));
+                assert_eq!(lesen("bild.png"), format!("\u{89}PNG {HERKUNFT}").into_bytes(), "Bilder bleiben unverändert");
+                assert_eq!(lesen("kaputt.md"), b"\xff\xfe nicht utf8\n", "ohne Treffer bleiben die Bytes unverändert");
+                assert_eq!(lesen("server-python/main.py"), b"print(1)\n");
+                for weg in [
+                    "target",
+                    "node_modules",
+                    ".git",
+                    ".venv",
+                    "server-python/__pycache__",
+                    "server-python/.DS_Store",
+                    "server-python/daten.db",
+                    "server-python/daten.sqlite3-wal",
+                    "verweis.md",
+                    "alt.txt",
+                ] {
+                    assert!(fs::symlink_metadata(ziel.join(weg)).is_err(), "{weg} darf nicht im Paket stehen");
+                }
+                for (pfad, soll) in
+                    [("", 0o755), ("starter", 0o755), (".claude/hooks", 0o755), ("neues-projekt.sh", 0o755), (".claude/hooks/design-guard.sh", 0o755), ("CLAUDE.md", 0o644), ("bild.png", 0o644)]
+                {
+                    assert_eq!(recht(&ziel.join(pfad)), soll, "{pfad}");
+                }
+                assert_eq!(fs::metadata(ziel.join("tasks/lessons.md")).expect("Zeit").modified().expect("Zeit"), alt, "Zeiten bleiben wie bei copy2");
+                assert!(!heim.join("claude.neu").exists() && !heim.join("claude.alt").exists());
+                let konfig = heim.join(".claude");
+                assert_eq!(fs::read_to_string(konfig.join("CLAUDE.md")).expect("CLAUDE.md"), format!("{VORSPANN}{gesetze}"));
+                assert_eq!(fs::read(konfig.join("settings.json")).expect("settings.json"), JsonSchreiber::DATEI.text(&Startpaket::riegel(&ziel)).into_bytes());
+                assert_eq!(recht(&konfig.join("CLAUDE.md")), 0o644);
+                assert_eq!(recht(&konfig.join("settings.json")), 0o644);
+                assert!(!konfig.join("settings.json.neu").exists());
+                assert_eq!(Startpaket::mit(quelle.clone(), heim.clone(), || true).einrichten(&mut Vec::new()), Ok(0), "zweiter Lauf tauscht wieder aus");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn startpaket_settings_und_vorspann_byte_genau_wie_python() {
+                assert_eq!(JsonSchreiber::DATEI.text(&Startpaket::riegel(Path::new("/srv/pruef/claude"))).as_bytes(), SETTINGS);
+                assert_eq!(Startpaket::TOWER, VORSPANN);
+                assert_eq!(Startpaket::neu(PathBuf::from("/x")).ziel(), Path::new("/srv/pruef/claude"));
+                assert_eq!(Startpaket::neu(PathBuf::from("/x")).konfig(), Path::new("/srv/pruef/.claude"));
+            }
+
+            #[test]
+            fn startpaket_verlangt_root_mit_gegenprobe() {
+                let (wurzel, quelle, heim) = paket("root");
+                let mut aus = Vec::new();
+                assert_eq!(Startpaket::mit(quelle.clone(), heim.clone(), || false).einrichten(&mut aus), Ok(2));
+                assert_eq!(String::from_utf8_lossy(&aus), "Das Einrichten läuft als root, damit die KI ihre Gesetze nicht ändern kann\n");
+                assert!(heim.join("claude/alt.txt").exists() && !heim.join(".claude").exists(), "ohne root bleibt alles unberührt");
+                assert_eq!(Startpaket::mit(quelle.clone(), heim.clone(), || true).einrichten(&mut Vec::new()), Ok(0), "Gegenprobe als root");
+                fs::remove_file(quelle.join("starter/app.js")).expect("löschen");
+                let mut aus = Vec::new();
+                assert_eq!(Startpaket::mit(quelle, heim, || true).einrichten(&mut aus), Ok(2));
+                assert_eq!(String::from_utf8_lossy(&aus), "Die Quelle ist ein Startpaket mit CLAUDE.md, starter/ und Riegeln\n");
+                assert_eq!(Startpaket::effektiv("Name:\tx\nUid:\t1000\t0\t0\t0\n"), Some(0));
+                assert_eq!(Startpaket::effektiv("Uid:\t0\t1000\t0\t0\n"), Some(1000));
+                assert_eq!(Startpaket::effektiv("Gid:\t0\t0\n"), None);
+                let id = Befehl::neu(["id", "-u"]).ausfuehren(&Prozesse).expect("id");
+                assert_eq!(Startpaket::als_root(), id == "0");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn startpaket_herkunft_wie_python_regex() {
+                assert_eq!(Startpaket::herkunft("liegt zentral unter `/a/b/`"), "/a/b");
+                assert_eq!(Startpaket::herkunft("liegt zentral unter `` dann liegt zentral unter `/c`"), "/c");
+                assert_eq!(Startpaket::herkunft("liegt zentral unter `/offen"), "");
+                assert_eq!(Startpaket::herkunft("liegt zentral unter `/`"), "");
+                assert_eq!(Startpaket::herkunft("nichts"), "");
+                assert_eq!(Startpaket::herkunft("liegt zentral unter `/zwei\nzeilen`"), "/zwei\nzeilen");
+            }
+
+            #[test]
+            fn werft_kennt_startpaket() {
+                assert!(Werft.broken().is_empty());
+                assert!(Werft::suchen("startpaket").is_some());
+                assert_eq!(Werft::ausfuehren(&["startpaket".into(), "x".into()], &mut Vec::new()).expect("Befehl"), Err(StartpaketBefehl::USAGE.to_string()));
+            }
+
+            struct Schaltpult {
+                aufrufe: RefCell<Vec<Vec<String>>>,
+                kaputt: bool,
+            }
+
+            impl Part for Schaltpult {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Schaltpult";
+            }
+
+            impl Foundation for Schaltpult {}
+
+            impl Prozess for Schaltpult {
+                fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+                    let teile: Vec<String> = befehl.argumente.iter().map(|teil| teil.to_string_lossy().into_owned()).collect();
+                    self.aufrufe.borrow_mut().push(teile.clone());
+                    assert_eq!(befehl.zeit, Duration::from_secs(5));
+                    if self.kaputt {
+                        return Err(Fehlschlag::Start { kopf: befehl.kopf(), grund: "fehlt".into() });
+                    }
+                    let (code, aus) = match (teile[0].as_str(), teile.get(1).map(String::as_str)) {
+                        ("df", _) => (0, "1B-blocks        Avail\n1000000 400000\n  2000000   900000\n"),
+                        ("systemctl", Some("is-active")) => (3, "active\ninactive\nactive\n"),
+                        ("systemctl", Some("show")) => (0, "@1796810000.5\n"),
+                        ("ps", _) => (
+                            0,
+                            "  120 claude -p --model opus --rest /srv/pruef/ki/werft-1/src\n  300 claude -p --model opus /srv/pruef/ki/werft-1\n abc cargo test --all\n5 /usr/bin/python3 /opt/strecke/strecke.py lauf\n7 bash\n9 claude -p --model -- x\n",
+                        ),
+                        _ => (1, ""),
+                    };
+                    Ok(Ausgabe { code, aus: aus.into(), fehler: String::new() })
+                }
+            }
+
+            fn rechner(name: &str) -> PathBuf {
+                let wurzel = crate::tests::ordner(&format!("tower-{name}"));
+                for (datei, inhalt) in [
+                    ("proc/meminfo", "MemTotal:       16000000 kB\nMemFree:         1000 kB\nMemAvailable:    8000000 kB\nHugePages_Total:       0\n"),
+                    ("proc/uptime", "12345.67 54321.00\n"),
+                    ("proc/loadavg", "0.52 0.40 0.33 1/234 5678\n"),
+                    ("sys/devices/system/cpu/online", "0-3,6\n"),
+                    ("sys/class/hwmon/hwmon1/name", "nvme\n"),
+                    ("sys/class/hwmon/hwmon1/temp1_input", "30000\n"),
+                    ("sys/class/hwmon/hwmon10/name", "coretemp\n"),
+                    ("sys/class/hwmon/hwmon10/temp1_input", "kaputt\n"),
+                    ("sys/class/hwmon/hwmon2/name", "k10temp\n"),
+                    ("sys/class/hwmon/hwmon2/temp1_input", "45250\n"),
+                ] {
+                    let ziel = wurzel.join(datei);
+                    fs::create_dir_all(ziel.parent().expect("Ordner")).expect("Ordner");
+                    fs::write(ziel, inhalt).expect("schreiben");
+                }
+                wurzel
+            }
+
+            fn einstellungen() -> Einstellungen {
+                let mut einstellungen = Einstellungen::standard();
+                let JsonWert::Tafel(paare) = JsonLeser::lesen(br#"{"dienste": [["extra.service", "Extra"], ["kaputt"]]}"#).expect("JSON") else { panic!("Tafel") };
+                einstellungen.mischen(paare);
+                einstellungen
+            }
+
+            #[test]
+            fn tower_liest_zahlen_dienste_arbeit_und_naechsten_lauf() {
+                let wurzel = rechner("voll");
+                let tower = Tower::mit(wurzel.clone(), &einstellungen(), Schaltpult { aufrufe: RefCell::new(Vec::new()), kaputt: false });
+                assert_eq!(
+                    JsonSchreiber::ZEILE.text(&tower.zahlen().expect("Zahlen")),
+                    r#"{"laeuft": 12345.67, "last": "0.52", "kerne": 5, "ram_frei": 8192000000, "ram_gesamt": 16384000000, "daten_frei": 400000, "daten_gesamt": 1000000, "ssd_frei": 900000, "ssd_gesamt": 2000000, "temp": 45.25}"#
+                );
+                let df = tower.prozess.aufrufe.borrow()[0].clone();
+                assert_eq!(df[..3], ["df", "-B1", "--output=size,avail"]);
+                assert_eq!(df[3..], [wurzel.join("srv").to_string_lossy().into_owned(), format!("{}/", wurzel.to_string_lossy())]);
+                let dienste = JsonSchreiber::ZEILE.text(&tower.dienste());
+                assert_eq!(
+                    dienste,
+                    r#"[["Prüfstrecke", "active"], ["Nacharbeit", "inactive"], ["Briefträger", "active"], ["Tresor", "unbekannt"], ["Console-Abfrage", "unbekannt"], ["Diese Seite", "unbekannt"], ["Selbst-Update", "unbekannt"], ["Vorschau", "unbekannt"], ["Extra", "unbekannt"]]"#
+                );
+                assert_eq!(tower.prozess.aufrufe.borrow()[1].last().cloned(), Some("extra.service".to_string()));
+                assert_eq!(
+                    JsonSchreiber::ZEILE.text(&tower.arbeit()),
+                    r#"[{"was": "KI Opus arbeitet in der Kopie werft-1", "sekunden": 300}, {"was": "Tests laufen", "sekunden": 0}, {"was": "Prüflauf aller Projekte", "sekunden": 5}, {"was": "KI  arbeitet", "sekunden": 9}]"#
+                );
+                assert_eq!(tower.prozess.aufrufe.borrow()[2].clone(), ["ps", "-u", "pruef", "-o", "etimes=,args="]);
+                assert_eq!(tower.naechster_lauf(), Some(1_796_810_000.5));
+                assert_eq!(tower.prozess.aufrufe.borrow()[3].clone(), ["systemctl", "show", "pruef-lauf.timer", "-p", "NextElapseUSecRealtime", "--value", "--timestamp=unix"]);
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn tower_bleibt_bei_fehlern_stehen_ohne_absturz() {
+                let wurzel = rechner("kaputt");
+                let tower = Tower::mit(wurzel.clone(), &Einstellungen::standard(), Schaltpult { aufrufe: RefCell::new(Vec::new()), kaputt: true });
+                assert_eq!(JsonSchreiber::ZEILE.text(&tower.dienste()).matches("unbekannt").count(), 8);
+                assert_eq!(JsonSchreiber::ZEILE.text(&tower.arbeit()), "[]");
+                assert_eq!(tower.naechster_lauf(), None);
+                assert!(tower.zahlen().is_err(), "df scheitert wie disk_usage");
+                fs::write(wurzel.join("proc/meminfo"), "MemTotal: viel kB\n").expect("schreiben");
+                assert!(tower.zahlen().expect_err("meminfo").contains("meminfo"));
+                fs::remove_dir_all(wurzel.join("sys/class/hwmon")).expect("löschen");
+                assert_eq!(tower.temperatur(), None);
+                assert_eq!(Tower::<Schaltpult>::zeitpunkt("n/a"), None);
+                assert_eq!(Tower::<Schaltpult>::zeitpunkt("1.2.3"), None);
+                assert_eq!(Tower::<Schaltpult>::zeitpunkt(""), None);
+                assert_eq!(Tower::<Schaltpult>::zeitpunkt("@0\n"), Some(0.0));
+                assert_eq!(Tower::neu().wurzel, Path::new("/"));
+                assert!(Tower::neu().dienste.len() >= Tower::<Schaltpult>::DIENSTE.len(), "feste Liste plus Einstellungen");
+                assert_eq!(Console::neu("").wurzel, Path::new("/"));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
             }
         }
     }
