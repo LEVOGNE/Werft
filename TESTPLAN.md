@@ -22,8 +22,8 @@ Rückgabe 0 nur ohne Befund (rot, abgebrochen, unsicher, nicht möglich, beschä
 | Crates | eine: `werft` (`src/main.rs`, Binärprogramm), keine Features, keine `build.rs`, kein `rust-toolchain.toml` |
 | Plattform | Linux x86_64 (Tower), Toolchain stable über rustup |
 | Modulabhängigkeiten | eine Datei, Kette `Foundation` → `Storage` → `Domain` → `Interface` → `Control`, der Compiler prüft die Schicht-Traits |
-| Vorhandene Tests | Rust: `tests::fundament` (Befehlsnamen, Regeln von `Command`, `Ort`, `Uhr`, `Dice`). JavaScript: `tests/ordnung.test.mjs` (Wächter), `tests/vertrag.test.mjs` (Vertrag gegen laufenden Server) |
-| Kritische Bereiche | Leser von JSON, Briefen und Einstellungen (entstehen mit Teil 2), Persistenz (atomares Schreiben von Briefen, Zustand, Tagebuch), Sitzungen und CSRF im Server |
+| Vorhandene Tests | Rust: `tests::fundament` (Befehlsnamen, Regeln von `Command`, `Ort`, `Uhr`, `Dice`, JSON-Leser und -Schreiber), `tests::speicher` (Rundreise der Beispieldateien Byte für Byte), `tests::leser` (Eigenschaftstests über `Dice`: zufällige und kaputte Eingaben, Kommazahlen, Tiefe). JavaScript: `tests/ordnung.test.mjs` (Wächter), `tests/vertrag.test.mjs` (Vertrag gegen laufenden Server) |
+| Kritische Bereiche | JSON-Leser `JsonLeser` und -Schreiber `JsonSchreiber` (einziger Schreibweg für Dateien der Werft, Ausgabe wie Pythons `json.dumps`), Leser von Briefen und Einstellungen (entstehen mit Teil 2), Persistenz (atomares Schreiben von Briefen, Zustand, Tagebuch), Sitzungen und CSRF im Server |
 | `unsafe`, FFI | keines. Mit dem ersten `unsafe` entsteht der Bereich `miri` (`cargo +nightly miri test -- <bereich>::`, nur über diesen Bereich, mit Zeitgrenze) |
 | Eigene Synchronisation | keine eigene; `Throttle` nutzt `Mutex` aus der Standardbibliothek |
 
@@ -34,13 +34,13 @@ Rust-Tests liegen in `src/main.rs` unter `mod tests` mit je einem Untermodul je 
 | Bereich | Prüft | Befehle | Eingaben (Abdruck) | Hängt ab von | Höchstalter |
 | --- | --- | --- | --- | --- | --- |
 | `form` | Format und Lint der ganzen Crate | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` | Rust-Eingaben | Toolchain | 7 Tage |
-| `fundament` | `Foundation`: `Command`, `Rule`, `Ort`, `Uhr`, `Dice`, ab Teil 2 `Einstellungen` | `cargo test -- tests::fundament::` | Rust-Eingaben | Toolchain | 7 Tage |
+| `fundament` | `Foundation`: `Command`, `Rule`, `Ort`, `Uhr`, `Dice`, `JsonWert`, `JsonLeser`, `JsonSchreiber` (Zahlen, Maskierung, Einzug und Trenner wie Python, atomares Ablegen, Anhängen), ab Teil 2 `Einstellungen` | `cargo test -- tests::fundament::` | Rust-Eingaben | Toolchain | 7 Tage |
 | `speicher` | `Storage`: ab Teil 2 `Tagebuch`, `Zustand`, `Briefkasten`, `Projektliste`, `KiKasse`, Rundreise schreiben/lesen | `cargo test -- tests::speicher::` | Rust-Eingaben | `fundament` | 7 Tage |
 | `leser` | Leser von JSON, Briefen und Einstellungen: Eigenschafts- und Fuzz-Tests über `Dice`, Beispieldateien gemeinsam mit Python | `cargo test -- tests::leser::` | Rust-Eingaben | `fundament`, `speicher` | **7 Tage** |
 | `server` | Schnittstelle: Sicherheitskopf, CSRF, Fehlerformat, Routen als Befehle | `cargo test -- tests::server::` | Rust-Eingaben | alle darunter | 7 Tage |
 | `ordnung` | Wächter der GOLDENEN REGEL 5 über Rust, Python und JavaScript | `node tests/ordnung.test.mjs` | `tests/ordnung.test.mjs`, `src/main.rs`, `strecke/strecke.py`, `strecke/seite/app.js` | Node | 7 Tage |
 
-Rust-Eingaben: `src/`, `Cargo.toml`, `Cargo.lock`, `rustfmt.toml`, `build.rs`, `rust-toolchain.toml`, `tests/daten/` (Beispieldateien, die Python und Rust gemeinsam lesen). Fehlende Pfade gehen als „fehlt“ in den Abdruck ein, ein neuer Pfad macht den Bereich also fällig.
+Rust-Eingaben: `src/`, `Cargo.toml`, `Cargo.lock`, `rustfmt.toml`, `build.rs`, `rust-toolchain.toml`, `tests/beispiele/` (Beispieldateien im Python-Format, die Python und Rust gemeinsam lesen; der Rust-Test bindet sie mit `include_bytes!` ein). Fehlende Pfade gehen als „fehlt“ in den Abdruck ein, ein neuer Pfad macht den Bereich also fällig.
 
 Konservativ auf Crate-Ebene: Alle Rust-Bereiche teilen dieselben Eingaben. Ändert sich irgendetwas an der Crate, werden alle Rust-Bereiche fällig. Ein funktionsgenauer Analysator ist bewusst nicht vorgesehen.
 
@@ -54,7 +54,7 @@ Ein Bereich ohne Test (Ergebnis `leer`) gilt nie als grün, bleibt fällig und w
 | Leser, Decoder, Import (JSON, Briefe, Einstellungen) | `leser` mit Standardrunden | `leser` mit Rundenfaktor 16 und neuem Startwert |
 | neue Klasse, neue Schicht, Modulgrenze | `ordnung` (Abdruck über `src/main.rs`) | entfällt |
 | `strecke/strecke.py` oder `strecke/seite/app.js` | `ordnung` | entfällt |
-| Speicherformat (Briefe, Zustand, Tagebuch) | `speicher` mit einem Datensatz im alten Format aus `tests/daten/` | entfällt |
+| Speicherformat (Briefe, Zustand, Tagebuch) | `speicher` mit einem Datensatz im alten Format aus `tests/beispiele/` | entfällt |
 | Toolchain oder `Cargo.lock` | alle Rust-Bereiche (Werkzeugversionen und `Cargo.lock` stehen im Abdruck) | alles Fällige |
 | Node-Version | `ordnung` | entfällt |
 | erstes `unsafe` | neuer Bereich `miri` vor dem Zusammenführen | Miri über die Fuzz-Tests des Bereichs |
@@ -89,4 +89,5 @@ Das Skript trennt: `grün` (neu ausgeführt), `übernommen` (mit Zeitpunkt und S
 
 - Der Vertragstest `tests/vertrag.test.mjs` braucht einen laufenden Rust-Server mit eigener Datenbank und ist noch kein Bereich. Er kommt in `server`, sobald die Steuerung den Server in `pruefstand/` starten kann.
 - Zeitplan für `nightly` und `full` (systemd-Timer auf dem Tower) ist noch nicht eingerichtet und gilt erst als aktiv, wenn er nachweislich läuft.
-- `speicher`, `leser` und `server` sind noch `leer`; ihre Tests entstehen mit Teil 2 des Umbaus.
+- `server` ist noch `leer`. `speicher` und `leser` prüfen bisher nur JSON und die Beispieldateien; die Tests für `Tagebuch`, `Zustand`, `Briefkasten`, `Projektliste`, `KiKasse` und `Einstellungen` entstehen mit Teil 2 des Umbaus.
+- Echte Fuzz-Ziele (`cargo-fuzz`) für `JsonLeser` gibt es noch nicht; die Eigenschaftstests in `leser` laufen über `Dice` und den Rundenfaktor.

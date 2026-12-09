@@ -17,7 +17,7 @@ class Pruefen:
     STATUS = "laufstatus.json"
     SPERRE = "sperre"
     FORMAT = 1
-    RUST = ("src", "Cargo.toml", "Cargo.lock", "rustfmt.toml", "build.rs", "rust-toolchain.toml", "tests/daten")
+    RUST = ("src", "Cargo.toml", "Cargo.lock", "rustfmt.toml", "build.rs", "rust-toolchain.toml", "tests/beispiele")
     WERKZEUGE = {
         "cargo": ("cargo", "--version"),
         "rustc": ("rustc", "--version"),

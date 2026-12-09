@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.4 (2026-12-09)
+
+- Neu: Die Dateien der Werft werden jetzt exakt so geschrieben, wie Python `json.dumps` es tut, einschließlich Einzug, Trennzeichen und Zahlenformat.
+- Neu: Dateien werden sicher gespeichert: erst in eine Temporärdatei, dann auf die Festplatte geschrieben und zuletzt übernommen, sodass bei einem Absturz keine halb geschriebene Datei bleibt.
+- Neu: Das Tagebuch kann neue Einträge anhängen, und JSON-Dateien werden wie bei Python `json.loads` gelesen, auch bei doppelten Schlüsseln.
+- Repariert: Bei Gleitkommazahlen mit 17 Stellen wurde manchmal eine falsche letzte Ziffer geschrieben. Jetzt wird genau gerundet.
+
 ## 0.1.3 (2026-12-09)
 
 - Neu: Die Uhrzeit wird als `dd.mm. HH:MM` in Berliner Zeit angezeigt, einschließlich Sommerzeit. Dauern wechseln ab 2 Minuten, 2 Stunden und 2 Tagen die Einheit.
@@ -18,6 +25,10 @@
 - Teststeuerung nach RUST-TESTSTEUERUNG: `TESTPLAN.md` mit den Bereichen Form, Fundament, Speicher, Leser, Server und Ordnung, Steuerskript `pruefen.py` (quick, nightly, full, Trockenlauf, Selbsttest) mit Eingabe-Abdrücken, atomarem Laufstatus und Sperrdatei unter `pruefstand/`.
 - Erste Rust-Tests (`tests::fundament`): Befehlsnamen nach `bereich.verb` und Regeln von `Command`.
 - Umbau nach Rust, Teil 2 (Fundament): `Ort` (alle festen Pfade von `strecke.py` unter `/srv`, `/opt`, `/etc/werft`, dazu `HOME` und `WERFT_PORT` aus der Umgebung, Tagebuch und Kasse je Heim), `Uhr` (`text` als `dd.mm. HH:MM` in Europe/Berlin mit eigener Sommerzeitregel, `dauer` mit den Grenzen 120 s, 7200 s, 172800 s) und der Test-Zufallsgenerator `Dice` (SplitMix64, `seed`/`rounds` mit `WERFT_FUZZ_SEED` und `WERFT_FUZZ_ROUNDS`). Tests gegen Python-Werte, jede Grenze von `dauer`, Sommerzeitwechsel 1981 bis 2400, Kalender-Rundreise.
+- Umbau nach Rust, Teil 3 (JSON wie Python): `JsonWert`, `JsonLeser` und `JsonSchreiber` im Fundament. Der Schreiber erzeugt genau die Ausgabe von Pythons `json.dumps` in den drei Formen der Werft: `DATEI` (`ensure_ascii=False, indent=1`), `ZEILE` (`ensure_ascii=False`, Trenner `", "` und `": "`, für Tagebuch und Briefe) und `KASSE` (`indent=1` mit `ensure_ascii`, wie `KiKasse`). Kommazahlen wie Pythons `repr` (auch `1e+16`, `1e-05`, `NaN`, `Infinity`), Ganzzahlen beliebig lang, Reihenfolge der Schlüssel bleibt erhalten. `ablegen` schreibt atomar (Temporärdatei, `fsync`, `rename`), `anhaengen` hängt eine Zeile an. Der Leser liest wie Pythons `json.loads` (doppelte Schlüssel: letzter Wert an erster Stelle, über 4300 Ziffern abgewiesen), begrenzt die Tiefe auf 500 und gerät nie in Panik.
+- Beispieldateien im Python-Format unter `tests/beispiele` (Zustand, Tagebuch, Brief, Projektliste, KI-Kasse, Einstellungen), mit Python erzeugt. Rundreise-Tests vergleichen Byte für Byte; Eigenschaftstests über `Dice` mit zufälligen und kaputten Eingaben.
+- Behoben (vor Veröffentlichung): Bei Kommazahlen mit 17 Stellen wählte Rusts kürzeste Darstellung manchmal eine andere letzte Ziffer als Python (`1389643024797295.3` statt `.2`). Jetzt gilt die genau gerundete Fassung; Abgleich mit 200 000 Zufallswerten aus Python, Regressionstest mit Gegenprobe.
+- Die Teststeuerung zählt `tests/beispiele/` statt `tests/daten/` zu den Rust-Eingaben.
 
 ## 0.1.1 (2026-12-09)
 

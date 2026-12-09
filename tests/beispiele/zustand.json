@@ -1,0 +1,57 @@
+{
+ "beispiel": {
+  "laeuft_seit": 1765262165.123456,
+  "auftrag": {
+   "id": "a1b2c3",
+   "text": "Größere Prüfung für „Ölmühle“ – mit Emoji 🚢 und Tab\tund Zeile\nzwei",
+   "status": "baut",
+   "aktuell": 1,
+   "teile": [
+    {
+     "titel": "Teil 1",
+     "status": "veröffentlicht",
+     "version": "0.1.3",
+     "versuche": 0
+    },
+    {
+     "titel": "Teil 2",
+     "status": "baut",
+     "versuche": 2,
+     "grund": "Clippy rot: \"unused\" in src\\main.rs"
+    }
+   ],
+   "kosten": 0.1,
+   "start": 1765260000.0
+  },
+  "erledigt": [],
+  "pausiert": false,
+  "notiz": null,
+  "zahlen": [
+   0,
+   -0.0,
+   1e-05,
+   0.0001,
+   1e+16,
+   1234567890123456.0,
+   2.5e-300,
+   1.7976931348623157e+308,
+   -3.14,
+   12345678901234567890123,
+   -7,
+   5e-324,
+   100.0
+  ],
+  "leer": {},
+  "steuer": "\u0001\u001f  Ende"
+ },
+ "zweites-projekt": {
+  "erledigt": [
+   {
+    "id": "x",
+    "status": "fertig",
+    "ende": 1765000000.5,
+    "grund": "Alles grün."
+   }
+  ]
+ }
+}

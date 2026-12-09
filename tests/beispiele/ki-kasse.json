@@ -1,0 +1,27 @@
+{
+ "monat": "2026-12",
+ "konten": {
+  "beispiel": {
+   "kosten": 3.1416,
+   "tage": {
+    "2026-12-08": 1.2,
+    "2026-12-09": 1.9416
+   },
+   "reparaturen": {
+    "2026-12-09": 3
+   }
+  },
+  "chat": {
+   "kosten": 0.0,
+   "tage": {},
+   "reparaturen": {}
+  },
+  "\u00f6lm\u00fchle": {
+   "kosten": 0.0001,
+   "tage": {
+    "2026-12-09": 0.0001
+   },
+   "reparaturen": {}
+  }
+ }
+}
