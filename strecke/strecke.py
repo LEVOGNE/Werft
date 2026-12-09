@@ -1034,7 +1034,6 @@ class Kostenbuch(Storage):
 
 class KiKasse(Storage):
     name = "ki-kasse"
-    REPARATUREN_JE_TAG = 30
     DATEI = Ort.KASSEN.get(Ort.HEIM, Ort.KASSEN[Ort.PRUEF])
     ZONE = ZoneInfo("Europe/Berlin")
 
@@ -1123,9 +1122,6 @@ class KiKasse(Storage):
     def heute_kosten(self):
         return sum(eintrag["tage"].get(self.heute(), 0.0) for eintrag in self.konten())
 
-    def heute_reparaturen(self):
-        return sum(eintrag["reparaturen"].get(self.heute(), 0) for eintrag in self.konten())
-
     def gesamt(self):
         return sum(eintrag["kosten"] for daten in self.alle for eintrag in daten["konten"].values())
 
@@ -1190,7 +1186,7 @@ class KiKasse(Storage):
                                - self.wochenstart()).days,
                 "wochenrest": max((self.monatsende() - self.wochenstart()).days, 1)}
 
-    def sperre(self, reparatur=True):
+    def sperre(self):
         if self.echt() >= Projektliste().gesamt():
             return f"Gesamtbudget von {Projektliste().gesamt():.0f} $ für diesen Monat verbraucht"
         if self.monat_kosten() >= self.budget():
@@ -1200,8 +1196,6 @@ class KiKasse(Storage):
             return f"Tagesgeld von {self.tagesgeld():.2f} $ verbraucht, morgen geht es weiter"
         if teilung == "woche" and self.woche_kosten() >= self.wochengeld():
             return f"Wochengeld von {self.wochengeld():.2f} $ verbraucht, Montag geht es weiter"
-        if reparatur and self.heute_reparaturen() >= self.REPARATUREN_JE_TAG:
-            return f"heute schon {self.REPARATUREN_JE_TAG} Reparaturen, morgen geht es weiter"
         return None
 
 
@@ -2020,11 +2014,11 @@ class KiHilfe(Domain):
                 f"Versuch {Uhr().text(bis)}.")
 
     @staticmethod
-    def hindernis(projekt, kasse, reparatur=True):
+    def hindernis(projekt, kasse):
         if not projekt.regeln_sichern():
             return (f"Für {projekt.titel} gibt es kein Regelwerk (CLAUDE.md auf dem Tower). Ohne Regeln arbeitet die "
                     f"KI nicht. Lege es in der Karte Regeln an, danach geht es von selbst weiter.")
-        return KiHilfe.anthropic_gesperrt() or kasse.sperre(reparatur)
+        return KiHilfe.anthropic_gesperrt() or kasse.sperre()
 
     def helfen(self, projekt, bericht):
         schluessel = self.schluessel(projekt.kennung)
@@ -2066,7 +2060,7 @@ class KiHilfe(Domain):
         if not schluessel:
             return None
         kasse = KiKasse(projekt.kennung)
-        grund = self.hindernis(projekt, kasse, reparatur=False)
+        grund = self.hindernis(projekt, kasse)
         if grund:
             return {"status": "aufgeschoben", "grund": grund}
         antwort, kosten = self.fragen(Modelltafel.fuer("planen"), "30", self.PLANEN.format(
@@ -2133,7 +2127,7 @@ class KiHilfe(Domain):
         if not schluessel:
             return None
         kasse = KiKasse(projekt.kennung)
-        sperre = self.hindernis(projekt, kasse, reparatur=False)
+        sperre = self.hindernis(projekt, kasse)
         if sperre:
             return {"status": "aufgeschoben", "grund": sperre}
         stempel = time.strftime("%Y%m%d-%H%M%S")
@@ -2325,7 +2319,7 @@ class Gespraech(Domain):
         if not schluessel:
             return None, "Auf dem Tower fehlt der API-Schlüssel."
         kasse = KiKasse("chat")
-        sperre = kasse.sperre(reparatur=False)
+        sperre = kasse.sperre()
         if sperre:
             return None, f"Die KI pausiert: {sperre}."
         verlauf = self.tagebuch.lesen(40, ("lauf", "ki", "anweisung", "system", "freigabe", "entscheidung", "tresor", "projekt", "kasse", "auftrag"))
@@ -2386,7 +2380,7 @@ class RegelHelfer(Domain):
         if not schluessel:
             return None, "Auf dem Tower fehlt der API-Schlüssel."
         kasse = KiKasse(projekt.kennung)
-        sperre = kasse.sperre(reparatur=False)
+        sperre = kasse.sperre()
         if sperre:
             return None, f"Die KI pausiert: {sperre}."
         kaesten = "\n".join(f"- {titel}: {hilfe}" for titel, _, hilfe in self.KAESTEN)
@@ -2632,7 +2626,7 @@ class Momentaufnahme(Domain):
                 return
         schluessel = self.ki.schluessel(kennung)
         kasse = KiKasse(kennung)
-        sperre = kasse.sperre(reparatur=False) if schluessel else "auf dem Tower fehlt der API-Schlüssel"
+        sperre = kasse.sperre() if schluessel else "auf dem Tower fehlt der API-Schlüssel"
         if sperre:
             self.merken(kennung, dict(ruhe, status="wartet", grund=sperre, fakten=fakten, zeit=time.time()))
             return
@@ -2741,7 +2735,7 @@ class Chronist(Domain):
     def fragen(self, projekt, auftrag):
         schluessel = self.ki.schluessel(projekt.kennung)
         kasse = KiKasse(projekt.kennung)
-        if not schluessel or kasse.sperre(reparatur=False):
+        if not schluessel or kasse.sperre():
             return ""
         antwort, kosten = self.ki.fragen(Modelltafel.fuer("chronik"), "1", auftrag, Ort.HEIM, schluessel, None,
                                          RegelHelfer.OHNE_WERKZEUGE)
@@ -2853,7 +2847,7 @@ class Roadmap(Domain):
             return
         schluessel = self.ki.schluessel(kennung)
         kasse = KiKasse(kennung)
-        sperre = kasse.sperre(reparatur=False) if schluessel else "auf dem Tower fehlt der API-Schlüssel"
+        sperre = kasse.sperre() if schluessel else "auf dem Tower fehlt der API-Schlüssel"
         ruhe = {schluessel_: wert for schluessel_, wert in alt.items() if schluessel_ not in ("status", "grund")}
         if sperre:
             self.merken(kennung, dict(ruhe, status="wartet", grund=sperre))
@@ -2923,7 +2917,7 @@ class Einschaetzung(Domain):
     def pruefen(self, projekt, text):
         schluessel = self.ki.schluessel(projekt.kennung)
         kasse = KiKasse(projekt.kennung)
-        sperre = kasse.sperre(reparatur=False) if schluessel else "auf dem Tower fehlt der API-Schlüssel"
+        sperre = kasse.sperre() if schluessel else "auf dem Tower fehlt der API-Schlüssel"
         if sperre:
             return {"status": "wartet", "grund": sperre}
         regeln = projekt.regeln_lesen()
@@ -2977,7 +2971,7 @@ class Meldung(Domain):
     def schreiben(self, projekt, ereignis, bericht, ki_name):
         schluessel = self.ki.schluessel(projekt.kennung)
         kasse = KiKasse(projekt.kennung)
-        if not schluessel or kasse.sperre(reparatur=False):
+        if not schluessel or kasse.sperre():
             return
         ki_text = "keiner"
         if ki_name:
@@ -5693,10 +5687,10 @@ class Seite(Interface):
                 "monat": f"{self.geld(chat.gesamt())} $ von {budget:.0f} $",
                 "heute": f"{self.geld(sum(e['tage'].get(heute, 0.0) for d in chat.alle for e in d['konten'].values()))} $",
                 "reparaturen": f"{sum(e['reparaturen'].get(heute, 0) for d in chat.alle for e in d['konten'].values())}"
-                               f" (je Projekt höchstens {KiKasse.REPARATUREN_JE_TAG} am Tag)",
+                               f" heute, ohne Grenze",
                 "chat": f"{self.geld(chat.monat_kosten())} $ von {chat.budget():.0f} $",
-                "zustand": "fehlt" if not Ort.SCHLUESSEL.is_file() else ("wartet" if chat.sperre(False) else "an"),
-                "grund": chat.sperre(False) or "",
+                "zustand": "fehlt" if not Ort.SCHLUESSEL.is_file() else ("wartet" if chat.sperre() else "an"),
+                "grund": chat.sperre() or "",
                 "berichte": berichte,
                 "arbeitet_gerade": arbeit,
             },
