@@ -3333,7 +3333,20 @@ class Freigabe(Domain):
                                                            "entfernen": self.entfernen})):
                 for pfad, brief in Briefkasten(ordner).briefe():
                     self.bearbeiten(pfad, brief, register)
+            self.wiederaufnehmen()
         return 0
+
+    def wiederaufnehmen(self):
+        for projekt in Projekt.alle():
+            eintrag = Stand().projekt(projekt.kennung)
+            if eintrag.get("status") != "wartet" or not eintrag.get("pr") or not eintrag.get("sha"):
+                continue
+            self.tagebuch.schreiben("freigabe", f"{projekt.titel} {eintrag.get('version')}: Warten auf die "
+                                                f"GitHub-Prüfung wieder aufgenommen", projekt.kennung)
+            try:
+                self.automatisch(projekt)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
+                self.log(f"Wiederaufnahme {projekt.kennung} gescheitert: {fehler}")
 
     def entfernen(self, kennung):
         raeumer = Raeumer()
