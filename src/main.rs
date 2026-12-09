@@ -6,7 +6,7 @@ use std::{
     fmt::Write as _,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io::{self, BufRead, IsTerminal},
+    io::{self, BufRead, IsTerminal, Write as _},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -776,6 +776,431 @@ impl Uhr {
     }
 }
 
+#[cfg_attr(not(test), expect(dead_code))]
+#[derive(Clone, Debug)]
+enum JsonWert {
+    Nichts,
+    Wahrheit(bool),
+    Ganz(String),
+    Komma(f64),
+    Text(String),
+    Liste(Vec<JsonWert>),
+    Tafel(Vec<(String, JsonWert)>),
+}
+
+struct JsonLeser {
+    text: String,
+    stelle: usize,
+    tiefe: usize,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl JsonLeser {
+    const TIEFE: usize = 500;
+    const STELLEN: usize = 4_300;
+
+    fn lesen(roh: &[u8]) -> Result<JsonWert, String> {
+        let text = String::from_utf8(roh.to_vec()).map_err(|fehler| format!("kein UTF-8 ab Byte {}", fehler.utf8_error().valid_up_to()))?;
+        let mut leser = JsonLeser { text, stelle: 0, tiefe: 0 };
+        leser.leer();
+        let wert = leser.wert()?;
+        leser.leer();
+        if leser.stelle < leser.text.len() {
+            return Err(leser.fehler("Daten nach dem Ende"));
+        }
+        Ok(wert)
+    }
+
+    fn fehler(&self, was: &str) -> String {
+        format!("{was} an Byte {}", self.stelle)
+    }
+
+    fn byte(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.stelle).copied()
+    }
+
+    fn rest(&self) -> &[u8] {
+        self.text.as_bytes().get(self.stelle..).unwrap_or_default()
+    }
+
+    fn leer(&mut self) {
+        while matches!(self.byte(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.stelle += 1;
+        }
+    }
+
+    fn erwarten(&mut self, zeichen: u8, was: &str) -> Result<(), String> {
+        if self.byte() != Some(zeichen) {
+            return Err(self.fehler(was));
+        }
+        self.stelle += 1;
+        Ok(())
+    }
+
+    fn wert(&mut self) -> Result<JsonWert, String> {
+        match self.byte() {
+            Some(b'{') => self.tiefer(Self::tafel),
+            Some(b'[') => self.tiefer(Self::liste),
+            Some(b'"') => self.zeichenkette().map(JsonWert::Text),
+            Some(b'n') => self.wort("null", JsonWert::Nichts),
+            Some(b't') => self.wort("true", JsonWert::Wahrheit(true)),
+            Some(b'f') => self.wort("false", JsonWert::Wahrheit(false)),
+            Some(b'N') => self.wort("NaN", JsonWert::Komma(f64::NAN)),
+            Some(b'I') => self.wort("Infinity", JsonWert::Komma(f64::INFINITY)),
+            Some(b'-') if self.rest().starts_with(b"-I") => self.wort("-Infinity", JsonWert::Komma(f64::NEG_INFINITY)),
+            Some(b'-' | b'0'..=b'9') => self.zahl(),
+            _ => Err(self.fehler("Wert erwartet")),
+        }
+    }
+
+    fn wort(&mut self, wort: &str, wert: JsonWert) -> Result<JsonWert, String> {
+        if !self.rest().starts_with(wort.as_bytes()) {
+            return Err(self.fehler("Wert erwartet"));
+        }
+        self.stelle += wort.len();
+        Ok(wert)
+    }
+
+    fn tiefer(&mut self, teil: fn(&mut Self) -> Result<JsonWert, String>) -> Result<JsonWert, String> {
+        if self.tiefe >= Self::TIEFE {
+            return Err(self.fehler("Zu tief verschachtelt"));
+        }
+        self.tiefe += 1;
+        let wert = teil(self);
+        self.tiefe -= 1;
+        wert
+    }
+
+    fn liste(&mut self) -> Result<JsonWert, String> {
+        self.stelle += 1;
+        self.leer();
+        let mut werte = Vec::new();
+        if self.byte() == Some(b']') {
+            self.stelle += 1;
+            return Ok(JsonWert::Liste(werte));
+        }
+        loop {
+            werte.push(self.wert()?);
+            self.leer();
+            match self.byte() {
+                Some(b',') => {
+                    self.stelle += 1;
+                    self.leer();
+                }
+                Some(b']') => {
+                    self.stelle += 1;
+                    return Ok(JsonWert::Liste(werte));
+                }
+                _ => return Err(self.fehler("Komma oder ] erwartet")),
+            }
+        }
+    }
+
+    fn tafel(&mut self) -> Result<JsonWert, String> {
+        self.stelle += 1;
+        self.leer();
+        let mut paare: Vec<(String, JsonWert)> = Vec::new();
+        let mut stellen: HashMap<String, usize> = HashMap::new();
+        if self.byte() == Some(b'}') {
+            self.stelle += 1;
+            return Ok(JsonWert::Tafel(paare));
+        }
+        loop {
+            if self.byte() != Some(b'"') {
+                return Err(self.fehler("Name in Anführungszeichen erwartet"));
+            }
+            let name = self.zeichenkette()?;
+            self.leer();
+            self.erwarten(b':', "Doppelpunkt erwartet")?;
+            self.leer();
+            let wert = self.wert()?;
+            match stellen.get(&name).and_then(|&stelle| paare.get_mut(stelle)) {
+                Some(paar) => paar.1 = wert,
+                None => {
+                    stellen.insert(name.clone(), paare.len());
+                    paare.push((name, wert));
+                }
+            }
+            self.leer();
+            match self.byte() {
+                Some(b',') => {
+                    self.stelle += 1;
+                    self.leer();
+                }
+                Some(b'}') => {
+                    self.stelle += 1;
+                    return Ok(JsonWert::Tafel(paare));
+                }
+                _ => return Err(self.fehler("Komma oder } erwartet")),
+            }
+        }
+    }
+
+    fn ziffern(&mut self) -> usize {
+        let anfang = self.stelle;
+        while matches!(self.byte(), Some(b'0'..=b'9')) {
+            self.stelle += 1;
+        }
+        self.stelle - anfang
+    }
+
+    fn zahl(&mut self) -> Result<JsonWert, String> {
+        let anfang = self.stelle;
+        if self.byte() == Some(b'-') {
+            self.stelle += 1;
+        }
+        match self.byte() {
+            Some(b'0') => self.stelle += 1,
+            Some(b'1'..=b'9') => {
+                self.ziffern();
+            }
+            _ => return Err(self.fehler("Ziffer erwartet")),
+        }
+        let ganz = self.stelle;
+        if self.byte() == Some(b'.') && matches!(self.text.as_bytes().get(self.stelle + 1), Some(b'0'..=b'9')) {
+            self.stelle += 1;
+            self.ziffern();
+        }
+        if matches!(self.byte(), Some(b'e' | b'E')) {
+            let vorher = self.stelle;
+            self.stelle += 1;
+            if matches!(self.byte(), Some(b'+' | b'-')) {
+                self.stelle += 1;
+            }
+            if self.ziffern() == 0 {
+                self.stelle = vorher;
+            }
+        }
+        let text = self.text.get(anfang..self.stelle).ok_or_else(|| self.fehler("Zahl unlesbar"))?;
+        if self.stelle > ganz {
+            return text.parse().map(JsonWert::Komma).map_err(|_| self.fehler("Zahl unlesbar"));
+        }
+        let ziffern = text.trim_start_matches('-');
+        if ziffern.len() > Self::STELLEN {
+            return Err(self.fehler("Ganzzahl mit mehr als 4300 Stellen"));
+        }
+        Ok(JsonWert::Ganz(if ziffern == "0" { ziffern.into() } else { text.into() }))
+    }
+
+    fn zeichenkette(&mut self) -> Result<String, String> {
+        self.stelle += 1;
+        let mut text = String::new();
+        loop {
+            let anfang = self.stelle;
+            while matches!(self.byte(), Some(byte) if byte != b'"' && byte != b'\\' && byte >= 0x20) {
+                self.stelle += 1;
+            }
+            text.push_str(self.text.get(anfang..self.stelle).ok_or_else(|| self.fehler("Zeichenkette unlesbar"))?);
+            match self.byte() {
+                Some(b'"') => {
+                    self.stelle += 1;
+                    return Ok(text);
+                }
+                Some(b'\\') => {
+                    self.stelle += 1;
+                    text.push(self.flucht()?);
+                }
+                Some(_) => return Err(self.fehler("Steuerzeichen in Zeichenkette")),
+                None => return Err(self.fehler("Zeichenkette nicht beendet")),
+            }
+        }
+    }
+
+    fn flucht(&mut self) -> Result<char, String> {
+        let zeichen = match self.byte() {
+            Some(b'"') => '"',
+            Some(b'\\') => '\\',
+            Some(b'/') => '/',
+            Some(b'b') => '\u{8}',
+            Some(b'f') => '\u{c}',
+            Some(b'n') => '\n',
+            Some(b'r') => '\r',
+            Some(b't') => '\t',
+            Some(b'u') => return self.einheit(),
+            _ => return Err(self.fehler("Unbekannte Flucht")),
+        };
+        self.stelle += 1;
+        Ok(zeichen)
+    }
+
+    fn einheit(&mut self) -> Result<char, String> {
+        let erste = self.hex()?;
+        if !(0xD800..0xE000).contains(&erste) {
+            return char::from_u32(erste).ok_or_else(|| self.fehler("Kein Zeichen"));
+        }
+        if erste < 0xDC00 && self.rest().starts_with(b"\\u") {
+            self.stelle += 1;
+            let zweite = self.hex()?;
+            if (0xDC00..0xE000).contains(&zweite) {
+                return char::from_u32(0x10000 + ((erste - 0xD800) << 10) + (zweite - 0xDC00)).ok_or_else(|| self.fehler("Kein Zeichen"));
+            }
+        }
+        Err(self.fehler("Einzelnes Ersatzzeichen"))
+    }
+
+    fn hex(&mut self) -> Result<u32, String> {
+        self.stelle += 1;
+        let ziffern = self.rest().get(..4).filter(|ziffern| ziffern.iter().all(u8::is_ascii_hexdigit)).ok_or_else(|| self.fehler("Vier Hex-Ziffern erwartet"))?;
+        let wert = ziffern.iter().fold(0, |summe, &ziffer| summe * 16 + char::from(ziffer).to_digit(16).unwrap_or(0));
+        self.stelle += 4;
+        Ok(wert)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct JsonSchreiber {
+    einzug: Option<usize>,
+    ascii: bool,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl JsonSchreiber {
+    const DATEI: Self = Self { einzug: Some(1), ascii: false };
+    const ZEILE: Self = Self { einzug: None, ascii: false };
+    const KASSE: Self = Self { einzug: Some(1), ascii: true };
+    const WECHSEL: i32 = 16;
+
+    fn text(self, wert: &JsonWert) -> String {
+        let mut aus = String::new();
+        self.wert(&mut aus, wert, 0);
+        aus
+    }
+
+    fn ablegen(self, ziel: &Path, wert: &JsonWert) -> io::Result<()> {
+        let name = ziel.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Ziel ohne Dateinamen"))?;
+        let mut zwischenname = OsString::from(".");
+        zwischenname.push(name);
+        zwischenname.push(".tmp");
+        let zwischen = ziel.with_file_name(zwischenname);
+        let ergebnis = fs::File::create(&zwischen).and_then(|mut datei| datei.write_all(self.text(wert).as_bytes()).and_then(|()| datei.sync_all())).and_then(|()| fs::rename(&zwischen, ziel));
+        if ergebnis.is_err() {
+            let _ = fs::remove_file(&zwischen);
+        }
+        ergebnis
+    }
+
+    fn anhaengen(ziel: &Path, wert: &JsonWert) -> io::Result<()> {
+        let mut zeile = Self::ZEILE.text(wert);
+        zeile.push('\n');
+        fs::OpenOptions::new().create(true).append(true).open(ziel)?.write_all(zeile.as_bytes())
+    }
+
+    fn wert(self, aus: &mut String, wert: &JsonWert, ebene: usize) {
+        match wert {
+            JsonWert::Nichts => aus.push_str("null"),
+            JsonWert::Wahrheit(wahr) => aus.push_str(if *wahr { "true" } else { "false" }),
+            JsonWert::Ganz(ziffern) => aus.push_str(ziffern),
+            JsonWert::Komma(zahl) => Self::komma(aus, *zahl),
+            JsonWert::Text(text) => self.zeichenkette(aus, text),
+            JsonWert::Liste(werte) => self.folge(aus, ['[', ']'], werte, ebene, |schreiber, aus, wert, ebene| schreiber.wert(aus, wert, ebene)),
+            JsonWert::Tafel(paare) => self.folge(aus, ['{', '}'], paare, ebene, |schreiber, aus, (name, wert), ebene| {
+                schreiber.zeichenkette(aus, name);
+                aus.push_str(": ");
+                schreiber.wert(aus, wert, ebene);
+            }),
+        }
+    }
+
+    fn folge<T>(self, aus: &mut String, klammern: [char; 2], teile: &[T], ebene: usize, teil: impl Fn(Self, &mut String, &T, usize)) {
+        aus.push(klammern[0]);
+        if !teile.is_empty() {
+            for (stelle, eintrag) in teile.iter().enumerate() {
+                if stelle > 0 {
+                    aus.push_str(if self.einzug.is_some() { "," } else { ", " });
+                }
+                self.zeile(aus, ebene + 1);
+                teil(self, aus, eintrag, ebene + 1);
+            }
+            self.zeile(aus, ebene);
+        }
+        aus.push(klammern[1]);
+    }
+
+    fn zeile(self, aus: &mut String, ebene: usize) {
+        if let Some(breite) = self.einzug {
+            aus.push('\n');
+            aus.extend(std::iter::repeat_n(' ', breite.saturating_mul(ebene)));
+        }
+    }
+
+    fn zeichenkette(self, aus: &mut String, text: &str) {
+        aus.push('"');
+        for zeichen in text.chars() {
+            match zeichen {
+                '"' => aus.push_str("\\\""),
+                '\\' => aus.push_str("\\\\"),
+                '\n' => aus.push_str("\\n"),
+                '\r' => aus.push_str("\\r"),
+                '\t' => aus.push_str("\\t"),
+                '\u{8}' => aus.push_str("\\b"),
+                '\u{c}' => aus.push_str("\\f"),
+                ' '..='~' => aus.push(zeichen),
+                _ if zeichen < ' ' || self.ascii => {
+                    for einheit in zeichen.encode_utf16(&mut [0; 2]) {
+                        let _ = write!(aus, "\\u{einheit:04x}");
+                    }
+                }
+                _ => aus.push(zeichen),
+            }
+        }
+        aus.push('"');
+    }
+
+    fn komma(aus: &mut String, zahl: f64) {
+        if zahl.is_nan() {
+            return aus.push_str("NaN");
+        }
+        if zahl.is_infinite() {
+            return aus.push_str(if zahl > 0.0 { "Infinity" } else { "-Infinity" });
+        }
+        let kurz = format!("{zahl:e}");
+        let stellen = kurz.split('e').next().map_or(1, |mantisse| mantisse.bytes().filter(u8::is_ascii_digit).count());
+        let genau = format!("{:.*e}", stellen.saturating_sub(1), zahl);
+        let wissenschaftlich = if genau.parse::<f64>().map(f64::to_bits) == Ok(zahl.to_bits()) { genau } else { kurz };
+        let Some((mantisse, hoch)) = wissenschaftlich.split_once('e') else {
+            return aus.push_str(&wissenschaftlich);
+        };
+        let Ok(hoch) = hoch.parse::<i32>() else {
+            return aus.push_str(&wissenschaftlich);
+        };
+        if let Some(betrag) = mantisse.strip_prefix('-') {
+            aus.push('-');
+            return Self::ziffern(aus, betrag, hoch);
+        }
+        Self::ziffern(aus, mantisse, hoch);
+    }
+
+    fn ziffern(aus: &mut String, mantisse: &str, hoch: i32) {
+        let ziffern: String = mantisse.chars().filter(char::is_ascii_digit).collect();
+        let stellen = ziffern.len();
+        match usize::try_from(hoch) {
+            Ok(ganz) if hoch < Self::WECHSEL => match ziffern.split_at_checked(ganz + 1) {
+                Some((vorn, hinten)) if !hinten.is_empty() => {
+                    let _ = write!(aus, "{vorn}.{hinten}");
+                }
+                _ => {
+                    aus.push_str(&ziffern);
+                    aus.extend(std::iter::repeat_n('0', (ganz + 1).saturating_sub(stellen)));
+                    aus.push_str(".0");
+                }
+            },
+            Err(_) if hoch >= -4 => {
+                aus.push_str("0.");
+                aus.extend(std::iter::repeat_n('0', hoch.unsigned_abs() as usize - 1));
+                aus.push_str(&ziffern);
+            }
+            _ => {
+                let (erste, rest) = ziffern.split_at_checked(1).unwrap_or((&ziffern, ""));
+                aus.push_str(erste);
+                if !rest.is_empty() {
+                    let _ = write!(aus, ".{rest}");
+                }
+                let _ = write!(aus, "e{}{:02}", if hoch < 0 { '-' } else { '+' }, hoch.unsigned_abs());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 struct Dice {
     zustand: u64,
@@ -833,7 +1258,7 @@ impl Dice {
 #[cfg(test)]
 parts!(Foundation = 1: Dice);
 
-parts!(Foundation = 1: Log, Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number, Ort, Uhr);
+parts!(Foundation = 1: Log, Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber);
 
 #[derive(Clone)]
 struct Database {
@@ -2025,10 +2450,11 @@ mod tests {
         use std::{
             env,
             ffi::OsString,
+            fs,
             path::{Path, PathBuf},
         };
 
-        use crate::{Command, Dice, Ort, Part, Uhr};
+        use crate::{Command, Dice, JsonLeser, JsonSchreiber, JsonWert, Ort, Part, Uhr};
 
         fn command(name: &str, path: &str) -> Command {
             Command { name: name.into(), path: path.into(), route: axum::routing::get(|| async {}) }
@@ -2290,6 +2716,431 @@ mod tests {
             assert_eq!(command("Login", "/api/login").broken(), vec!["Name nach dem Schema bereich.verb"]);
             assert_eq!(command("auth.login", "api/login").broken(), vec!["Pfad beginnt mit /"]);
             assert_eq!(command("", "").broken().len(), 2);
+        }
+
+        fn json(text: &str) -> JsonWert {
+            JsonLeser::lesen(text.as_bytes()).unwrap_or_else(|fehler| panic!("{text:?}: {fehler}"))
+        }
+
+        #[test]
+        fn json_schreibt_kommazahlen_wie_python() {
+            let faelle = [
+                (0.0, "0.0"),
+                (-0.0, "-0.0"),
+                (1.0, "1.0"),
+                (-1.0, "-1.0"),
+                (0.1, "0.1"),
+                (0.5, "0.5"),
+                (100.0, "100.0"),
+                (1e15, "1000000000000000.0"),
+                (1e16, "1e+16"),
+                (9_999_999_999_999_998.0, "9999999999999998.0"),
+                (1_234_567_890_123_456.8, "1234567890123456.8"),
+                (0.0001, "0.0001"),
+                (0.00001, "1e-05"),
+                (0.000_123, "0.000123"),
+                (1.5e-5, "1.5e-05"),
+                (1e22, "1e+22"),
+                (1e-7, "1e-07"),
+                (123_456.789, "123456.789"),
+                (2.5e-300, "2.5e-300"),
+                (5e-324, "5e-324"),
+                (f64::MAX, "1.7976931348623157e+308"),
+                (f64::MIN_POSITIVE, "2.2250738585072014e-308"),
+                (1.0 / 3.0, "0.3333333333333333"),
+                (2.0 / 3.0, "0.6666666666666666"),
+                (4.35, "4.35"),
+                (0.3, "0.3"),
+                (1e100, "1e+100"),
+                (-1e100, "-1e+100"),
+                (12_345_678.9, "12345678.9"),
+                (f64::from_bits(4_833_417_372_640_360_893), "1389643024797295.2"),
+                (f64::NAN, "NaN"),
+                (f64::INFINITY, "Infinity"),
+                (f64::NEG_INFINITY, "-Infinity"),
+            ];
+            for (zahl, text) in faelle {
+                for form in [JsonSchreiber::DATEI, JsonSchreiber::ZEILE, JsonSchreiber::KASSE] {
+                    assert_eq!(form.text(&JsonWert::Komma(zahl)), text, "{zahl:e}");
+                }
+            }
+        }
+
+        #[test]
+        fn json_maskiert_zeichen_wie_python() {
+            let faelle = [
+                ("a\"b\\c", "\"a\\\"b\\\\c\"", "\"a\\\"b\\\\c\""),
+                ("\n\r\t\u{8}\u{c}", "\"\\n\\r\\t\\b\\f\"", "\"\\n\\r\\t\\b\\f\""),
+                ("\0\u{1}\u{1f}\u{7f}", "\"\\u0000\\u0001\\u001f\u{7f}\"", "\"\\u0000\\u0001\\u001f\\u007f\""),
+                ("äöüß", "\"äöüß\"", "\"\\u00e4\\u00f6\\u00fc\\u00df\""),
+                ("🚢", "\"🚢\"", "\"\\ud83d\\udea2\""),
+                ("\u{2028}\u{feff}", "\"\u{2028}\u{feff}\"", "\"\\u2028\\ufeff\""),
+                ("/ ~", "\"/ ~\"", "\"/ ~\""),
+            ];
+            for (text, offen, ascii) in faelle {
+                let wert = JsonWert::Text(text.into());
+                assert_eq!(JsonSchreiber::ZEILE.text(&wert), offen, "{text:?}");
+                assert_eq!(JsonSchreiber::DATEI.text(&wert), offen, "{text:?}");
+                assert_eq!(JsonSchreiber::KASSE.text(&wert), ascii, "{text:?}");
+            }
+        }
+
+        #[test]
+        fn json_ordnet_einzug_und_trenner_wie_python() {
+            let wert = json(r#"{"a": [1, {"b": []}, {}], "c": null}"#);
+            assert_eq!(JsonSchreiber::DATEI.text(&wert), "{\n \"a\": [\n  1,\n  {\n   \"b\": []\n  },\n  {}\n ],\n \"c\": null\n}");
+            assert_eq!(JsonSchreiber::ZEILE.text(&wert), r#"{"a": [1, {"b": []}, {}], "c": null}"#);
+            assert_eq!(JsonSchreiber::DATEI.text(&json("[[]]")), "[\n []\n]");
+            assert_eq!(JsonSchreiber::KASSE.text(&json(r#"{"ö": true, "x": false}"#)), "{\n \"\\u00f6\": true,\n \"x\": false\n}");
+            for leer in ["[]", "{}", "\"\"", "null"] {
+                assert_eq!(JsonSchreiber::DATEI.text(&json(leer)), leer);
+            }
+        }
+
+        #[test]
+        fn json_liest_was_python_liest() {
+            let faelle = [
+                ("-0", "0"),
+                (" 1 ", "1"),
+                ("\t\n\r[1]\n", "[1]"),
+                ("NaN", "NaN"),
+                ("Infinity", "Infinity"),
+                ("-Infinity", "-Infinity"),
+                ("1E400", "Infinity"),
+                ("-1e400", "-Infinity"),
+                ("1e5", "100000.0"),
+                ("1.5E-3", "0.0015"),
+                ("0.0", "0.0"),
+                ("-0.0", "-0.0"),
+                (r#"{"a": 1, "b": 2, "a": 3}"#, r#"{"a": 3, "b": 2}"#),
+                (r#""\ud83d\ude00""#, "\"😀\""),
+                (r#""\u00E4\/""#, "\"ä/\""),
+                ("123456789012345678901234567890", "123456789012345678901234567890"),
+                ("[1,2 ,\n3]", "[1, 2, 3]"),
+            ];
+            for (text, python) in faelle {
+                assert_eq!(JsonSchreiber::ZEILE.text(&json(text)), python, "{text:?}");
+            }
+            let grenze = "7".repeat(JsonLeser::STELLEN);
+            assert_eq!(JsonSchreiber::ZEILE.text(&json(&grenze)), grenze);
+        }
+
+        #[test]
+        fn json_lehnt_ab_was_python_ablehnt() {
+            let falsch = [
+                "",
+                " ",
+                "01",
+                "[1,]",
+                "{\"a\":1,}",
+                "\"\u{1}\"",
+                "\u{feff}1",
+                "1.",
+                "1e",
+                "-",
+                "tru",
+                "\"\\u12G4\"",
+                "\"\\u+123\"",
+                "[1] x",
+                "{'a':1}",
+                "nan",
+                "infinity",
+                "+1",
+                ".5",
+                "{\"a\" 1}",
+                "{1: 2}",
+                "[1 2]",
+                "\"abc",
+                "\"\\x\"",
+                "[",
+                "{",
+                "\"\\u12\"",
+                "--1",
+                "1.e5",
+                "Infinityx",
+                "[,1]",
+                "{,}",
+                "\0",
+                "-I",
+                "\"\\",
+            ];
+            for text in falsch {
+                assert!(JsonLeser::lesen(text.as_bytes()).is_err(), "{text:?}");
+            }
+            assert!(JsonLeser::lesen(b"\xff").is_err());
+            assert!(JsonLeser::lesen(b"\"\xc3\"").is_err());
+            assert!(JsonLeser::lesen("1".repeat(JsonLeser::STELLEN + 1).as_bytes()).is_err());
+            assert!(JsonLeser::lesen(format!("-{}", "1".repeat(JsonLeser::STELLEN + 1)).as_bytes()).is_err());
+        }
+
+        #[test]
+        fn json_lehnt_einzelne_ersatzzeichen_ab() {
+            for text in [r#""\ud800""#, r#""\udc00""#, r#""\ud800\u0041""#, r#""\ud800x""#, r#""\udbff\udbff""#] {
+                assert!(JsonLeser::lesen(text.as_bytes()).is_err(), "{text}");
+            }
+        }
+
+        #[test]
+        fn json_begrenzt_die_tiefe() {
+            let tief = |tiefe: usize| format!("{}{}", "[".repeat(tiefe), "]".repeat(tiefe));
+            assert!(JsonLeser::lesen(tief(JsonLeser::TIEFE).as_bytes()).is_ok());
+            assert!(JsonLeser::lesen(tief(JsonLeser::TIEFE + 1).as_bytes()).is_err());
+            let tafeln = format!("{}1{}", "{\"a\": ".repeat(JsonLeser::TIEFE + 1), "}".repeat(JsonLeser::TIEFE + 1));
+            assert!(JsonLeser::lesen(tafeln.as_bytes()).is_err());
+            assert!(JsonLeser::lesen("[".repeat(1_000_000).as_bytes()).is_err());
+        }
+
+        #[test]
+        fn json_legt_atomar_ab_und_haengt_zeilen_an() {
+            let ordner = env::temp_dir().join(format!("werft-json-{}", std::process::id()));
+            fs::create_dir_all(&ordner).expect("Ordner");
+            let ziel = ordner.join("zustand.json");
+            let erster = json(r#"{"a": "ä", "b": [1.5]}"#);
+            JsonSchreiber::DATEI.ablegen(&ziel, &erster).expect("ablegen");
+            assert_eq!(fs::read_to_string(&ziel).expect("lesen"), "{\n \"a\": \"ä\",\n \"b\": [\n  1.5\n ]\n}");
+            JsonSchreiber::DATEI.ablegen(&ziel, &json("{}")).expect("ersetzen");
+            assert_eq!(fs::read_to_string(&ziel).expect("lesen"), "{}");
+            let namen: Vec<_> = fs::read_dir(&ordner).expect("Liste").filter_map(Result::ok).map(|eintrag| eintrag.file_name()).collect();
+            assert_eq!(namen, vec![OsString::from("zustand.json")]);
+            assert!(JsonSchreiber::DATEI.ablegen(&ordner.join("fehlt").join("x.json"), &erster).is_err());
+            assert!(JsonSchreiber::DATEI.ablegen(Path::new("/"), &erster).is_err());
+            let tagebuch = ordner.join("tagebuch.jsonl");
+            JsonSchreiber::anhaengen(&tagebuch, &erster).expect("erste Zeile");
+            JsonSchreiber::anhaengen(&tagebuch, &json("[1, 2]")).expect("zweite Zeile");
+            assert_eq!(fs::read_to_string(&tagebuch).expect("lesen"), "{\"a\": \"ä\", \"b\": [1.5]}\n[1, 2]\n");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+    }
+
+    const BEISPIELE: [(&str, &[u8]); 5] = [
+        ("zustand.json", include_bytes!("../tests/beispiele/zustand.json")),
+        ("briefe/20261209-061605-4242-123456.json", include_bytes!("../tests/beispiele/briefe/20261209-061605-4242-123456.json")),
+        ("projekte.json", include_bytes!("../tests/beispiele/projekte.json")),
+        ("ki-kasse.json", include_bytes!("../tests/beispiele/ki-kasse.json")),
+        ("einstellungen.json", include_bytes!("../tests/beispiele/einstellungen.json")),
+    ];
+
+    const TAGEBUCH: &[u8] = include_bytes!("../tests/beispiele/tagebuch.jsonl");
+
+    mod speicher {
+        use std::{env, fs};
+
+        use super::{BEISPIELE, TAGEBUCH};
+        use crate::{JsonLeser, JsonSchreiber};
+
+        fn form(name: &str) -> JsonSchreiber {
+            match name {
+                "ki-kasse.json" => JsonSchreiber::KASSE,
+                _ if name.starts_with("briefe/") => JsonSchreiber::ZEILE,
+                _ => JsonSchreiber::DATEI,
+            }
+        }
+
+        #[test]
+        fn beispieldateien_ueberstehen_die_rundreise_byte_fuer_byte() {
+            for (name, roh) in BEISPIELE {
+                let wert = JsonLeser::lesen(roh).unwrap_or_else(|fehler| panic!("{name}: {fehler}"));
+                assert_eq!(form(name).text(&wert).as_bytes(), roh, "{name}");
+            }
+            let mut neu = String::new();
+            for zeile in TAGEBUCH.split_inclusive(|&byte| byte == b'\n') {
+                let wert = JsonLeser::lesen(zeile.strip_suffix(b"\n").expect("Zeilenende")).expect("Tagebuchzeile");
+                neu.push_str(&JsonSchreiber::ZEILE.text(&wert));
+                neu.push('\n');
+            }
+            assert_eq!(neu.as_bytes(), TAGEBUCH);
+            assert_eq!(TAGEBUCH.iter().filter(|&&byte| byte == b'\n').count(), 3);
+        }
+
+        #[test]
+        fn beispieldateien_brauchen_ihre_form() {
+            for (name, roh) in BEISPIELE {
+                let wert = JsonLeser::lesen(roh).expect("lesbar");
+                let fremde = [JsonSchreiber::DATEI, JsonSchreiber::ZEILE, JsonSchreiber::KASSE].into_iter().filter(|fremd| fremd.text(&wert) != form(name).text(&wert)).count();
+                let erwartet = if name == "einstellungen.json" { 1 } else { 2 };
+                assert_eq!(fremde, erwartet, "{name}");
+            }
+            let zustand = String::from_utf8_lossy(BEISPIELE[0].1);
+            for python in ["1e+16", "1e-05", "-0.0", "5e-324", "1.7976931348623157e+308", "12345678901234567890123", "\\u0001", "\u{7f}", "🚢", "\\\"unused\\\""] {
+                assert!(zustand.contains(python), "{python}");
+            }
+            assert!(String::from_utf8_lossy(BEISPIELE[3].1).contains("\\u00f6lm\\u00fchle"));
+        }
+
+        #[test]
+        fn ablegen_schreibt_beispieldateien_unveraendert() {
+            let ordner = env::temp_dir().join(format!("werft-beispiele-{}", std::process::id()));
+            fs::create_dir_all(ordner.join("briefe")).expect("Ordner");
+            for (name, roh) in BEISPIELE {
+                let ziel = ordner.join(name);
+                form(name).ablegen(&ziel, &JsonLeser::lesen(roh).expect("lesbar")).expect("ablegen");
+                assert_eq!(fs::read(&ziel).expect("lesen"), roh, "{name}");
+            }
+            let tagebuch = ordner.join("tagebuch.jsonl");
+            for zeile in TAGEBUCH.split(|&byte| byte == b'\n').filter(|zeile| !zeile.is_empty()) {
+                JsonSchreiber::anhaengen(&tagebuch, &JsonLeser::lesen(zeile).expect("Tagebuchzeile")).expect("anhaengen");
+            }
+            assert_eq!(fs::read(&tagebuch).expect("lesen"), TAGEBUCH);
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+    }
+
+    mod leser {
+        use super::{BEISPIELE, TAGEBUCH};
+        use crate::{Dice, JsonLeser, JsonSchreiber, JsonWert};
+
+        const FORMEN: [JsonSchreiber; 3] = [JsonSchreiber::DATEI, JsonSchreiber::ZEILE, JsonSchreiber::KASSE];
+        const BAUSTEINE: &[&[u8]] = &[
+            b"{",
+            b"}",
+            b"[",
+            b"]",
+            b"\"",
+            b":",
+            b",",
+            b"\\",
+            b"\\u",
+            b"\\ud83d",
+            b"\\udea2",
+            b"-",
+            b"+",
+            b".",
+            b"e",
+            b"E",
+            b"0",
+            b"7",
+            b" ",
+            b"\n",
+            b"\t",
+            b"null",
+            b"true",
+            b"false",
+            b"NaN",
+            b"Infinity",
+            b"\xff",
+            b"\xc3",
+            b"\xc3\xa4",
+            b"\xf0\x9f\x9a\xa2",
+            b"\x00",
+            b"\x1f",
+            b"\x7f",
+        ];
+
+        fn text(dice: &mut Dice) -> String {
+            let vorrat = ['a', 'Z', ' ', '~', '"', '\\', '/', '\n', '\t', '\0', '\u{1f}', '\u{7f}', 'ä', 'ß', '\u{2028}', '\u{feff}', '🚢'];
+            (0..dice.bis(12)).map(|_| if dice.bis(4) == 0 { char::from_u32(dice.bis(0x11_0000) as u32).unwrap_or('?') } else { vorrat[dice.bis(vorrat.len() as u64) as usize] }).collect()
+        }
+
+        fn wert(dice: &mut Dice, tiefe: u32) -> JsonWert {
+            match dice.bis(if tiefe >= 4 { 5 } else { 7 }) {
+                0 => JsonWert::Nichts,
+                1 => JsonWert::Wahrheit(dice.bis(2) == 0),
+                2 if dice.bis(4) == 0 => JsonWert::Ganz(format!("{}{}", 1 + dice.bis(9), (0..dice.bis(40)).map(|_| char::from(b'0' + dice.bis(10) as u8)).collect::<String>())),
+                2 => JsonWert::Ganz((dice.zahl() as i64).to_string()),
+                3 => JsonWert::Komma(f64::from_bits(dice.zahl())),
+                4 => JsonWert::Text(text(dice)),
+                5 => JsonWert::Liste((0..dice.bis(5)).map(|_| wert(dice, tiefe + 1)).collect()),
+                _ => {
+                    let mut paare: Vec<(String, JsonWert)> = Vec::new();
+                    for _ in 0..dice.bis(5) {
+                        let name = text(dice);
+                        if paare.iter().all(|(vorhanden, _)| *vorhanden != name) {
+                            paare.push((name, wert(dice, tiefe + 1)));
+                        }
+                    }
+                    JsonWert::Tafel(paare)
+                }
+            }
+        }
+
+        fn verderben(dice: &mut Dice, mut roh: Vec<u8>) -> Vec<u8> {
+            for _ in 0..=dice.bis(4) {
+                let stelle = dice.bis(roh.len() as u64 + 1) as usize;
+                match dice.bis(5) {
+                    0 if stelle < roh.len() => roh[stelle] = dice.zahl() as u8,
+                    1 => roh.truncate(stelle),
+                    2 => {
+                        let ende = (stelle + 1 + dice.bis(8) as usize).min(roh.len());
+                        roh.drain(stelle.min(ende)..ende);
+                    }
+                    3 => {
+                        let ende = (stelle + dice.bis(16) as usize).min(roh.len());
+                        let stueck = roh[stelle.min(ende)..ende].to_vec();
+                        roh.splice(stelle..stelle, stueck);
+                    }
+                    _ => {
+                        let baustein = BAUSTEINE[dice.bis(BAUSTEINE.len() as u64) as usize];
+                        roh.splice(stelle..stelle, baustein.iter().copied());
+                    }
+                }
+            }
+            roh
+        }
+
+        fn stabil(wert: &JsonWert) {
+            for form in FORMEN {
+                let text = form.text(wert);
+                let wieder = JsonLeser::lesen(text.as_bytes()).unwrap_or_else(|fehler| panic!("eigene Ausgabe unlesbar: {fehler}: {text:?}"));
+                assert_eq!(form.text(&wieder), text);
+            }
+        }
+
+        #[test]
+        fn zufaellige_werte_ueberstehen_die_rundreise() {
+            let mut dice = Dice::new(0x5EED_0101);
+            for _ in 0..Dice::rounds(3_000) {
+                stabil(&wert(&mut dice, 0));
+            }
+        }
+
+        #[test]
+        fn zufaellige_kommazahlen_lesen_sich_bitgleich_zurueck() {
+            let mut dice = Dice::new(0x5EED_0102);
+            for _ in 0..Dice::rounds(50_000) {
+                let zahl = f64::from_bits(dice.zahl());
+                let text = JsonSchreiber::ZEILE.text(&JsonWert::Komma(zahl));
+                match JsonLeser::lesen(text.as_bytes()) {
+                    Ok(JsonWert::Komma(gelesen)) => assert!(gelesen.to_bits() == zahl.to_bits() || (zahl.is_nan() && gelesen.is_nan()), "{text}"),
+                    anders => panic!("{text}: {anders:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn kaputte_eingaben_bringen_leser_und_schreiber_nie_in_panik() {
+            let mut dice = Dice::new(0x5EED_0103);
+            let mut gelesen = 0_u64;
+            let runden = Dice::rounds(4_000);
+            for _ in 0..runden {
+                let vorlage = match dice.bis(4) {
+                    0 => TAGEBUCH.to_vec(),
+                    1 => FORMEN[dice.bis(3) as usize].text(&wert(&mut dice, 0)).into_bytes(),
+                    2 => (0..dice.bis(40)).flat_map(|_| BAUSTEINE[dice.bis(BAUSTEINE.len() as u64) as usize].iter().copied()).collect(),
+                    _ => BEISPIELE[dice.bis(BEISPIELE.len() as u64) as usize].1.to_vec(),
+                };
+                let kaputt = verderben(&mut dice, vorlage);
+                match JsonLeser::lesen(&kaputt) {
+                    Ok(wert) => {
+                        gelesen += 1;
+                        stabil(&wert);
+                    }
+                    Err(fehler) => assert!(fehler.contains(" an Byte ") || fehler.starts_with("kein UTF-8"), "{fehler}"),
+                }
+            }
+            assert!(gelesen > 0 && gelesen < runden, "{gelesen} von {runden}");
+        }
+
+        #[test]
+        fn zufaellig_tiefe_eingaben_bleiben_ein_fehler() {
+            let mut dice = Dice::new(0x5EED_0104);
+            for _ in 0..Dice::rounds(200) {
+                let tiefe = JsonLeser::TIEFE + 1 + dice.bis(20_000) as usize;
+                let mut roh = Vec::new();
+                for _ in 0..tiefe {
+                    roh.extend_from_slice(if dice.bis(2) == 0 { b"[" } else { b"{\"a\": " });
+                }
+                assert!(JsonLeser::lesen(&roh).is_err());
+            }
         }
     }
 }

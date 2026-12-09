@@ -1,0 +1,11 @@
+{
+ "adresse": "192.0.2.10",
+ "netze": [
+  "192.0.2.0/24"
+ ],
+ "autor": "Werft",
+ "mail": "werft@localhost",
+ "dienste": [],
+ "gesperrt": [],
+ "startpaket": "https://github.com/LEVOGNE/Startpaket.git"
+}
