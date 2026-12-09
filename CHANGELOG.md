@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3 (2026-12-09)
+
+- Neu: Die Uhrzeit wird als `dd.mm. HH:MM` in Berliner Zeit angezeigt, einschließlich Sommerzeit. Dauern wechseln ab 2 Minuten, 2 Stunden und 2 Tagen die Einheit.
+- Neu: Ungültige Zeitwerte zeigen „–“ statt eines Fehlers.
+- Neu: Die Pfade für Einstellungen und Programmordner sind zentral festgelegt. `HOME` und `WERFT_PORT` werden übernommen, ein ungültiger Port wird mit einer verständlichen Meldung abgewiesen.
+
 ## 0.1.2 (2026-12-09)
 
 - Neu: Testplan (`TESTPLAN.md`) mit den Bereichen Form, Fundament, Speicher, Leser, Server und Ordnung, festen Befehlen, Auslösern und Laufzeitbudgets für `quick`, `nightly` und `full`.
@@ -11,6 +17,7 @@
 
 - Teststeuerung nach RUST-TESTSTEUERUNG: `TESTPLAN.md` mit den Bereichen Form, Fundament, Speicher, Leser, Server und Ordnung, Steuerskript `pruefen.py` (quick, nightly, full, Trockenlauf, Selbsttest) mit Eingabe-Abdrücken, atomarem Laufstatus und Sperrdatei unter `pruefstand/`.
 - Erste Rust-Tests (`tests::fundament`): Befehlsnamen nach `bereich.verb` und Regeln von `Command`.
+- Umbau nach Rust, Teil 2 (Fundament): `Ort` (alle festen Pfade von `strecke.py` unter `/srv`, `/opt`, `/etc/werft`, dazu `HOME` und `WERFT_PORT` aus der Umgebung, Tagebuch und Kasse je Heim), `Uhr` (`text` als `dd.mm. HH:MM` in Europe/Berlin mit eigener Sommerzeitregel, `dauer` mit den Grenzen 120 s, 7200 s, 172800 s) und der Test-Zufallsgenerator `Dice` (SplitMix64, `seed`/`rounds` mit `WERFT_FUZZ_SEED` und `WERFT_FUZZ_ROUNDS`). Tests gegen Python-Werte, jede Grenze von `dauer`, Sommerzeitwechsel 1981 bis 2400, Kalender-Rundreise.
 
 ## 0.1.1 (2026-12-09)
 

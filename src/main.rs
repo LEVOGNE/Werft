@@ -2,6 +2,7 @@ use std::{
     any::Any,
     collections::{BTreeMap, HashMap},
     env,
+    ffi::OsString,
     fmt::Write as _,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
@@ -587,7 +588,252 @@ impl Number {
     }
 }
 
-parts!(Foundation = 1: Log, Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number);
+#[cfg_attr(not(test), expect(dead_code))]
+struct Ort {
+    heim: PathBuf,
+    port: u16,
+    code: PathBuf,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Ort {
+    const STANDARDHEIM: &'static str = "/srv/pruef";
+    const STANDARDPORT: u16 = 443;
+    const PRUEF: &'static str = "/srv/pruef";
+    const SEITENHEIM: &'static str = "/srv/seite";
+    const FREIGABEHEIM: &'static str = "/srv/freigabe";
+    const AUFTRAG: &'static str = "/srv/auftrag";
+    const PROJEKTE: &'static str = "/srv/pruef/projekte";
+    const STRECKE: &'static str = "/srv/pruef/strecke";
+    const BERICHTE: &'static str = "/srv/pruef/berichte";
+    const KI: &'static str = "/srv/pruef/ki";
+    const CLAUDE: &'static str = "/usr/local/lib/strecke/claude";
+    const ZUSTAND: &'static str = "/srv/pruef/strecke/zustand.json";
+    const REGELN: &'static str = "/srv/pruef/strecke/regeln";
+    const MOMENT: &'static str = "/srv/pruef/strecke/moment";
+    const ROADMAP: &'static str = "/srv/pruef/strecke/roadmap";
+    const SPERRE: &'static str = "/srv/pruef/strecke/lauf.lock";
+    const TLS: &'static str = "/srv/seite/tls";
+    const ANWEISUNGEN: &'static str = "/srv/seite/anweisungen.json";
+    const VORSCHLAEGE: &'static str = "/srv/auftrag/vorschlag";
+    const ENTSCHEIDUNGEN: &'static str = "/srv/auftrag/entscheidung";
+    const WUENSCHE: &'static str = "/srv/auftrag/wunsch";
+    const AKTUALISIERUNG: &'static str = "/srv/auftrag/aktualisierung";
+    const PAKETE: &'static str = "/srv/auftrag/pakete";
+    const VORSCHAUBRIEFE: &'static str = "/srv/auftrag/vorschau";
+    const VORSCHAU: &'static str = "/srv/vorschau";
+    const VORSCHAUSTAND: &'static str = "/srv/vorschau/werft/stand.json";
+    const SCHLUESSELBRIEFE: &'static str = "/srv/auftrag/schluessel";
+    const TRESORSTAND: &'static str = "/srv/auftrag/tresor.json";
+    const CONSOLE: &'static str = "/srv/auftrag/console.json";
+    const PROJEKTLISTE: &'static str = "/srv/seite/projekte.json";
+    const STAND: &'static str = "/srv/auftrag/stand.json";
+    const ARBEIT: &'static str = "/srv/freigabe/arbeit";
+    const TRESOR: &'static str = "/srv/freigabe/.config/freigabe";
+    const EINSTELLUNGEN: &'static str = "/etc/werft/einstellungen.json";
+    const PROGRAMM: &'static str = "/opt/strecke";
+    const PROGRAMM_NEU: &'static str = "/opt/strecke.neu";
+    const PROGRAMM_ALT: &'static str = "/opt/strecke.alt";
+    const TAGEBUECHER: &'static [(&'static str, &'static str)] =
+        &[(Self::PRUEF, "/srv/pruef/strecke/tagebuch.jsonl"), (Self::SEITENHEIM, "/srv/seite/tagebuch.jsonl"), (Self::FREIGABEHEIM, "/srv/auftrag/tagebuch.jsonl")];
+    const KASSE: &'static str = "/srv/pruef/strecke/ki-kasse.json";
+    const KASSEN: &'static [(&'static str, &'static str)] = &[(Self::PRUEF, Self::KASSE), (Self::SEITENHEIM, "/srv/seite/ki-kasse.json")];
+
+    fn umgebung() -> Result<Self, String> {
+        let code = env::current_exe().and_then(fs::canonicalize).ok().and_then(|programm| programm.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from(Self::PROGRAMM));
+        Self::aus(env::var_os("HOME"), env::var_os("WERFT_PORT"), code)
+    }
+
+    fn aus(heim: Option<OsString>, port: Option<OsString>, code: PathBuf) -> Result<Self, String> {
+        let heim = match heim {
+            None => PathBuf::from(Self::STANDARDHEIM),
+            Some(heim) if heim.is_empty() => PathBuf::from("."),
+            Some(heim) => PathBuf::from(heim),
+        };
+        let port = match port {
+            None => Self::STANDARDPORT,
+            Some(roh) => roh.to_str().and_then(|text| text.trim().parse().ok()).ok_or_else(|| format!("WERFT_PORT ist keine gültige Portnummer: {}", roh.to_string_lossy()))?,
+        };
+        Ok(Self { heim, port, code })
+    }
+
+    fn fest(pfad: &'static str) -> &'static Path {
+        Path::new(pfad)
+    }
+
+    fn heim(&self) -> &Path {
+        &self.heim
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn code(&self) -> &Path {
+        &self.code
+    }
+
+    fn seite(&self) -> PathBuf {
+        self.code.join("seite")
+    }
+
+    fn ntfy(&self) -> PathBuf {
+        self.heim.join(".config").join("ntfy.conf")
+    }
+
+    fn schluessel(&self) -> PathBuf {
+        self.heim.join(".config").join("pruef").join("anthropic-key")
+    }
+
+    fn tagebuch(&self) -> Option<&'static Path> {
+        self.zugeordnet(Self::TAGEBUECHER)
+    }
+
+    fn kasse(&self) -> &'static Path {
+        self.zugeordnet(Self::KASSEN).unwrap_or(Self::fest(Self::KASSE))
+    }
+
+    fn zugeordnet(&self, tafel: &'static [(&'static str, &'static str)]) -> Option<&'static Path> {
+        tafel.iter().find(|(heim, _)| self.heim == Path::new(heim)).map(|(_, datei)| Self::fest(datei))
+    }
+}
+
+struct Uhr;
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Uhr {
+    const LEER: &'static str = "–";
+    const TAG: i64 = 86_400;
+    const WINTERZEIT: i64 = 3_600;
+    const SOMMERZEIT: i64 = 7_200;
+    const WECHSELSTUNDE: i64 = 3_600;
+    const ERSTE: i64 = -62_135_596_800;
+    const LETZTE: i64 = 253_402_300_799;
+    const REGEL_SEIT: i64 = 1981;
+    const EU_REGEL_SEIT: i64 = 1996;
+
+    fn text(sekunden: f64) -> String {
+        if sekunden == 0.0 || !sekunden.is_finite() {
+            return Self::LEER.into();
+        }
+        let ganz = sekunden.floor();
+        if ganz < Self::ERSTE as f64 || ganz > Self::LETZTE as f64 {
+            return Self::LEER.into();
+        }
+        let lokal = ganz as i64 + Self::versatz(ganz as i64);
+        let (_, monat, tag) = Self::datum(lokal.div_euclid(Self::TAG));
+        let rest = lokal.rem_euclid(Self::TAG);
+        format!("{tag:02}.{monat:02}. {:02}:{:02}", rest / 3_600, rest % 3_600 / 60)
+    }
+
+    fn dauer(sekunden: i64) -> String {
+        match sekunden {
+            ..120 => format!("{sekunden} s"),
+            120..7_200 => format!("{} min", sekunden / 60),
+            7_200..172_800 => format!("{} h", sekunden / 3_600),
+            _ => format!("{} Tage", sekunden / Self::TAG),
+        }
+    }
+
+    fn versatz(utc: i64) -> i64 {
+        if Self::sommer(utc) { Self::SOMMERZEIT } else { Self::WINTERZEIT }
+    }
+
+    fn sommer(utc: i64) -> bool {
+        let (jahr, _, _) = Self::datum(utc.div_euclid(Self::TAG));
+        if jahr < Self::REGEL_SEIT {
+            return false;
+        }
+        let ende = if jahr >= Self::EU_REGEL_SEIT { 10 } else { 9 };
+        let beginn = Self::letzter_sonntag(jahr, 3) * Self::TAG + Self::WECHSELSTUNDE;
+        let schluss = Self::letzter_sonntag(jahr, ende) * Self::TAG + Self::WECHSELSTUNDE;
+        (beginn..schluss).contains(&utc)
+    }
+
+    fn letzter_sonntag(jahr: i64, monat: i64) -> i64 {
+        let letzter = Self::tage(jahr, monat + 1, 1) - 1;
+        letzter - (letzter + 4).rem_euclid(7)
+    }
+
+    fn tage(jahr: i64, monat: i64, tag: i64) -> i64 {
+        let jahr = if monat <= 2 { jahr - 1 } else { jahr };
+        let aera = jahr.div_euclid(400);
+        let im_zyklus = jahr - aera * 400;
+        let im_jahr = (153 * ((monat + 9) % 12) + 2) / 5 + tag - 1;
+        aera * 146_097 + im_zyklus * 365 + im_zyklus / 4 - im_zyklus / 100 + im_jahr - 719_468
+    }
+
+    fn datum(tage: i64) -> (i64, i64, i64) {
+        let verschoben = tage + 719_468;
+        let aera = verschoben.div_euclid(146_097);
+        let im_zyklus = verschoben - aera * 146_097;
+        let jahr = (im_zyklus - im_zyklus / 1_460 + im_zyklus / 36_524 - im_zyklus / 146_096) / 365;
+        let im_jahr = im_zyklus - (365 * jahr + jahr / 4 - jahr / 100);
+        let teil = (5 * im_jahr + 2) / 153;
+        let tag = im_jahr - (153 * teil + 2) / 5 + 1;
+        let monat = if teil < 10 { teil + 3 } else { teil - 9 };
+        (jahr + aera * 400 + i64::from(monat <= 2), monat, tag)
+    }
+}
+
+#[cfg(test)]
+struct Dice {
+    zustand: u64,
+}
+
+#[cfg(test)]
+impl Dice {
+    const GOLD: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    fn new(basis: u64) -> Self {
+        Self { zustand: Self::seed(basis) }
+    }
+
+    fn seed(basis: u64) -> u64 {
+        Self::seed_aus(basis, env::var_os("WERFT_FUZZ_SEED"))
+    }
+
+    fn rounds(basis: u64) -> u64 {
+        Self::rounds_aus(basis, env::var_os("WERFT_FUZZ_ROUNDS"))
+    }
+
+    fn seed_aus(basis: u64, wert: Option<OsString>) -> u64 {
+        match Self::lesen("WERFT_FUZZ_SEED", wert) {
+            None => basis,
+            Some(startwert) => basis ^ Self { zustand: startwert }.zahl(),
+        }
+    }
+
+    fn rounds_aus(basis: u64, wert: Option<OsString>) -> u64 {
+        match Self::lesen("WERFT_FUZZ_ROUNDS", wert) {
+            None => basis,
+            Some(0) => panic!("WERFT_FUZZ_ROUNDS muss mindestens 1 sein"),
+            Some(faktor) => basis.saturating_mul(faktor),
+        }
+    }
+
+    fn lesen(name: &str, wert: Option<OsString>) -> Option<u64> {
+        let roh = wert?;
+        Some(roh.to_str().and_then(|text| text.trim().parse().ok()).unwrap_or_else(|| panic!("{name} ist keine Zahl: {}", roh.to_string_lossy())))
+    }
+
+    fn zahl(&mut self) -> u64 {
+        self.zustand = self.zustand.wrapping_add(Self::GOLD);
+        let mut wert = self.zustand;
+        wert = (wert ^ (wert >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        wert = (wert ^ (wert >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        wert ^ (wert >> 31)
+    }
+
+    fn bis(&mut self, grenze: u64) -> u64 {
+        if grenze == 0 { 0 } else { self.zahl() % grenze }
+    }
+}
+
+#[cfg(test)]
+parts!(Foundation = 1: Dice);
+
+parts!(Foundation = 1: Log, Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number, Ort, Uhr);
 
 #[derive(Clone)]
 struct Database {
@@ -1776,10 +2022,256 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     mod fundament {
-        use crate::{Command, Part};
+        use std::{
+            env,
+            ffi::OsString,
+            path::{Path, PathBuf},
+        };
+
+        use crate::{Command, Dice, Ort, Part, Uhr};
 
         fn command(name: &str, path: &str) -> Command {
             Command { name: name.into(), path: path.into(), route: axum::routing::get(|| async {}) }
+        }
+
+        fn ort(heim: Option<&str>, port: Option<&str>) -> Result<Ort, String> {
+            Ort::aus(heim.map(OsString::from), port.map(OsString::from), PathBuf::from(Ort::PROGRAMM))
+        }
+
+        #[test]
+        fn ort_liest_heim_und_port_wie_python() {
+            let standard = ort(None, None).expect("Standard");
+            assert_eq!(standard.heim(), Path::new(Ort::STANDARDHEIM));
+            assert_eq!(standard.port(), Ort::STANDARDPORT);
+            assert_eq!(standard.code(), Path::new("/opt/strecke"));
+            assert_eq!(standard.seite(), Path::new("/opt/strecke/seite"));
+            let seite = ort(Some("/srv/seite"), Some(" 8443\n")).expect("Seite");
+            assert_eq!(seite.heim(), Path::new("/srv/seite"));
+            assert_eq!(seite.port(), 8443);
+            assert_eq!(seite.ntfy(), Path::new("/srv/seite/.config/ntfy.conf"));
+            assert_eq!(seite.schluessel(), Path::new("/srv/seite/.config/pruef/anthropic-key"));
+            assert_eq!(ort(Some(""), None).expect("leeres Heim").heim(), Path::new("."));
+            assert_eq!(ort(None, Some("0")).expect("Port 0").port(), 0);
+            assert_eq!(ort(None, Some("+65535")).expect("Port 65535").port(), 65535);
+            for falsch in ["", " ", "abc", "65536", "-1", "44 3", "443.0", "99999999999999999999"] {
+                assert!(ort(None, Some(falsch)).is_err(), "{falsch:?}");
+            }
+        }
+
+        #[test]
+        fn ort_folgt_der_umgebung() {
+            let gelesen = Ort::umgebung();
+            let erwartet = Ort::aus(env::var_os("HOME"), env::var_os("WERFT_PORT"), PathBuf::new());
+            assert_eq!(gelesen.as_ref().map(|ort| (ort.heim().to_path_buf(), ort.port())).ok(), erwartet.map(|ort| (ort.heim().to_path_buf(), ort.port())).ok());
+            if let Ok(ort) = gelesen {
+                assert!(ort.code().is_absolute(), "{}", ort.code().display());
+            }
+        }
+
+        #[test]
+        fn ort_ordnet_tagebuch_und_kasse_dem_heim_zu() {
+            let faelle = [
+                ("/srv/pruef", Some("/srv/pruef/strecke/tagebuch.jsonl"), "/srv/pruef/strecke/ki-kasse.json"),
+                ("/srv/pruef/", Some("/srv/pruef/strecke/tagebuch.jsonl"), "/srv/pruef/strecke/ki-kasse.json"),
+                ("/srv/seite", Some("/srv/seite/tagebuch.jsonl"), "/srv/seite/ki-kasse.json"),
+                ("/srv/freigabe", Some("/srv/auftrag/tagebuch.jsonl"), "/srv/pruef/strecke/ki-kasse.json"),
+                ("/home/fremd", None, "/srv/pruef/strecke/ki-kasse.json"),
+            ];
+            for (heim, tagebuch, kasse) in faelle {
+                let ort = ort(Some(heim), None).expect("Heim");
+                assert_eq!(ort.tagebuch(), tagebuch.map(Path::new), "{heim}");
+                assert_eq!(ort.kasse(), Path::new(kasse), "{heim}");
+            }
+        }
+
+        #[test]
+        fn ort_leitet_feste_pfade_wie_python_ab() {
+            let abgeleitet = [
+                (Ort::PROJEKTE, Ort::PRUEF, "projekte"),
+                (Ort::STRECKE, Ort::PRUEF, "strecke"),
+                (Ort::BERICHTE, Ort::PRUEF, "berichte"),
+                (Ort::KI, Ort::PRUEF, "ki"),
+                (Ort::ZUSTAND, Ort::STRECKE, "zustand.json"),
+                (Ort::REGELN, Ort::STRECKE, "regeln"),
+                (Ort::MOMENT, Ort::STRECKE, "moment"),
+                (Ort::ROADMAP, Ort::STRECKE, "roadmap"),
+                (Ort::SPERRE, Ort::STRECKE, "lauf.lock"),
+                (Ort::KASSE, Ort::STRECKE, "ki-kasse.json"),
+                (Ort::TLS, Ort::SEITENHEIM, "tls"),
+                (Ort::ANWEISUNGEN, Ort::SEITENHEIM, "anweisungen.json"),
+                (Ort::PROJEKTLISTE, Ort::SEITENHEIM, "projekte.json"),
+                (Ort::VORSCHLAEGE, Ort::AUFTRAG, "vorschlag"),
+                (Ort::ENTSCHEIDUNGEN, Ort::AUFTRAG, "entscheidung"),
+                (Ort::WUENSCHE, Ort::AUFTRAG, "wunsch"),
+                (Ort::AKTUALISIERUNG, Ort::AUFTRAG, "aktualisierung"),
+                (Ort::PAKETE, Ort::AUFTRAG, "pakete"),
+                (Ort::VORSCHAUBRIEFE, Ort::AUFTRAG, "vorschau"),
+                (Ort::SCHLUESSELBRIEFE, Ort::AUFTRAG, "schluessel"),
+                (Ort::TRESORSTAND, Ort::AUFTRAG, "tresor.json"),
+                (Ort::CONSOLE, Ort::AUFTRAG, "console.json"),
+                (Ort::STAND, Ort::AUFTRAG, "stand.json"),
+                (Ort::VORSCHAUSTAND, Ort::VORSCHAU, "werft/stand.json"),
+                (Ort::ARBEIT, Ort::FREIGABEHEIM, "arbeit"),
+                (Ort::TRESOR, Ort::FREIGABEHEIM, ".config/freigabe"),
+                (Ort::EINSTELLUNGEN, "/etc/werft", "einstellungen.json"),
+                (Ort::CLAUDE, "/usr/local/lib/strecke", "claude"),
+                (Ort::PROGRAMM, "/opt", "strecke"),
+                (Ort::PROGRAMM_NEU, "/opt", "strecke.neu"),
+                (Ort::PROGRAMM_ALT, "/opt", "strecke.alt"),
+            ];
+            for (pfad, eltern, name) in abgeleitet {
+                assert_eq!(Ort::fest(pfad), Path::new(eltern).join(name), "{pfad}");
+            }
+            let heime = Ort::TAGEBUECHER.iter().chain(Ort::KASSEN).map(|(heim, _)| *heim);
+            for pfad in [Ort::STANDARDHEIM, Ort::PRUEF, Ort::SEITENHEIM, Ort::FREIGABEHEIM, Ort::AUFTRAG, Ort::VORSCHAU].into_iter().chain(heime) {
+                assert_eq!(Path::new(pfad).parent(), Some(Path::new("/srv")), "{pfad}");
+            }
+            for (_, datei) in Ort::TAGEBUECHER.iter().chain(Ort::KASSEN) {
+                assert!(datei.starts_with("/srv/") && !datei.ends_with('/'), "{datei}");
+            }
+        }
+
+        #[test]
+        fn dauer_haelt_jede_grenze_wie_python() {
+            let faelle = [
+                (i64::MIN, "-9223372036854775808 s"),
+                (-5, "-5 s"),
+                (0, "0 s"),
+                (1, "1 s"),
+                (119, "119 s"),
+                (120, "2 min"),
+                (179, "2 min"),
+                (180, "3 min"),
+                (7_199, "119 min"),
+                (7_200, "2 h"),
+                (172_799, "47 h"),
+                (172_800, "2 Tage"),
+                (259_199, "2 Tage"),
+                (259_200, "3 Tage"),
+                (i64::MAX, "106751991167300 Tage"),
+            ];
+            for (sekunden, text) in faelle {
+                assert_eq!(Uhr::dauer(sekunden), text, "{sekunden}");
+            }
+        }
+
+        #[test]
+        fn text_zeigt_berliner_zeit_wie_python() {
+            let faelle = [
+                (1_774_745_999.0, "29.03. 01:59"),
+                (1_774_746_000.0, "29.03. 03:00"),
+                (1_774_746_000.9, "29.03. 03:00"),
+                (1_792_889_999.0, "25.10. 02:59"),
+                (1_792_890_000.0, "25.10. 02:00"),
+                (846_377_940.0, "27.10. 02:59"),
+                (846_378_000.0, "27.10. 02:00"),
+                (811_904_340.0, "24.09. 02:59"),
+                (811_904_400.0, "24.09. 02:00"),
+                (354_675_540.0, "29.03. 01:59"),
+                (354_675_600.0, "29.03. 03:00"),
+                (1_709_249_400.0, "01.03. 00:30"),
+                (978_303_600.0, "01.01. 00:00"),
+                (2_147_483_648.0, "19.01. 04:14"),
+                (4_109_878_740.0, "28.03. 01:59"),
+                (4_109_878_800.0, "28.03. 03:00"),
+                (-1.5, "01.01. 00:59"),
+            ];
+            for (sekunden, text) in faelle {
+                assert_eq!(Uhr::text(sekunden), text, "{sekunden}");
+            }
+        }
+
+        #[test]
+        fn text_bleibt_an_den_grenzen_ruhig() {
+            for sekunden in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, (Uhr::ERSTE - 1) as f64, (Uhr::LETZTE + 1) as f64] {
+                assert_eq!(Uhr::text(sekunden), Uhr::LEER, "{sekunden}");
+            }
+            assert_eq!(Uhr::text(Uhr::ERSTE as f64), "01.01. 01:00");
+            assert_eq!(Uhr::text(Uhr::LETZTE as f64), "01.01. 00:59");
+            let mut dice = Dice::new(0x5EED_0001);
+            for _ in 0..Dice::rounds(20_000) {
+                let text = Uhr::text(f64::from_bits(dice.zahl()));
+                let form = text.len() == 12
+                    && text.char_indices().all(|(stelle, zeichen)| match stelle {
+                        2 | 5 => zeichen == '.',
+                        6 => zeichen == ' ',
+                        9 => zeichen == ':',
+                        _ => zeichen.is_ascii_digit(),
+                    });
+                assert!(text == Uhr::LEER || form, "{text}");
+            }
+        }
+
+        #[test]
+        fn sommerzeit_wechselt_am_letzten_sonntag_um_eins_utc() {
+            for jahr in Uhr::REGEL_SEIT..=2400 {
+                let ende = if jahr >= Uhr::EU_REGEL_SEIT { 10 } else { 9 };
+                for monat in [3, ende] {
+                    let sonntag = Uhr::letzter_sonntag(jahr, monat);
+                    let (gefunden, im_monat, tag) = Uhr::datum(sonntag);
+                    assert_eq!((gefunden, im_monat), (jahr, monat));
+                    assert!((24..=31).contains(&tag) && (sonntag + 4).rem_euclid(7) == 0, "{jahr}-{monat}-{tag}");
+                    let wechsel = sonntag * Uhr::TAG + Uhr::WECHSELSTUNDE;
+                    let (vorher, nachher) = if monat == 3 { (Uhr::WINTERZEIT, Uhr::SOMMERZEIT) } else { (Uhr::SOMMERZEIT, Uhr::WINTERZEIT) };
+                    assert_eq!((Uhr::versatz(wechsel - 1), Uhr::versatz(wechsel)), (vorher, nachher), "{jahr}-{monat}");
+                }
+            }
+            for jahr in [1, 1970, Uhr::REGEL_SEIT - 1] {
+                assert!((1..=12).all(|monat| !Uhr::sommer(Uhr::tage(jahr, monat, 15) * Uhr::TAG)), "{jahr}");
+            }
+        }
+
+        #[test]
+        fn kalender_rechnet_rundreise() {
+            assert_eq!(Uhr::tage(1970, 1, 1), 0);
+            assert_eq!(Uhr::datum(0), (1970, 1, 1));
+            assert_eq!(Uhr::datum(Uhr::tage(2024, 2, 29)), (2024, 2, 29));
+            assert_eq!(Uhr::datum(Uhr::tage(2100, 3, 1) - 1), (2100, 2, 28));
+            let erster = Uhr::ERSTE.div_euclid(Uhr::TAG);
+            let letzter = Uhr::LETZTE.div_euclid(Uhr::TAG) + 1;
+            let mut dice = Dice::new(0x5EED_0002);
+            for _ in 0..Dice::rounds(20_000) {
+                let tag = erster + dice.bis((letzter - erster) as u64) as i64;
+                let (jahr, monat, im_monat) = Uhr::datum(tag);
+                assert_eq!(Uhr::tage(jahr, monat, im_monat), tag);
+            }
+        }
+
+        #[test]
+        fn dice_laeuft_ohne_umgebung_bitgleich() {
+            assert_eq!(Dice::seed_aus(42, None), 42);
+            assert_eq!(Dice::rounds_aus(100, None), 100);
+            let mut dice = Dice { zustand: Dice::seed_aus(0, None) };
+            assert_eq!([dice.zahl(), dice.zahl(), dice.zahl()], [0xE220_A839_7B1D_CDAF, 0x6E78_9E6A_A1B9_65F4, 0x06C4_5D18_8009_454F]);
+            let mut erster = Dice { zustand: Dice::seed_aus(7, None) };
+            let mut zweiter = Dice { zustand: Dice::seed_aus(7, None) };
+            assert!((0..1_000).all(|_| erster.zahl() == zweiter.zahl()));
+            assert_eq!(dice.bis(0), 0);
+            assert!((0..1_000).all(|_| dice.bis(10) < 10));
+        }
+
+        #[test]
+        fn dice_folgt_startwert_und_rundenfaktor() {
+            let startwert = Dice::seed_aus(42, Some(" 7 ".into()));
+            assert_ne!(startwert, 42);
+            assert_eq!(startwert, Dice::seed_aus(42, Some("7".into())));
+            assert_ne!(startwert, Dice::seed_aus(42, Some("8".into())));
+            assert_ne!(startwert, Dice::seed_aus(43, Some("7".into())));
+            assert_eq!(Dice::rounds_aus(100, Some("16".into())), 1_600);
+            assert_eq!(Dice::rounds_aus(100, Some("1".into())), 100);
+            assert_eq!(Dice::rounds_aus(u64::MAX, Some("4".into())), u64::MAX);
+        }
+
+        #[test]
+        #[should_panic(expected = "WERFT_FUZZ_SEED ist keine Zahl")]
+        fn dice_lehnt_falschen_startwert_ab() {
+            Dice::seed_aus(1, Some("sieben".into()));
+        }
+
+        #[test]
+        #[should_panic(expected = "WERFT_FUZZ_ROUNDS muss mindestens 1 sein")]
+        fn dice_lehnt_null_runden_ab() {
+            Dice::rounds_aus(1, Some("0".into()));
         }
 
         #[test]
