@@ -3735,6 +3735,8 @@ class Freigabe(Domain):
             "commit_title": f"{projekt.titel} {self.etikett(eintrag['version'], paket)}: {eintrag['titel']} "
                             f"(#{eintrag['pr']})"})
         if projekt.selbst:
+            if paket:
+                self.release(projekt, github, eintrag, zusammen["sha"])
             self.einspielen(projekt, eintrag, git, zusammen["sha"])
             return
         self.vorschau_bestellen(projekt, zusammen["sha"])
@@ -3751,12 +3753,19 @@ class Freigabe(Domain):
         umgebung = dict(os.environ, CARGO_REGISTRY_TOKEN=self.schluessel(projekt, "crates-token"))
         self.befehl.ausfuehren(["cargo", "publish", "--workspace"], git.ordner, umgebung, zeit=3600)
         Tresor().bestaetigen(projekt.kennung, "crates-token", f"von crates.io angenommen ({eintrag['version']} veröffentlicht)")
-        github("POST", "/releases", {"tag_name": f"v{eintrag['version']}", "target_commitish": zusammen["sha"],
-                                     "name": f"{projekt.titel} {eintrag['version']}", "body": eintrag["titel"]})
+        self.release(projekt, github, eintrag, zusammen["sha"])
         Stand().setzen(projekt.kennung, dict(eintrag, status="veröffentlicht", meldung=""))
         text = f"{projekt.titel} {eintrag['version']} ist auf crates.io und GitHub veröffentlicht"
         self.tagebuch.schreiben("freigabe", text, projekt.kennung)
         self.melder.senden(f"Tower: {projekt.titel} {eintrag['version']} veröffentlicht", text, "default", "tada")
+
+    def release(self, projekt, github, eintrag, sha):
+        try:
+            github("POST", "/releases", {"tag_name": f"v{eintrag['version']}", "target_commitish": sha,
+                                         "name": f"{projekt.titel} {eintrag['version']}", "body": eintrag["titel"]})
+        except RuntimeError as fehler:
+            self.tagebuch.schreiben("freigabe", f"{projekt.titel} {eintrag['version']}: GitHub-Release nicht angelegt: "
+                                                f"{str(fehler)[:200]}", projekt.kennung)
 
     def ablehnen(self, projekt, brief):
         eintrag = self.pruefen(projekt, brief)
