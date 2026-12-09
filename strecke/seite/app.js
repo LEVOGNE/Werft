@@ -2691,16 +2691,63 @@ class TowerView extends View {
     ]);
   }
 
+  static countdown(stamp) {
+    const minutes = Math.max(0, Math.round((new Date(stamp) - Date.now()) / 60000));
+    const days = Math.floor(minutes / 1440);
+    const hours = Math.floor((minutes % 1440) / 60);
+    if (days) return `in ${days} ${days === 1 ? 'Tag' : 'Tagen'}${hours ? `, ${hours} Std.` : ''}`;
+    return hours ? `in ${hours} Std.` : `in ${minutes % 60} Min.`;
+  }
+
+  resetCard(gesamt) {
+    const money = (value) => `${Format.number(value, 2)} $`;
+    const start = { budget: String(gesamt.budget), date: gesamt.ende.slice(0, 10), time: gesamt.abrechnung.uhrzeit };
+    const amount = Dom.el('input', { class: 'input cost__field', type: 'text', inputmode: 'decimal', maxlength: 7, placeholder: 'Monatsbudget in $', autocomplete: 'off', value: start.budget, dataset: { field: 'gesamt' } });
+    const picker = new DatePicker({ label: 'Nächster Reset', name: 'reset-datum', value: start.date, placeholder: 'Nächster Reset · TT.MM.JJJJ' }, 'reset-datum');
+    const time = Dom.el('input', { class: 'input cost__time', type: 'text', inputmode: 'numeric', maxlength: 5, placeholder: 'HH:MM', autocomplete: 'off', value: start.time, dataset: { field: 'reset-zeit' } });
+    const save = Dom.el('div', { class: 'cost__save', hidden: true }, [
+      Dom.el('button', { class: 'setup__chip', type: 'button', text: 'Verwerfen' }),
+      this.trigger('kasse.gesamt', 'Speichern')
+    ]);
+    save.lastChild.classList.add('setup__chip--primary');
+    const card = Dom.el('div', { class: 'cost__setup' }, [
+      Dom.el('div', { class: 'cost__stat' }, [
+        Dom.el('div', { class: 'cost__input' }, [amount, Dom.el('span', { class: 'cost__unit', text: '$ im Monat' })]),
+        Dom.el('span', { class: 'setup__meta', text: `für alle Projekte · reserviert ${money(gesamt.reserviert)} · frei ${money(gesamt.frei)}` })
+      ]),
+      Dom.el('div', { class: 'cost__stat' }, [
+        Dom.el('div', { class: 'cost__input' }, [picker.element, time]),
+        Dom.el('span', { class: 'setup__meta', text: `Reset ${TowerView.countdown(gesamt.ende)} · danach jeden Monat am ${gesamt.abrechnung.tag}. um ${gesamt.abrechnung.uhrzeit}` })
+      ]),
+      save
+    ]);
+    const changed = () => {
+      const dirty = amount.value.trim() !== start.budget || picker.input.value !== start.date || time.value.trim() !== start.time;
+      if (save.hidden === dirty) save.hidden = !dirty;
+    };
+    card.addEventListener('input', changed, { passive: true });
+    card.addEventListener('click', () => queueMicrotask(changed), { passive: true });
+    save.firstChild.addEventListener('click', () => {
+      amount.value = start.budget;
+      picker.input.value = start.date;
+      picker.show();
+      time.value = start.time;
+      save.hidden = true;
+    });
+    return card;
+  }
+
   async limit(target) {
     if (!this.data) return;
     const form = target.closest('.cost__setup');
-    const read = (name) => form.querySelector(`[data-field="${name}"]`).value.trim();
-    const amount = Number(read('gesamt').replace(',', '.'));
-    const day = Number(read('reset-tag'));
-    const time = read('reset-zeit');
+    const amount = Number(form.querySelector('[data-field="gesamt"]').value.trim().replace(',', '.'));
+    const date = DatePicker.parse(form.querySelector('input[name="reset-datum"]').value);
+    const day = date ? date.getDate() : 0;
+    const time = form.querySelector('[data-field="reset-zeit"]').value.trim();
     const problem = !(amount >= 1 && amount <= 10000) ? 'Das Budget liegt zwischen 1 und 10 000 $.'
       : amount < this.data.projekte.length ? 'Jedes Projekt braucht mindestens 1 $.'
-      : !(Number.isInteger(day) && day >= 1 && day <= 28) ? 'Der Reset-Tag liegt zwischen 1 und 28.'
+      : !date ? 'Wähle das Datum des nächsten Resets.'
+      : day > 28 ? 'Der Reset muss an einem Tag 1 bis 28 liegen, damit es ihn in jedem Monat gibt.'
       : !/^([01]\d|2[0-3]):[0-5]\d$/.test(time) ? 'Die Uhrzeit hat die Form HH:MM, zum Beispiel 10:19.' : null;
     if (problem) {
       this.app.ui.toast.show(problem, 'warning');
@@ -2709,7 +2756,8 @@ class TowerView extends View {
     target.setAttribute('aria-busy', 'true');
     try {
       const data = await this.app.api.post('/budget', { konto: 'gesamt', budget: amount, tag: day, uhrzeit: time }, { key: 'budget-gesamt' });
-      this.app.ui.toast.show(data.gekuerzt ? 'Gespeichert. Alle Projekte wurden anteilig gekürzt.' : 'Gespeichert. Gilt für alle Projekte.', 'success');
+      this.app.ui.modal.close();
+      this.app.ui.toast.show(data.gekuerzt ? 'Gespeichert. Alle Projekte wurden anteilig gekürzt.' : `Gespeichert. Reset jeden Monat am ${day}. um ${time}, gilt für alle Projekte.`, 'success');
     } finally {
       target.removeAttribute('aria-busy');
     }
@@ -2743,13 +2791,7 @@ class TowerView extends View {
       ]);
     };
     const tower = console.tower || { name: 'Tower', kosten: gesamt.verbraucht, heute: 0, anfragen: 0 };
-    const input = (name, value, placeholder) => Dom.el('input', { class: 'input setup__amount', type: 'text', inputmode: name === 'reset-zeit' ? 'numeric' : 'decimal', maxlength: name === 'gesamt' ? 7 : 5, placeholder, autocomplete: 'off', value, dataset: { field: name } });
-    const setup = Dom.el('div', { class: 'cost__setup' }, [
-      Dom.el('span', { class: 'setup__meta', text: 'Budget' }), input('gesamt', String(gesamt.budget), '$'), Dom.el('span', { class: 'setup__meta', text: '$ · Reset am' }),
-      input('reset-tag', String(gesamt.abrechnung.tag), 'Tag'), Dom.el('span', { class: 'setup__meta', text: '. um' }),
-      input('reset-zeit', gesamt.abrechnung.uhrzeit, 'HH:MM'),
-      this.trigger('kasse.gesamt', 'Speichern')
-    ]);
+    const setup = this.resetCard(gesamt);
     const body = console.fehler ? [setup, Dom.el('p', { class: 'field__error', text: `Console nicht erreichbar: ${console.fehler}` })] : [
       setup,
       Dom.el('div', { class: 'cost__hero' }, [

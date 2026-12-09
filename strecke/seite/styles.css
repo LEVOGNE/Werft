@@ -1471,12 +1471,58 @@ html[data-form="tv"] :focus-visible {
 }
 
 .cost__setup {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-cozy);
-  padding-bottom: var(--space-2);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: var(--space-2);
+  padding-bottom: var(--space-3);
   border-bottom: 1px solid var(--glass-edge);
+}
+
+.cost__setup .cost__stat {
+  gap: var(--space-cozy);
+  background: var(--glass-bg);
+}
+
+.cost__input {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cost__field {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-2xl);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+
+.cost__unit {
+  flex: none;
+  color: var(--color-text-muted);
+}
+
+.cost__input .date-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.cost__time {
+  flex: none;
+  width: 4.5rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.cost__save {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-cozy);
+}
+
+.cost__save[hidden] {
+  display: none;
 }
 
 .cost__stats {
