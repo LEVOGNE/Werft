@@ -3277,6 +3277,24 @@ class TowerView extends View {
     ]);
   }
 
+  progress(state) {
+    if (!state) return null;
+    const verbs = { tut: '', denkt: 'denkt: ', start: '', ende: '' };
+    const who = state.modell ? `${state.modell.charAt(0).toUpperCase()}${state.modell.slice(1)} ` : '';
+    const step = state.text ? `${who}${verbs[state.art] ?? ''}${state.text}` : 'Wartet auf den ersten Schritt …';
+    const eta = state.rest ? `${state.rest} · fertig um ${state.fertig_um}` : 'Schätzung nach dem ersten Teil';
+    return Dom.el('div', { class: 'live', role: 'status', 'aria-live': 'polite' }, [
+      Dom.el('div', { class: 'live__top' }, [
+        Dom.el('span', { class: 'live__pulse', 'aria-hidden': 'true' }),
+        Dom.el('strong', { class: 'live__title', text: `Teil ${state.teil} von ${state.teile} · ${state.fortschritt} %` }),
+        Dom.el('span', { class: 'setup__meta live__eta', text: eta })
+      ]),
+      this.bar(state.fortschritt),
+      Dom.el('span', { class: 'live__step', text: step }),
+      Dom.el('span', { class: 'setup__meta', text: [state.seit ? `Teil läuft seit ${state.seit}` : '', state.vor ? `letzter Schritt vor ${state.vor}` : ''].filter(Boolean).join(' · ') })
+    ]);
+  }
+
   running(order) {
     const parts = order.teile || [];
     const marks = { veröffentlicht: 'verbunden', 'in Arbeit': 'prüft', 'nicht grün geworden': 'Fehler' };
@@ -3285,6 +3303,7 @@ class TowerView extends View {
       Dom.el('strong', { class: 'verdict__title', text: titles[order.status] || order.status }),
       Dom.el('p', { class: 'verdict__line', text: order.text }),
       order.grund ? Dom.el('span', { class: 'setup__meta', text: order.grund }) : null,
+      this.progress(order.live),
       parts.length ? Dom.el('ol', { class: 'order__parts' }, parts.map((part) => Dom.el('li', { class: 'order__part' }, [this.dot(marks[part.status] || 'leer'), Dom.el('span', { text: part.titel || part.text }), part.version ? Dom.el('span', { class: 'setup__meta', text: part.version }) : null]))) : null,
       Dom.el('div', { class: 'rules__actions' }, [this.chip('auftrag.abbrechen', 'Abbrechen')])
     ]);

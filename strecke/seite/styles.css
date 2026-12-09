@@ -2887,6 +2887,45 @@ html[data-form="tv"] :focus-visible {
   color: var(--color-success);
 }
 
+.live {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-tight);
+  padding: var(--space-cozy);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sunken);
+}
+
+.live__top {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-cozy);
+}
+
+.live__pulse {
+  align-self: center;
+  width: var(--space-tight);
+  height: var(--space-tight);
+  border-radius: 50%;
+  background: var(--color-success);
+  animation: skeleton var(--dur-page) var(--ease-standard) infinite alternate;
+}
+
+.live__eta {
+  margin-left: auto;
+}
+
+.live__step {
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live__pulse {
+    animation: none;
+  }
+}
+
 .order__parts {
   display: flex;
   flex-direction: column;

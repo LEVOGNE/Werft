@@ -3238,7 +3238,7 @@ class Lauf(Domain):
                 self.sichern(projekt.kennung, auftrag)
                 self.tagebuch.schreiben("auftrag", f"pausiert: {auftrag['grund']}", projekt.kennung)
                 return
-            teil["status"] = "in Arbeit"
+            teil.update(status="in Arbeit", beginn=time.time())
             auftrag.update(status="baut", grund="")
             self.sichern(projekt.kennung, auftrag)
             self.aktiv = projekt.kennung
@@ -5137,10 +5137,65 @@ class Seite(Interface):
         return dict(self.gliedern(text), text=text, vorschlag=vorschlag,
                     system=[{"titel": titel, "art": art, "hilfe": hilfe} for titel, art, hilfe in RegelHelfer.KAESTEN])
 
-    def auftrag_sicht(self, auftrag):
+    LIVE_ALTER = 20 * 60
+
+    def schaetzung(self, auftrag, beginn):
+        teile = auftrag["teile"]
+        fertig = min(auftrag.get("aktuell", 0), len(teile))
+        jetzt = time.time()
+        laufend = jetzt - beginn if beginn else 0
+        if fertig and auftrag.get("zeit") and beginn:
+            schnitt = max(60.0, (beginn - float(auftrag["zeit"])) / fertig)
+        elif fertig and auftrag.get("zeit"):
+            schnitt = max(60.0, (jetzt - float(auftrag["zeit"])) / (fertig + 0.5))
+            laufend = schnitt / 2
+        else:
+            schnitt = None
+        anteil = min(0.95, laufend / schnitt) if schnitt else 0.0
+        fortschritt = round((fertig + anteil) / len(teile) * 100)
+        if schnitt is None:
+            return {"fortschritt": fortschritt, "rest": "", "fertig_um": ""}
+        rest = max(60.0, schnitt * (len(teile) - fertig) - laufend)
+        return {"fortschritt": fortschritt, "rest": f"ca. {self.uhr.dauer(rest)}", "fertig_um": self.uhr.text(jetzt + rest)}
+
+    def jetzt_live(self, kennung, auftrag):
+        if auftrag.get("status") not in ("baut", "veröffentlicht gerade") or not auftrag.get("teile"):
+            return None
+        teil = auftrag["teile"][min(auftrag.get("aktuell", 0), len(auftrag["teile"]) - 1)]
+        beginn = float(teil.get("beginn") or 0)
+        sicht = {"seit": self.uhr.dauer(time.time() - beginn) if beginn else "", "modell": "", "art": "", "text": "",
+                 "vor": "", "teil": min(auftrag.get("aktuell", 0) + 1, len(auftrag["teile"])),
+                 "teile": len(auftrag["teile"]), **self.schaetzung(auftrag, beginn)}
+        if teil.get("status") != "in Arbeit":
+            return sicht
+        try:
+            ordner = max((pfad for pfad in Ort.BERICHTE.glob(f"{kennung}-*") if pfad.is_dir()), default=None,
+                         key=lambda pfad: pfad.name)
+            datei = ordner / "verlauf.jsonl" if ordner else None
+            if not datei or not datei.is_file() or time.time() - datei.stat().st_mtime > self.LIVE_ALTER:
+                return sicht
+            with datei.open("rb") as quelle:
+                quelle.seek(max(0, datei.stat().st_size - 8192))
+                zeilen = quelle.read().decode(errors="replace").splitlines()
+            for zeile in reversed(zeilen):
+                try:
+                    letzter = json.loads(zeile)
+                except ValueError:
+                    continue
+                if isinstance(letzter, dict) and letzter.get("art") in ("tut", "denkt", "start", "ende"):
+                    sicht.update(modell=str(letzter.get("modell", "")), art=str(letzter.get("art", "")),
+                                 text=str(letzter.get("text", ""))[:240],
+                                 vor=self.uhr.dauer(time.time() - float(letzter.get("zeit") or time.time())))
+                    break
+        except OSError as fehler:
+            self.log(f"Live-Verlauf {kennung} nicht lesbar: {fehler}")
+        return sicht
+
+    def auftrag_sicht(self, auftrag, kennung=""):
         if not auftrag:
             return None
         return {"text": auftrag["text"], "status": auftrag["status"], "grund": auftrag.get("grund", ""),
+                "live": self.jetzt_live(kennung, auftrag) if kennung else None,
                 "zeit": self.uhr.text(auftrag.get("zeit")), "aktuell": auftrag.get("aktuell", 0),
                 "weggelassen": auftrag.get("weggelassen", []), "einschaetzung": auftrag.get("einschaetzung"),
                 "teile": [{"text": teil["text"], "status": teil["status"], "versuche": teil.get("versuche", 0),
@@ -5231,7 +5286,7 @@ class Seite(Interface):
                 "ki_bericht": eintrag.get("ki_bericht"),
                 "ki_offen": bool(eintrag.get("ki_offen")),
                 "pruefungen": self.pruefungen(projekt, eintrag, laeuft),
-                "auftrag": self.auftrag_sicht(eintrag.get("auftrag")),
+                "auftrag": self.auftrag_sicht(eintrag.get("auftrag"), projekt.kennung),
                 "regeln": self.regeln(projekt),
                 "moment": self.moment_sicht(projekt),
                 "roadmap": self.roadmap_sicht(projekt),
