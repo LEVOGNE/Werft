@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9 (2026-12-09)
+
+- Die Kasse ist jetzt auch in Rust umgesetzt und nutzt dieselben Dateien wie die Python-Fassung.
+- Gesamt-, Monats-, Tages- und Wochenbudget sowie das Limit von 30 Reparaturen je Tag gelten unverändert, mit denselben Meldungen.
+- Der Monat richtet sich nach Berliner Zeit, auch beim Wechsel der Sommerzeit.
+- Beschädigte Kassendateien werden als leere Kasse gelesen, und ein fehlerhaftes Konto wird beim nächsten Buchen repariert.
+
 ## 0.1.8 (2026-12-09)
 
 - Die Projektliste ist jetzt auch in Rust verfügbar. Sie hat denselben Startwert und dieselben Schreibwege wie die Python-Version.
