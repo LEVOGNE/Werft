@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "werft"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "axum",
  "getrandom 0.4.3",

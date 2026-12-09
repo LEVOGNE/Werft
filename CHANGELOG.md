@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.12 (2026-12-09)
+
+- Neu: `werft standard` führt die Standardprüfung je Sprache aus, hält eine Zeitgrenze ein und schreibt Protokolle sowie die Statusdatei `status.json`.
+- Neu: Das Projektmodell ist in Rust umgesetzt. Es liest Titel, Budget, Befehl, Prüfungen und Repo aus der Projektliste, dazu die Pakete aus `Cargo.toml` inklusive Workspace-Mitgliedern.
+- Neu: Projekte können Regeln lesen, einspielen und sichern.
+- Geändert: Alle Unterbefehle von `werft` laufen über ein gemeinsames Befehlsregister und werden protokolliert.
+
+## Unveröffentlicht
+
+- Neu in Rust: `Projekt` (Eintrag der Projektliste, Regelwerk lesen, einspielen und sichern, Pakete aus `Cargo.toml` mit Workspace-Mitgliedern über einen eigenen TOML-Leser) und `Standardpruefung` (Schritte je Sprache, Zeitgrenze, Logs, `target/strecke/status.json` wie Python).
+- Neuer Unterbefehl `werft standard`. Alle Unterbefehle laufen über das Befehlsregister `werft.<verb>` und werden mit Ort, Dauer und Ergebnis protokolliert.
+- Neuer Prüfbereich `fach` in `TESTPLAN.md` und `pruefen.py`.
+- Regression behoben: Protokoll-Tests fingen Einträge bei parallelen Tests nicht immer auf (zwischengespeichertes Interesse von `tracing` bei bereichsweisem Abonnenten). Die Mitschrift nutzt jetzt einen globalen Testabonnenten mit Puffer je Faden.
+
 ## Betrieb der Python-Werft (2026-12-09, außerhalb der Versionen)
 
 - Selbstheilung: Die Freigabe nimmt wartende Pull Requests nach einem Neustart wieder auf (`freigabe.timer` nach dem Start und alle 30 Minuten). Der Prüflauf startet 5 Minuten nach dem Booten. Ein hängender Vorschlag wird nach einer Stunde nachgeholt oder neu geschickt. Ein halb umgeschaltetes Programm wird beim Start wiederhergestellt.

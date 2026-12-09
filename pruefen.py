@@ -55,6 +55,14 @@ class Pruefen:
             "hoechstalter": 7,
             "zufall": True,
         },
+        "fach": {
+            "eingaben": RUST,
+            "werkzeuge": ("cargo", "rustc"),
+            "befehle": (("cargo", "test", "--", "tests::fach::"),),
+            "zaehlt": True,
+            "hoechstalter": 7,
+            "zufall": True,
+        },
         "server": {
             "eingaben": RUST,
             "werkzeuge": ("cargo", "rustc"),
