@@ -2864,7 +2864,7 @@ class Roadmap(Domain):
             return
         erledigt = [auftrag for auftrag in Zustand().projekt(kennung).get("erledigt", [])
                     if auftrag.get("status") != "verworfen"]
-        basis = hashlib.sha256(f"{moment.get('stand')}|{','.join(str(a.get('id')) for a in erledigt)}".encode()).hexdigest()[:16]
+        basis = hashlib.sha256(",".join(str(a.get("id")) for a in erledigt).encode()).hexdigest()[:16]
         alt = self.lesen(kennung)
         if not erzwingen and alt.get("basis") == basis and alt.get("plan"):
             return
