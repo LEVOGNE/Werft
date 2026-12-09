@@ -1018,7 +1018,6 @@ impl JsonWert {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn feld_mut(&mut self, name: &str) -> Option<&mut JsonWert> {
         match self {
             Self::Tafel(paare) => paare.iter_mut().find(|(vorhanden, _)| vorhanden == name).map(|(_, wert)| wert),
@@ -2213,7 +2212,6 @@ impl Part for Befehl {
 
 impl Foundation for Befehl {}
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Befehl {
     const ZEIT: Duration = Duration::from_secs(600);
     const KOPF: usize = 3;
@@ -2304,6 +2302,7 @@ impl Befehl {
     }
 }
 
+#[derive(Clone)]
 struct Prozesse;
 
 impl Prozesse {
@@ -2397,7 +2396,6 @@ impl Git {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<P: Prozess> Git<P> {
     const QUELLE: &'static str = "https://github.com/";
     const KOPFZEILE: &'static str = "http.https://github.com/.extraheader";
@@ -2583,7 +2581,6 @@ struct Antwort {
     inhalt: Vec<u8>,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Antwort {
     fn erfolg(&self) -> bool {
         (200..300).contains(&self.code)
@@ -2611,6 +2608,7 @@ trait Anfrage: Foundation {
     fn senden(&self, gesuch: &Gesuch) -> Result<Antwort, Netzfehler>;
 }
 
+#[derive(Clone)]
 struct Https;
 
 impl Https {
@@ -2655,7 +2653,6 @@ impl GitHub {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<A: Anfrage> GitHub<A> {
     const API: &'static str = "https://api.github.com";
     const ZEIT: Duration = Duration::from_secs(30);
@@ -2755,7 +2752,105 @@ impl Besitzer for Chown {
     }
 }
 
-parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Benutzerdatenbank, Chown);
+struct Fassung;
+
+impl Fassung {
+    const VERSION: &'static str = "version = \"";
+
+    fn datei(pfad: &Path) -> io::Result<String> {
+        fs::read_to_string(pfad).map(|text| Self::zeilenenden(&text))
+    }
+
+    fn zeilenenden(text: &str) -> String {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    }
+
+    fn zeilenanfaenge(text: &str) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(0).chain(text.match_indices('\n').map(|(stelle, _)| stelle + 1))
+    }
+
+    fn lesen(text: &str) -> Option<String> {
+        Self::zeilenanfaenge(text).find_map(|anfang| {
+            let rest = text[anfang..].strip_prefix(Self::VERSION)?;
+            rest.find('"').filter(|ende| *ende > 0).map(|ende| rest[..ende].to_string())
+        })
+    }
+
+    fn ganzzahl(text: &str) -> Option<i128> {
+        let text = text.trim();
+        let (minus, ziffern) = match text.as_bytes().first() {
+            Some(b'-') => (true, &text[1..]),
+            Some(b'+') => (false, &text[1..]),
+            _ => (false, text),
+        };
+        let gueltig = ziffern.starts_with(|zeichen: char| zeichen.is_ascii_digit())
+            && ziffern.ends_with(|zeichen: char| zeichen.is_ascii_digit())
+            && ziffern.bytes().all(|zeichen| zeichen.is_ascii_digit() || zeichen == b'_')
+            && !ziffern.contains("__");
+        if !gueltig {
+            return None;
+        }
+        let betrag: i128 = ziffern.replace('_', "").parse().ok()?;
+        Some(if minus { -betrag } else { betrag })
+    }
+
+    fn naechste(version: &str) -> Result<String, String> {
+        let (vorn, letzte) = version.rsplit_once('.').map_or((None, version), |(vorn, letzte)| (Some(vorn), letzte));
+        let zahl = Self::ganzzahl(letzte).ok_or_else(|| format!("invalid literal for int() with base 10: '{letzte}'"))?;
+        let neu = zahl.checked_add(1).ok_or_else(|| format!("Version {version} ist zu groß"))?;
+        Ok(vorn.map_or_else(|| neu.to_string(), |vorn| format!("{vorn}.{neu}")))
+    }
+
+    fn eigene(text: &str, alt: &str, neu: &str) -> String {
+        let suche = format!("{}{alt}\"", Self::VERSION);
+        match Self::zeilenanfaenge(text).find(|anfang| text[*anfang..].starts_with(&suche)) {
+            Some(anfang) => format!("{}{}{neu}\"{}", &text[..anfang], Self::VERSION, &text[anfang + suche.len()..]),
+            None => text.to_string(),
+        }
+    }
+
+    fn abhaengigkeit(text: &str, paket: &str, alt: &str, neu: &str) -> String {
+        let kopf = format!("{paket} = {{");
+        let suche = format!("{}{alt}\"", Self::VERSION);
+        let mut aus = String::with_capacity(text.len());
+        let mut weiter = 0;
+        for anfang in Self::zeilenanfaenge(text) {
+            if anfang < weiter {
+                continue;
+            }
+            let Some(rest) = text[anfang..].strip_prefix(&kopf) else { continue };
+            let spanne = rest.find(['}', '\n']).unwrap_or(rest.len());
+            let Some((stelle, _)) = rest.match_indices(&suche).take_while(|(stelle, _)| *stelle <= spanne).last() else { continue };
+            let wert = anfang + kopf.len() + stelle + Self::VERSION.len();
+            aus.push_str(&text[weiter..wert]);
+            aus.push_str(neu);
+            aus.push('"');
+            weiter = wert + alt.len() + 1;
+        }
+        aus.push_str(&text[weiter..]);
+        aus
+    }
+
+    fn manifest(text: &str, pakete: &[String], alt: &str, neu: &str) -> String {
+        pakete.iter().fold(Self::eigene(text, alt, neu), |text, paket| Self::abhaengigkeit(&text, paket, alt, neu))
+    }
+
+    fn sperrdatei(text: &str, pakete: &[String], alt: &str, neu: &str) -> String {
+        pakete.iter().fold(text.to_string(), |text, paket| text.replace(&format!("name = \"{paket}\"\nversion = \"{alt}\""), &format!("name = \"{paket}\"\nversion = \"{neu}\"")))
+    }
+}
+
+struct Aenderung;
+
+impl Aenderung {
+    const VERBOTEN: &'static [&'static str] = &["diff --git a/.github/", "+++ b/.github/", "--- a/.github/"];
+
+    fn verboten(patch: &str) -> bool {
+        Fassung::zeilenanfaenge(patch).any(|anfang| Self::VERBOTEN.iter().any(|kopf| patch[anfang..].starts_with(kopf)))
+    }
+}
+
+parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Benutzerdatenbank, Chown, Fassung, Aenderung);
 
 #[cfg(test)]
 struct Dice {
@@ -3035,7 +3130,6 @@ impl Briefkasten {
         Self { ordner: ordner.into() }
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn einwerfen(&self, daten: &JsonWert) -> io::Result<PathBuf> {
         self.einwerfen_um(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default(), daten)
     }
@@ -3868,21 +3962,7 @@ impl<A: Anfrage> Crates<A> {
     }
 
     fn zahltext(text: &str) -> Option<i64> {
-        let text = text.trim();
-        let (minus, ziffern) = match text.as_bytes().first() {
-            Some(b'-') => (true, &text[1..]),
-            Some(b'+') => (false, &text[1..]),
-            _ => (false, text),
-        };
-        let gueltig = ziffern.starts_with(|zeichen: char| zeichen.is_ascii_digit())
-            && ziffern.ends_with(|zeichen: char| zeichen.is_ascii_digit())
-            && ziffern.bytes().all(|zeichen| zeichen.is_ascii_digit() || zeichen == b'_')
-            && !ziffern.contains("__");
-        if !gueltig {
-            return None;
-        }
-        let betrag: i128 = ziffern.replace('_', "").parse().ok()?;
-        i64::try_from(if minus { -betrag } else { betrag }).ok()
+        Fassung::ganzzahl(text).and_then(|zahl| i64::try_from(zahl).ok())
     }
 }
 
@@ -3921,7 +4001,48 @@ impl Raeumer {
     }
 }
 
-parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse, Paket);
+struct Stand {
+    datei: PathBuf,
+    daten: Vec<(String, JsonWert)>,
+}
+
+impl Stand {
+    const OFFEN: &'static [&'static str] = &["wartet", "nacharbeit", "frage", "läuft"];
+    const RECHT: u32 = 0o644;
+
+    fn oeffnen(datei: &Path) -> Self {
+        Self { datei: datei.to_path_buf(), daten: JsonLeser::datei_tafel::<Self>(datei).unwrap_or_default() }
+    }
+
+    fn projekt(&self, kennung: &str) -> JsonWert {
+        match self.daten.iter().find(|(name, _)| name == kennung) {
+            Some((_, JsonWert::Tafel(paare))) => JsonWert::Tafel(paare.clone()),
+            _ => JsonWert::Tafel(Vec::new()),
+        }
+    }
+
+    fn status(eintrag: &JsonWert) -> Option<&str> {
+        match eintrag.feld("status") {
+            Some(JsonWert::Text(status)) => Some(status),
+            _ => None,
+        }
+    }
+
+    fn offen(&self, kennung: &str) -> bool {
+        Self::status(&self.projekt(kennung)).is_some_and(|status| Self::OFFEN.contains(&status))
+    }
+
+    fn setzen(&mut self, kennung: &str, mut eintrag: JsonWert, zeit: f64) -> io::Result<()> {
+        eintrag.setzen("zeit", JsonWert::Komma(zeit));
+        match self.daten.iter_mut().find(|(name, _)| name == kennung) {
+            Some(paar) => paar.1 = eintrag,
+            None => self.daten.push((kennung.to_owned(), eintrag)),
+        }
+        JsonSchreiber::DATEI.ablegen_mit(&self.datei, &JsonWert::Tafel(self.daten.clone()), Some(Self::RECHT))
+    }
+}
+
+parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse, Paket, Stand);
 
 #[cfg_attr(not(test), expect(dead_code))]
 struct Projekt {
@@ -4699,6 +4820,18 @@ impl<A: Anfrage, B: Besitzer> Tresor<A, B> {
         self.schreiben(&stand)?;
         Self::log("vermerkt", &[("wo", &platz), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &text)]);
         Ok(format!("{platz}: {text}"))
+    }
+
+    fn bestaetigen(&self, projekt: &str, art: &str, text: &str) -> io::Result<()> {
+        let platz = Self::platz(projekt, art);
+        let mut stand = self.stand();
+        let Some(eintrag @ JsonWert::Tafel(_)) = stand.feld_mut(&platz) else { return Ok(()) };
+        eintrag.setzen("zeit", JsonWert::Komma((self.uhr)()));
+        eintrag.setzen("ok", JsonWert::Wahrheit(true));
+        eintrag.setzen("pruefung", JsonWert::Text(text.into()));
+        self.schreiben(&stand)?;
+        Self::log("bestaetigt", &[("wo", &platz), ("ergebnis", text)]);
+        Ok(())
     }
 
     fn entfernen(&self, kennung: &str, liste: &Projektliste) -> io::Result<String> {
@@ -6176,6 +6309,796 @@ impl<P: Prozess, A: Anfrage> Vorschau<P, A> {
     }
 }
 
+struct Ampel {
+    laeufe: Vec<(String, Option<String>, Option<String>)>,
+}
+
+impl Ampel {
+    const FERTIG: &'static str = "completed";
+    const ROT: &'static [&'static str] = &["failure", "cancelled", "timed_out", "action_required", "startup_failure"];
+    const FELDER: &'static [&'static str] = &["name", "status", "conclusion"];
+
+    fn lesen(antwort: &JsonWert) -> Result<Self, String> {
+        let Some(JsonWert::Liste(laeufe)) = antwort.feld("check_runs") else { return Err("'check_runs'".into()) };
+        let text = |wert: Option<&JsonWert>| match wert {
+            Some(JsonWert::Text(text)) => Some(text.clone()),
+            _ => None,
+        };
+        let mut gelesen = Vec::with_capacity(laeufe.len());
+        for lauf in laeufe {
+            if !matches!(lauf, JsonWert::Tafel(_)) {
+                return Err("Ein Prüflauf von GitHub ist kein Objekt".into());
+            }
+            if let Some(feld) = Self::FELDER.iter().find(|feld| lauf.feld(feld).is_none()) {
+                return Err(format!("'{feld}'"));
+            }
+            gelesen.push((Projektliste::wort(lauf.feld("name")), text(lauf.feld("status")), text(lauf.feld("conclusion"))));
+        }
+        Ok(Self { laeufe: gelesen })
+    }
+
+    fn leer(&self) -> bool {
+        self.laeufe.is_empty()
+    }
+
+    fn fertig(&self) -> bool {
+        !self.leer() && self.laeufe.iter().all(|(_, status, _)| status.as_deref() == Some(Self::FERTIG))
+    }
+
+    fn rot(&self) -> Vec<String> {
+        self.laeufe.iter().filter(|(_, _, schluss)| schluss.as_deref().is_some_and(|schluss| Self::ROT.contains(&schluss))).map(|(name, _, _)| name.clone()).collect()
+    }
+}
+
+struct Entscheidung {
+    art: String,
+    status: Option<String>,
+    gleich: bool,
+}
+
+impl Part for Entscheidung {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Entscheidung";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Diese Entscheidung gibt es nicht", holds: |entscheidung| Entscheidung::erlaubt(&entscheidung.art).is_some() },
+        Rule {
+            text: "Der Vorschlag hat sich inzwischen geändert. Bitte die Seite neu laden",
+            holds: |entscheidung| entscheidung.gleich && Entscheidung::erlaubt(&entscheidung.art).is_some_and(|stufen| entscheidung.status.as_deref().is_some_and(|status| stufen.contains(&status))),
+        },
+    ];
+}
+
+impl Domain for Entscheidung {}
+
+impl Entscheidung {
+    const ERLAUBT: &'static [(&'static str, &'static [&'static str])] = &[("freigeben", &["wartet"]), ("ablehnen", &["wartet"]), ("nochmal", &["frage"]), ("verwerfen", &["wartet", "frage"])];
+
+    fn erlaubt(art: &str) -> Option<&'static [&'static str]> {
+        Self::ERLAUBT.iter().find(|(bekannt, _)| *bekannt == art).map(|(_, stufen)| *stufen)
+    }
+
+    fn gleich(links: Option<&JsonWert>, rechts: Option<&JsonWert>) -> bool {
+        links.map(|wert| JsonSchreiber::ZEILE.text(wert)) == rechts.map(|wert| JsonSchreiber::ZEILE.text(wert))
+    }
+
+    fn aus(brief: &JsonWert, eintrag: &JsonWert) -> Self {
+        let art = match brief.feld("art") {
+            Some(JsonWert::Text(art)) => art.clone(),
+            _ => String::new(),
+        };
+        Self { art, status: Stand::status(eintrag).map(str::to_string), gleich: Self::gleich(brief.feld("sha"), eintrag.feld("sha")) }
+    }
+}
+
+struct Freigabebrief {
+    repo: bool,
+}
+
+impl Part for Freigabebrief {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Freigabebrief";
+    const RULES: &'static [Rule<Self>] = &[Rule { text: "Projekt hat ein GitHub-Repository", holds: |brief| brief.repo }];
+}
+
+impl Domain for Freigabebrief {}
+
+struct Freigabe<P: Prozess = Prozesse, A: Anfrage = Https> {
+    wurzel: PathBuf,
+    autor: String,
+    mail: String,
+    programm: PathBuf,
+    tagebuch: Option<Tagebuch>,
+    prozess: P,
+    anfrage: A,
+    uhr: fn() -> f64,
+    warten: Duration,
+    ohne_tests: Duration,
+    takt: Duration,
+}
+
+impl<P: Prozess, A: Anfrage> Part for Freigabe<P, A> {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Freigabe";
+}
+
+impl<P: Prozess, A: Anfrage> Domain for Freigabe<P, A> {}
+
+impl Freigabe {
+    fn neu() -> Self {
+        let tagebuch = Ort::umgebung().ok().map(|ort| Tagebuch::fuer(&ort));
+        Self::mit(PathBuf::from("/"), &Einstellungen::laden(), tagebuch, Prozesse, Https)
+    }
+}
+
+type Werkzeuge<P, A> = (Git<P>, GitHub<A>);
+
+impl<P: Prozess + Clone, A: Anfrage + Clone> Freigabe<P, A> {
+    const GRENZE: i64 = 3;
+    const WARTEN: Duration = Duration::from_secs(45 * 60);
+    const OHNE_TESTS: Duration = Duration::from_secs(5 * 60);
+    const TAKT: Duration = Duration::from_secs(30);
+    const PAKETZEIT: Duration = Duration::from_secs(600);
+    const ARCHIVZEIT: Duration = Duration::from_secs(300);
+    const VEROEFFENTLICHEN: Duration = Duration::from_secs(3600);
+    const GEBAUT: &'static [&'static str] = &[".cargo_vcs_info.json", "Cargo.toml.orig"];
+    const TITEL: &'static str = "Reparatur der Prüfstrecke";
+    const TITELLAENGE: usize = 120;
+    const GRUNDLAENGE: usize = 2000;
+    const MELDUNG: usize = 600;
+    const BERICHT: usize = 50_000;
+    const RELEASE: usize = 200;
+    const SHA: usize = 12;
+    const KAESTEN: &'static [(&'static str, &'static [&'static str], &'static [&'static str])] =
+        &[(Ort::VORSCHLAEGE, &["neu", "nacharbeit"], &["frage"]), (Ort::ENTSCHEIDUNGEN, &["freigeben", "ablehnen", "nochmal", "verwerfen"], &["gruenden", "entfernen"])];
+
+    fn mit(wurzel: PathBuf, einstellungen: &Einstellungen, tagebuch: Option<Tagebuch>, prozess: P, anfrage: A) -> Self {
+        let programm = env::current_exe().unwrap_or_else(|_| Path::new(Ort::PROGRAMM).join("werft"));
+        Self {
+            wurzel,
+            autor: Projektliste::wort(einstellungen.wert("autor")),
+            mail: Projektliste::wort(einstellungen.wert("mail")),
+            programm,
+            tagebuch,
+            prozess,
+            anfrage,
+            uhr: Uhr::jetzt,
+            warten: Self::WARTEN,
+            ohne_tests: Self::OHNE_TESTS,
+            takt: Self::TAKT,
+        }
+    }
+
+    fn ort(&self, fest: &str) -> PathBuf {
+        self.wurzel.join(fest.trim_start_matches('/'))
+    }
+
+    fn dauer(beginn: Instant) -> String {
+        format!("{:.1} s", beginn.elapsed().as_secs_f64())
+    }
+
+    fn jetzt(&self) -> i64 {
+        let zeit = (self.uhr)();
+        if zeit.is_finite() { zeit.floor() as i64 } else { 0 }
+    }
+
+    fn liste(&self) -> Projektliste {
+        Projektliste::oeffnen(&self.ort(Ort::PROJEKTLISTE))
+    }
+
+    fn projekt(&self, liste: &Projektliste, kennung: &str) -> Projekt {
+        Projekt::aus(liste, kennung, &self.ort(Ort::PROJEKTE), &self.ort(Ort::REGELN), self.programm.clone())
+    }
+
+    fn stand(&self) -> Stand {
+        Stand::oeffnen(&self.ort(Ort::STAND))
+    }
+
+    fn tafel(felder: Vec<(&str, JsonWert)>) -> JsonWert {
+        JsonWert::Tafel(felder.into_iter().map(|(name, wert)| (name.to_owned(), wert)).collect())
+    }
+
+    fn text(wert: &str) -> JsonWert {
+        JsonWert::Text(wert.to_owned())
+    }
+
+    fn kuerzen(text: &str, laenge: usize) -> String {
+        text.chars().take(laenge).collect()
+    }
+
+    fn feld(eintrag: &JsonWert, name: &str) -> Result<String, String> {
+        eintrag.feld(name).map(|wert| Projektliste::wort(Some(wert))).ok_or_else(|| format!("'{name}'"))
+    }
+
+    fn roh(eintrag: &JsonWert, name: &str) -> Result<JsonWert, String> {
+        eintrag.feld(name).cloned().ok_or_else(|| format!("'{name}'"))
+    }
+
+    fn wahr_oder(wert: Option<&JsonWert>, sonst: &str) -> String {
+        wert.filter(|wert| KiKasse::wahr(wert)).map_or_else(|| sonst.to_string(), |wert| Projektliste::wort(Some(wert)))
+    }
+
+    fn setzen(&self, kennung: &str, eintrag: &JsonWert, felder: Vec<(&str, JsonWert)>) -> Result<(), String> {
+        let mut neu = eintrag.clone();
+        for (name, wert) in felder {
+            neu.setzen(name, wert);
+        }
+        let datei = self.ort(Ort::STAND);
+        Stand::oeffnen(&datei).setzen(kennung, neu, (self.uhr)()).map_err(|fehler| format!("{} ließ sich nicht schreiben: {fehler}", datei.display()))
+    }
+
+    fn tagebuch(&self, text: &str, kennung: &str) {
+        Self::log("tagebuch", &[("wo", kennung), ("ergebnis", text)]);
+        let Some(tagebuch) = &self.tagebuch else { return };
+        if let Err(fehler) = tagebuch.schreiben("freigabe", text, kennung) {
+            Self::log("tagebuch", &[("wo", kennung), ("ergebnis", &format!("nicht geschrieben: {fehler}"))]);
+        }
+    }
+
+    fn eilmeldung(titel: &str, text: &str) {
+        Self::log("eilmeldung", &[("ergebnis", titel), ("text", text), ("melder", "in Rust noch nicht angeschlossen, nur im Protokoll")]);
+    }
+
+    fn einwerfen(&self, ordner: &str, felder: Vec<(&str, JsonWert)>) -> Result<(), String> {
+        let kasten = self.ort(ordner);
+        let pfad = Briefkasten::neu(&kasten).einwerfen(&Self::tafel(felder)).map_err(|fehler| format!("Brief nach {} nicht eingeworfen: {fehler}", kasten.display()))?;
+        Self::log("brief", &[("wo", &pfad.to_string_lossy()), ("ergebnis", "eingeworfen")]);
+        Ok(())
+    }
+
+    fn schluessel(&self, projekt: &Projekt, name: &str) -> Result<String, String> {
+        let tresor = self.ort(Ort::TRESOR);
+        for pfad in [tresor.join(&projekt.kennung).join(name), tresor.join(name)] {
+            if pfad.is_file() {
+                let wert = fs::read_to_string(&pfad).map_err(|fehler| format!("{} nicht lesbar: {fehler}", pfad.display()))?.trim().to_string();
+                Log::verbergen(&wert);
+                return Ok(wert);
+            }
+        }
+        let art = Schluesselbrief::ARTEN.iter().find(|(art, _)| *art == name).map_or(name, |(_, text)| text);
+        Err(format!("Im Tresor fehlt der {art} für {} und für alle Projekte", projekt.titel()))
+    }
+
+    fn werkzeuge(&self, projekt: &Projekt) -> Result<Werkzeuge<P, A>, String> {
+        let schluessel = self.schluessel(projekt, "github-token")?;
+        let git = Git::mit(self.ort(Ort::ARBEIT).join(&projekt.kennung), Some(&schluessel), Git::<P>::QUELLE, self.prozess.clone());
+        Ok((git, GitHub::mit(projekt.repo().unwrap_or_default(), Some(&schluessel), self.anfrage.clone())))
+    }
+
+    fn git(git: &Git<P>, argumente: &[&str]) -> Result<String, String> {
+        git.aufruf(argumente, None).map_err(|fehlschlag| fehlschlag.to_string())
+    }
+
+    fn einreichen(&self, git: &Git<P>, nachricht: &str) -> Result<String, String> {
+        let (name, mail) = (format!("user.name={}", self.autor), format!("user.email={}", self.mail));
+        Self::git(git, &["-c", &name, "-c", &mail, "commit", "--quiet", "-m", nachricht])
+    }
+
+    fn github(github: &GitHub<A>, methode: &str, pfad: &str, daten: Option<&JsonWert>) -> Result<JsonWert, String> {
+        github.aufrufen(methode, pfad, daten, true).map_err(|fehler| fehler.to_string())
+    }
+
+    fn ampel(github: &GitHub<A>, sha: &str) -> Result<Ampel, String> {
+        let antwort = github.aufrufen("GET", &format!("/commits/{sha}/check-runs?per_page=100"), None, false).map_err(|fehler| fehler.to_string())?;
+        Ampel::lesen(&antwort)
+    }
+
+    fn version(ordner: &Path) -> Result<String, String> {
+        ["Cargo.toml", "pyproject.toml"]
+            .iter()
+            .map(|name| ordner.join(name))
+            .find(|datei| datei.is_file())
+            .and_then(|datei| Fassung::datei(&datei).ok())
+            .and_then(|text| Fassung::lesen(&text))
+            .ok_or_else(|| "Version in Cargo.toml oder pyproject.toml nicht gefunden".to_string())
+    }
+
+    fn umschreiben(pfad: &Path, aendern: impl FnOnce(&str) -> String) -> Result<(), String> {
+        let text = Fassung::datei(pfad).map_err(|fehler| format!("{} nicht lesbar: {fehler}", pfad.display()))?;
+        fs::write(pfad, aendern(&text)).map_err(|fehler| format!("{} ließ sich nicht schreiben: {fehler}", pfad.display()))
+    }
+
+    fn anheben(ordner: &Path, alt: &str, neu: &str) -> Result<(), String> {
+        let (pakete, manifeste) = Projekt::pakete(ordner)?;
+        for manifest in &manifeste {
+            Self::umschreiben(&ordner.join(manifest), |text| Fassung::manifest(text, &pakete, alt, neu))?;
+        }
+        let python = ordner.join("pyproject.toml");
+        if manifeste.is_empty() && python.is_file() {
+            Self::umschreiben(&python, |text| Fassung::eigene(text, alt, neu))?;
+        }
+        let sperre = ordner.join("Cargo.lock");
+        if sperre.is_file() {
+            Self::umschreiben(&sperre, |text| Fassung::sperrdatei(text, &pakete, alt, neu))?;
+        }
+        Ok(())
+    }
+
+    fn chronik(&self, ordner: &Path, version: &str, titel: &str, bericht: &Path) -> Result<(), String> {
+        let pfad = ordner.join("CHANGELOG.md");
+        if !pfad.is_file() {
+            return Ok(());
+        }
+        let punkte: Vec<String> =
+            Fassung::datei(&bericht.join("chronik.md")).map(|text| Tagebuch::zeilen(&text).into_iter().filter(|zeile| zeile.starts_with("- ")).map(str::to_string).collect()).unwrap_or_default();
+        let liste = if punkte.is_empty() { format!("- {titel}") } else { punkte.join("\n") };
+        let tag = Uhr::tagtext(Uhr::ortstag(self.jetzt()));
+        Self::umschreiben(&pfad, |text| {
+            let (kopf, rest) = text.split_once('\n').unwrap_or((text, ""));
+            format!("{kopf}\n\n## {version} ({tag})\n\n{liste}\n{rest}")
+        })
+    }
+
+    fn paketinhalt(&self, projekt: &Projekt, git: &Git<P>) -> Result<bool, String> {
+        if projekt.selbst() {
+            return Ok(true);
+        }
+        let geaendert: Vec<PathBuf> = Self::git(git, &["diff", "--cached", "--name-only"])?.lines().map(PathBuf::from).collect();
+        let (_, manifeste) = Projekt::pakete(&git.ordner)?;
+        for manifest in manifeste {
+            let basis = Path::new(&manifest).parent().map(Path::to_path_buf).unwrap_or_default();
+            let argumente: Vec<OsString> =
+                vec!["cargo".into(), "package".into(), "--list".into(), "--allow-dirty".into(), "--offline".into(), "--manifest-path".into(), git.ordner.join(&manifest).into()];
+            let liste = Befehl::neu(argumente).im(&git.ordner).mit_zeit(Self::PAKETZEIT).ausfuehren(&self.prozess).map_err(|fehlschlag| fehlschlag.to_string())?;
+            if liste.lines().map(str::trim).any(|datei| !datei.is_empty() && !Self::GEBAUT.contains(&datei) && geaendert.contains(&basis.join(datei))) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn etikett(version: &str, paket: bool) -> String {
+        if paket { version.to_string() } else { "(nur GitHub)".to_string() }
+    }
+
+    fn beschreibung(projekt: &Projekt, zweig: &str, bericht: &str) -> String {
+        let zahl = bericht.chars().count();
+        let ende: String = bericht.chars().skip(zahl.saturating_sub(Self::BERICHT)).collect();
+        format!(
+            "Vorschlag der Prüfstrecke auf dem Tower. Der Tower hat ihn schon selbst geprüft (Format, Clippy, Tests, Miri, Fuzz). Sind die Tests auf GitHub grün, wird er vollautomatisch übernommen und veröffentlicht.\n\nZum Ausprobieren in einem anderen Projekt:\n\n```toml\n{} = {{ git = \"https://github.com/{}\", branch = \"{zweig}\" }}\n```\n\n<details><summary>Bericht der KI</summary>\n\n{ende}\n\n</details>\n",
+            projekt.kennung,
+            projekt.repo().unwrap_or_default()
+        )
+    }
+
+    fn titel(wert: Option<&JsonWert>) -> String {
+        Self::kuerzen(Self::wahr_oder(wert, Self::TITEL).trim().trim_end_matches('.'), Self::TITELLAENGE)
+    }
+
+    fn vorschlagen(&self, projekt: &Projekt, brief: &JsonWert) -> Result<(), String> {
+        let kennung = projekt.kennung.as_str();
+        let stand = self.stand();
+        let eintrag = stand.projekt(kennung);
+        let neu = matches!(brief.feld("art"), Some(JsonWert::Text(art)) if art == "neu");
+        if neu && stand.offen(kennung) {
+            self.tagebuch("neuer Vorschlag übersprungen, es wartet schon einer", kennung);
+            return Ok(());
+        }
+        if !neu && (Stand::status(&eintrag) != Some("nacharbeit") || !Entscheidung::gleich(eintrag.feld("runde"), brief.feld("runde"))) {
+            self.tagebuch("Nacharbeit passt nicht mehr zum Stand, verworfen", kennung);
+            return Ok(());
+        }
+        let bericht = Self::feld(brief, "bericht")?;
+        let ordner = self.ort(Ort::BERICHTE).join(&bericht);
+        let patch = ordner.join("reparatur.patch");
+        if bericht.is_empty() || !bericht.bytes().all(|zeichen| zeichen.is_ascii_lowercase() || zeichen.is_ascii_digit() || zeichen == b'-') || !patch.is_file() {
+            return Err("Reparatur des Berichts fehlt".into());
+        }
+        let aenderung = Fassung::datei(&patch).map_err(|fehler| format!("{} nicht lesbar: {fehler}", patch.display()))?;
+        if Aenderung::verboten(&aenderung) {
+            return Err("die Änderung berührt .github, das darf der Tower nicht".into());
+        }
+        let (git, github) = self.werkzeuge(projekt)?;
+        let repo = projekt.repo().unwrap_or_default();
+        let anwenden = ["apply", "--index", "--3way", "--whitespace=nowarn"];
+        let (version, zweig, titel, paket) = if neu {
+            git.holen(repo, Projekt::ZWEIG).map_err(|fehlschlag| fehlschlag.to_string())?;
+            let alt = Self::version(&git.ordner)?;
+            Self::git(&git, &["checkout", "--quiet", "-B", "tower/arbeit"])?;
+            git.aufruf(&anwenden, Some(&aenderung)).map_err(|fehlschlag| fehlschlag.to_string())?;
+            let titel = Self::titel(brief.feld("titel"));
+            let paket = self.paketinhalt(projekt, &git)?;
+            let (version, zweig) = if paket {
+                let version = Fassung::naechste(&alt)?;
+                Self::anheben(&git.ordner, &alt, &version)?;
+                self.chronik(&git.ordner, &version, &titel, &ordner)?;
+                let zweig = format!("tower/{version}");
+                (version, zweig)
+            } else {
+                (alt, format!("tower/intern-{}", Uhr::stempel(self.jetzt())))
+            };
+            Self::git(&git, &["branch", "-M", &zweig])?;
+            Self::git(&git, &["add", "-A"])?;
+            self.einreichen(&git, &format!("{} {}: {titel}", projekt.titel(), Self::etikett(&version, paket)))?;
+            (version, zweig, titel, paket)
+        } else {
+            let (version, zweig, titel) = (Self::feld(&eintrag, "version")?, Self::feld(&eintrag, "zweig")?, Self::feld(&eintrag, "titel")?);
+            git.holen(repo, &zweig).map_err(|fehlschlag| fehlschlag.to_string())?;
+            Self::git(&git, &["checkout", "--quiet", "-B", &zweig])?;
+            git.aufruf(&anwenden, Some(&aenderung)).map_err(|fehlschlag| fehlschlag.to_string())?;
+            self.einreichen(&git, &format!("{} {version}: Nacharbeit nach Ablehnung {}", projekt.titel(), Self::feld(&eintrag, "runde")?))?;
+            (version, zweig, titel, true)
+        };
+        Self::git(&git, &["push", "--quiet", if neu { "--force" } else { "--force-with-lease" }, "origin", &format!("HEAD:refs/heads/{zweig}")])?;
+        let sha = Self::git(&git, &["rev-parse", "HEAD"])?;
+        let berichtdatei = ordner.join("bericht.md");
+        let text = fs::read(&berichtdatei).map(|roh| Fassung::zeilenenden(&String::from_utf8_lossy(&roh))).map_err(|fehler| format!("{} nicht lesbar: {fehler}", berichtdatei.display()))?;
+        let eintrag = if neu {
+            let daten = Self::tafel(vec![
+                ("title", Self::text(&format!("{} {}: {titel}", projekt.titel(), Self::etikett(&version, paket)))),
+                ("head", Self::text(&zweig)),
+                ("base", Self::text(Projekt::ZWEIG)),
+                ("body", Self::text(&Self::beschreibung(projekt, &zweig, &text))),
+            ]);
+            let antwort = Self::github(&github, "POST", "/pulls", Some(&daten))?;
+            Self::tafel(vec![
+                ("version", Self::text(&version)),
+                ("paket", JsonWert::Wahrheit(paket)),
+                ("zweig", Self::text(&zweig)),
+                ("titel", Self::text(&titel)),
+                ("pr", Self::roh(&antwort, "number")?),
+                ("url", Self::roh(&antwort, "html_url")?),
+                ("ablehnungen", JsonWert::Liste(Vec::new())),
+                ("runde", JsonWert::Ganz("0".into())),
+                ("grenze", JsonWert::Ganz(Self::GRENZE.to_string())),
+            ])
+        } else {
+            eintrag
+        };
+        let auftrag = Self::wahr_oder(brief.feld("auftrag"), "");
+        self.setzen(
+            kennung,
+            &eintrag,
+            vec![("status", Self::text("wartet")), ("sha", Self::text(&sha)), ("bericht", Self::text(&bericht)), ("meldung", Self::text("")), ("auftrag", Self::text(&auftrag))],
+        )?;
+        self.tagebuch(&format!("{} {version} vorgeschlagen: {}", projekt.titel(), Self::feld(&eintrag, "url")?), kennung);
+        if neu {
+            self.automatisch(projekt)?;
+        }
+        Ok(())
+    }
+
+    fn automatisch(&self, projekt: &Projekt) -> Result<(), String> {
+        let kennung = projekt.kennung.as_str();
+        let eintrag = self.stand().projekt(kennung);
+        let (_, github) = self.werkzeuge(projekt)?;
+        let sha = Self::feld(&eintrag, "sha")?;
+        let beginn = Instant::now();
+        let mut grund = "Die Tests auf GitHub sind nicht rechtzeitig fertig geworden.".to_string();
+        while beginn.elapsed() < self.warten {
+            let ampel = Self::ampel(&github, &sha)?;
+            let ohne = ampel.leer() && beginn.elapsed() > self.ohne_tests;
+            if ohne || ampel.fertig() {
+                let rot = ampel.rot();
+                if rot.is_empty() {
+                    if let Err(fehler) = self.veroeffentlichen(projekt, &eintrag) {
+                        self.setzen(kennung, &eintrag, vec![("status", Self::text("gescheitert")), ("meldung", Self::text(&Self::kuerzen(&fehler, Self::MELDUNG)))])?;
+                        self.zurueckmelden(projekt, &eintrag, false, &format!("Veröffentlichen gescheitert: {fehler}"))?;
+                        return Err(fehler);
+                    }
+                    return self.zurueckmelden(projekt, &eintrag, true, "");
+                }
+                grund = format!("Die Tests auf GitHub sind rot: {}", rot.join(", "));
+                break;
+            }
+            Self::log("warten", &[("wo", kennung), ("dauer", &Self::dauer(beginn)), ("ergebnis", "Tests auf GitHub laufen noch")]);
+            std::thread::sleep(self.takt);
+        }
+        Self::github(&github, "PATCH", &format!("/pulls/{}", Self::feld(&eintrag, "pr")?), Some(&Self::tafel(vec![("state", Self::text("closed"))])))?;
+        self.setzen(kennung, &eintrag, vec![("status", Self::text("verworfen")), ("meldung", Self::text(&grund))])?;
+        self.tagebuch(&format!("{} nicht veröffentlicht: {grund}", Self::feld(&eintrag, "version")?), kennung);
+        self.zurueckmelden(projekt, &eintrag, false, &grund)
+    }
+
+    fn paket(eintrag: &JsonWert) -> bool {
+        eintrag.feld("paket").is_none_or(KiKasse::wahr)
+    }
+
+    fn veroeffentlichen(&self, projekt: &Projekt, eintrag: &JsonWert) -> Result<(), String> {
+        let kennung = projekt.kennung.as_str();
+        let (git, github) = self.werkzeuge(projekt)?;
+        self.setzen(kennung, eintrag, vec![("status", Self::text("läuft")), ("meldung", Self::text("Wird veröffentlicht …"))])?;
+        let paket = Self::paket(eintrag);
+        let (version, pr) = (Self::feld(eintrag, "version")?, Self::feld(eintrag, "pr")?);
+        let daten = Self::tafel(vec![
+            ("merge_method", Self::text("squash")),
+            ("sha", Self::roh(eintrag, "sha")?),
+            ("commit_title", Self::text(&format!("{} {}: {} (#{pr})", projekt.titel(), Self::etikett(&version, paket), Self::feld(eintrag, "titel")?))),
+        ]);
+        let zusammen = Self::github(&github, "PUT", &format!("/pulls/{pr}/merge"), Some(&daten))?;
+        let sha = Self::feld(&zusammen, "sha")?;
+        if projekt.selbst() {
+            if paket {
+                self.release(projekt, &github, eintrag, &sha);
+            }
+            return self.einspielen(projekt, eintrag, &git, &sha);
+        }
+        self.einwerfen(Ort::VORSCHAUBRIEFE, vec![("projekt", Self::text(kennung)), ("sha", Self::text(&sha))])?;
+        if !paket {
+            self.setzen(kennung, eintrag, vec![("status", Self::text("veröffentlicht")), ("meldung", Self::text(""))])?;
+            let text = format!("{}: {} ist auf GitHub übernommen. Am Paket hat sich nichts geändert, deshalb gibt es keine neue Version auf crates.io", projekt.titel(), Self::feld(eintrag, "titel")?);
+            self.tagebuch(&text, kennung);
+            return Ok(());
+        }
+        Self::git(&git, &["fetch", "--quiet", "origin"])?;
+        Self::git(&git, &["checkout", "--quiet", "--detach", &sha])?;
+        Self::git(&git, &["clean", "-fdq"])?;
+        let token = self.schluessel(projekt, "crates-token")?;
+        let mut umgebung: Vec<(OsString, OsString)> = env::vars_os().filter(|(name, _)| name != "CARGO_REGISTRY_TOKEN").collect();
+        umgebung.push(("CARGO_REGISTRY_TOKEN".into(), token.into()));
+        Befehl::neu(["cargo", "publish", "--workspace"])
+            .im(&git.ordner)
+            .mit_umgebung(umgebung)
+            .mit_zeit(Self::VEROEFFENTLICHEN)
+            .ausfuehren(&self.prozess)
+            .map_err(|fehlschlag| fehlschlag.to_string())?;
+        let tresor = Tresor::mit(self.wurzel.clone(), self.anfrage.clone(), Chown, self.uhr);
+        if let Err(fehler) = tresor.bestaetigen(kennung, "crates-token", &format!("von crates.io angenommen ({version} veröffentlicht)")) {
+            Self::log("tresor", &[("wo", kennung), ("ergebnis", &format!("Bestätigung nicht geschrieben: {fehler}"))]);
+        }
+        self.release(projekt, &github, eintrag, &sha);
+        self.setzen(kennung, eintrag, vec![("status", Self::text("veröffentlicht")), ("meldung", Self::text(""))])?;
+        self.tagebuch(&format!("{} {version} ist auf crates.io und GitHub veröffentlicht", projekt.titel()), kennung);
+        Ok(())
+    }
+
+    fn release(&self, projekt: &Projekt, github: &GitHub<A>, eintrag: &JsonWert, sha: &str) {
+        let version = Projektliste::wort(eintrag.feld("version"));
+        let daten = Self::tafel(vec![
+            ("tag_name", Self::text(&format!("v{version}"))),
+            ("target_commitish", Self::text(sha)),
+            ("name", Self::text(&format!("{} {version}", projekt.titel()))),
+            ("body", eintrag.feld("titel").cloned().unwrap_or(JsonWert::Nichts)),
+        ]);
+        if let Err(fehler) = Self::github(github, "POST", "/releases", Some(&daten)) {
+            self.tagebuch(&format!("{} {version}: GitHub-Release nicht angelegt: {}", projekt.titel(), Self::kuerzen(&fehler, Self::RELEASE)), &projekt.kennung);
+        }
+    }
+
+    fn einspielen(&self, projekt: &Projekt, eintrag: &JsonWert, git: &Git<P>, sha: &str) -> Result<(), String> {
+        Self::git(git, &["fetch", "--quiet", "origin"])?;
+        let name = format!("{}-{}", Uhr::stempel(self.jetzt()), Self::kuerzen(sha, Self::SHA));
+        let pakete = self.ort(Ort::PAKETE);
+        let (zwischen, ziel) = (pakete.join(format!(".{name}.tar")), pakete.join(format!("{name}.tar")));
+        let argumente: Vec<OsString> =
+            vec!["git".into(), "-C".into(), git.ordner.clone().into(), "archive".into(), "--format=tar".into(), "-o".into(), zwischen.clone().into(), sha.into(), "strecke".into()];
+        git.befehl(argumente).mit_zeit(Self::ARCHIVZEIT).ausfuehren(&git.prozess).map_err(|fehlschlag| fehlschlag.to_string())?;
+        fs::rename(&zwischen, &ziel).map_err(|fehler| format!("{} ließ sich nicht ablegen: {fehler}", ziel.display()))?;
+        self.einwerfen(
+            Ort::AKTUALISIERUNG,
+            vec![("projekt", Self::text(&projekt.kennung)), ("sha", Self::text(sha)), ("paket", Self::text(&format!("{name}.tar"))), ("version", Self::roh(eintrag, "version")?)],
+        )?;
+        self.setzen(&projekt.kennung, eintrag, vec![("status", Self::text("läuft")), ("meldung", Self::text("Wird probeweise gestartet …"))])?;
+        self.tagebuch(&format!("{} {} übernommen, wird eingespielt", projekt.titel(), Self::feld(eintrag, "version")?), &projekt.kennung);
+        Ok(())
+    }
+
+    fn zurueckmelden(&self, projekt: &Projekt, eintrag: &JsonWert, ok: bool, grund: &str) -> Result<(), String> {
+        let version = if Self::paket(eintrag) { Self::roh(eintrag, "version")? } else { Self::text("nur GitHub") };
+        self.einwerfen(
+            Ort::WUENSCHE,
+            vec![
+                ("art", Self::text("ergebnis")),
+                ("projekt", Self::text(&projekt.kennung)),
+                ("auftrag", eintrag.feld("auftrag").cloned().unwrap_or_else(|| Self::text(""))),
+                ("ok", JsonWert::Wahrheit(ok)),
+                ("version", version),
+                ("grund", Self::text(grund)),
+            ],
+        )
+    }
+
+    fn pruefen(&self, projekt: &Projekt, brief: &JsonWert) -> Result<JsonWert, String> {
+        let eintrag = self.stand().projekt(&projekt.kennung);
+        match Entscheidung::aus(brief, &eintrag).broken().first() {
+            Some(fehlt) => Err((*fehlt).to_string()),
+            None => Ok(eintrag),
+        }
+    }
+
+    fn freigeben(&self, projekt: &Projekt, brief: &JsonWert) -> Result<(), String> {
+        let eintrag = self.pruefen(projekt, brief)?;
+        let (_, github) = self.werkzeuge(projekt)?;
+        let anfrage = Self::github(&github, "GET", &format!("/pulls/{}", Self::feld(&eintrag, "pr")?), None)?;
+        let offen = matches!(anfrage.feld("state"), Some(JsonWert::Text(zustand)) if zustand == "open");
+        if !offen || !Entscheidung::gleich(anfrage.feld("head").and_then(|kopf| kopf.feld("sha")), eintrag.feld("sha")) {
+            return Err("Der Pull Request ist nicht mehr offen oder wurde geändert".into());
+        }
+        let ampel = Self::ampel(&github, &Self::feld(&eintrag, "sha")?)?;
+        if !ampel.fertig() {
+            return self.setzen(&projekt.kennung, &eintrag, vec![("meldung", Self::text("Die Tests auf GitHub laufen noch. Bitte in ein paar Minuten nochmal freigeben."))]);
+        }
+        if !ampel.rot().is_empty() {
+            return self.setzen(&projekt.kennung, &eintrag, vec![("meldung", Self::text("Die Tests auf GitHub sind rot. So wird nichts veröffentlicht. Bitte ablehnen."))]);
+        }
+        self.tagebuch(&format!("du hast {} freigegeben", Self::feld(&eintrag, "version")?), &projekt.kennung);
+        self.veroeffentlichen(projekt, &eintrag)
+    }
+
+    fn ablehnungen(eintrag: &JsonWert) -> Result<Vec<JsonWert>, String> {
+        match eintrag.feld("ablehnungen") {
+            Some(JsonWert::Liste(liste)) => Ok(liste.clone()),
+            Some(_) => Err("ablehnungen ist keine Liste".into()),
+            None => Err("'ablehnungen'".into()),
+        }
+    }
+
+    fn naechste_runde(eintrag: &JsonWert) -> Result<JsonWert, String> {
+        match eintrag.feld("runde") {
+            Some(JsonWert::Ganz(ziffern)) => {
+                Fassung::ganzzahl(ziffern).and_then(|runde| runde.checked_add(1)).map(|runde| JsonWert::Ganz(runde.to_string())).ok_or_else(|| format!("Runde {ziffern} ist zu groß"))
+            }
+            Some(_) => Err("runde ist keine ganze Zahl".into()),
+            None => Err("'runde'".into()),
+        }
+    }
+
+    fn grund(brief: &JsonWert) -> String {
+        Self::kuerzen(Self::wahr_oder(brief.feld("grund"), "").trim(), Self::GRUNDLAENGE)
+    }
+
+    fn ablehnung(&self, grund: &str) -> JsonWert {
+        Self::tafel(vec![("grund", Self::text(grund)), ("zeit", JsonWert::Komma((self.uhr)()))])
+    }
+
+    fn ablehnen(&self, projekt: &Projekt, brief: &JsonWert) -> Result<(), String> {
+        let eintrag = self.pruefen(projekt, brief)?;
+        let grund = Self::grund(brief);
+        let mut ablehnungen = Self::ablehnungen(&eintrag)?;
+        ablehnungen.push(self.ablehnung(&grund));
+        let grenze = match eintrag.feld("grenze") {
+            None => Self::GRENZE as f64,
+            Some(wert) => Projektliste::zahl(wert).ok_or_else(|| "grenze ist keine Zahl".to_string())?,
+        };
+        let zahl = ablehnungen.len();
+        if zahl as f64 >= grenze {
+            let meldung = format!("{zahl}-mal abgelehnt. Die KI braucht dich: Was genau soll anders sein?");
+            self.setzen(&projekt.kennung, &eintrag, vec![("status", Self::text("frage")), ("ablehnungen", JsonWert::Liste(ablehnungen)), ("meldung", Self::text(&meldung))])?;
+            Self::eilmeldung(&format!("Tower: KI braucht dich bei {}", projekt.titel()), &format!("{zahl}-mal abgelehnt. Sag ihr auf der Seite, wie es weitergeht."));
+        } else {
+            let runde = Self::naechste_runde(&eintrag)?;
+            self.setzen(
+                &projekt.kennung,
+                &eintrag,
+                vec![("status", Self::text("nacharbeit")), ("ablehnungen", JsonWert::Liste(ablehnungen)), ("runde", runde), ("meldung", Self::text("Opus arbeitet weiter."))],
+            )?;
+        }
+        self.tagebuch(&format!("du hast {} abgelehnt: {}", Self::feld(&eintrag, "version")?, if grund.is_empty() { "ohne Grund" } else { &grund }), &projekt.kennung);
+        Ok(())
+    }
+
+    fn nochmal(&self, projekt: &Projekt, brief: &JsonWert) -> Result<(), String> {
+        let eintrag = self.pruefen(projekt, brief)?;
+        let grund = Self::grund(brief);
+        let mut ablehnungen = Self::ablehnungen(&eintrag)?;
+        if !grund.is_empty() {
+            ablehnungen.push(self.ablehnung(&grund));
+        }
+        let grenze = i64::try_from(ablehnungen.len()).unwrap_or(i64::MAX).saturating_add(Self::GRENZE);
+        let runde = Self::naechste_runde(&eintrag)?;
+        self.setzen(
+            &projekt.kennung,
+            &eintrag,
+            vec![
+                ("status", Self::text("nacharbeit")),
+                ("ablehnungen", JsonWert::Liste(ablehnungen)),
+                ("runde", runde),
+                ("grenze", JsonWert::Ganz(grenze.to_string())),
+                ("meldung", Self::text("Opus arbeitet weiter.")),
+            ],
+        )?;
+        self.tagebuch(&format!("neuer Versuch für {}: {}", Self::feld(&eintrag, "version")?, if grund.is_empty() { "ohne Hinweis" } else { &grund }), &projekt.kennung);
+        Ok(())
+    }
+
+    fn verwerfen(&self, projekt: &Projekt, brief: &JsonWert) -> Result<(), String> {
+        let eintrag = self.pruefen(projekt, brief)?;
+        let (_, github) = self.werkzeuge(projekt)?;
+        Self::github(&github, "PATCH", &format!("/pulls/{}", Self::feld(&eintrag, "pr")?), Some(&Self::tafel(vec![("state", Self::text("closed"))])))?;
+        self.setzen(&projekt.kennung, &eintrag, vec![("status", Self::text("verworfen")), ("meldung", Self::text(""))])?;
+        self.tagebuch(&format!("du hast {} verworfen", Self::feld(&eintrag, "version")?), &projekt.kennung);
+        Ok(())
+    }
+
+    fn entscheiden(&self, art: &str, projekt: &Projekt, brief: &JsonWert) -> Result<(), String> {
+        match art {
+            "neu" | "nacharbeit" => self.vorschlagen(projekt, brief),
+            "freigeben" => self.freigeben(projekt, brief),
+            "ablehnen" => self.ablehnen(projekt, brief),
+            "nochmal" => self.nochmal(projekt, brief),
+            "verwerfen" => self.verwerfen(projekt, brief),
+            _ => Err(format!("{art} kennt die Rust-Freigabe nicht")),
+        }
+    }
+
+    fn bearbeiten(&self, brief: &Brief, eigene: &[&str], fremde: &[&str], liste: &Projektliste) -> String {
+        let daten = brief.inhalt.as_ref().ok().map(|paare| JsonWert::Tafel(paare.clone()));
+        let art = match daten.as_ref().and_then(|daten| daten.feld("art")) {
+            Some(JsonWert::Text(art)) => art.clone(),
+            _ => String::new(),
+        };
+        if fremde.contains(&art.as_str()) {
+            return format!("{art} braucht die KI oder Python, Brief bleibt für Python liegen");
+        }
+        let ergebnis = self.bearbeiten_mit(daten.as_ref(), &art, brief, eigene, liste);
+        match fs::remove_file(&brief.pfad) {
+            Err(fehler) if fehler.kind() != io::ErrorKind::NotFound => format!("{ergebnis}, Brief bleibt liegen: {fehler}"),
+            _ => ergebnis,
+        }
+    }
+
+    fn bearbeiten_mit(&self, daten: Option<&JsonWert>, art: &str, brief: &Brief, eigene: &[&str], liste: &Projektliste) -> String {
+        let kennung = daten.map(|daten| Projektliste::wort(daten.feld("projekt"))).unwrap_or_default();
+        let projekt = self.projekt(liste, &kennung);
+        let fehlt = Freigabebrief { repo: projekt.repo().is_some() }.broken();
+        let Some(daten) = daten.filter(|_| eigene.contains(&art) && fehlt.is_empty()) else {
+            let grund = if fehlt.is_empty() { "Art unbekannt".to_string() } else { fehlt.join(", ") };
+            return format!("Brief {} ungültig: {grund}", brief.name());
+        };
+        Self::log("entscheiden", &[("wo", &kennung), ("ergebnis", &format!("freigabe.{art} für {kennung}"))]);
+        let Err(fehler) = self.entscheiden(art, &projekt, daten) else { return format!("freigabe.{art} für {kennung} erledigt") };
+        let text = format!("{art} gescheitert: {fehler}");
+        self.tagebuch(&text, &kennung);
+        Self::eilmeldung(&format!("Tower: Problem bei {}", if kennung.is_empty() { "der Freigabe" } else { &kennung }), &text);
+        let eintrag = self.stand().projekt(&kennung);
+        if !kennung.is_empty()
+            && KiKasse::wahr(&eintrag)
+            && let Err(grund) = self.setzen(&kennung, &eintrag, vec![("meldung", Self::text(&Self::kuerzen(&fehler, Self::MELDUNG)))])
+        {
+            Self::log("stand", &[("wo", &kennung), ("ergebnis", &grund)]);
+        }
+        text
+    }
+
+    fn wiederaufnehmen(&self, liste: &Projektliste) {
+        for (kennung, _) in liste.projekte() {
+            let eintrag = self.stand().projekt(kennung);
+            let offen = [eintrag.feld("pr"), eintrag.feld("sha")].into_iter().all(|wert| wert.is_some_and(KiKasse::wahr));
+            if Stand::status(&eintrag) != Some("wartet") || !offen {
+                continue;
+            }
+            let projekt = self.projekt(liste, kennung);
+            self.tagebuch(&format!("{} {}: Warten auf die GitHub-Prüfung wieder aufgenommen", projekt.titel(), Projektliste::wort(eintrag.feld("version"))), kennung);
+            if let Err(fehler) = self.automatisch(&projekt) {
+                Self::log("wiederaufnehmen", &[("wo", kennung), ("ergebnis", &format!("Wiederaufnahme {kennung} gescheitert: {fehler}"))]);
+            }
+        }
+    }
+
+    fn alle(&self) -> i32 {
+        let beginn = Instant::now();
+        let sperrdatei = self.ort(Ort::AUFTRAG).join("freigabe.lock");
+        let sperre = match fs::File::create(&sperrdatei).and_then(|datei| datei.lock().map(|()| datei)) {
+            Ok(sperre) => sperre,
+            Err(fehler) => {
+                Self::log("alle", &[("wo", &sperrdatei.to_string_lossy()), ("dauer", &Self::dauer(beginn)), ("ergebnis", &format!("Sperre nicht möglich: {fehler}"))]);
+                return 1;
+            }
+        };
+        let liste = self.liste();
+        let mut zahl = 0_usize;
+        for (ordner, eigene, fremde) in Self::KAESTEN {
+            let kasten = self.ort(ordner);
+            let briefe = match Briefkasten::neu(&kasten).briefe() {
+                Ok(briefe) => briefe,
+                Err(fehler) => {
+                    Self::log("briefkasten", &[("wo", &kasten.to_string_lossy()), ("ergebnis", &format!("nicht lesbar: {fehler}"))]);
+                    continue;
+                }
+            };
+            for brief in &briefe {
+                let start = Instant::now();
+                let ergebnis = self.bearbeiten(brief, eigene, fremde, &liste);
+                Self::log("brief", &[("wo", &brief.pfad.to_string_lossy()), ("dauer", &Self::dauer(start)), ("ergebnis", &ergebnis)]);
+            }
+            zahl += briefe.len();
+        }
+        self.wiederaufnehmen(&liste);
+        drop(sperre);
+        Self::log("alle", &[("wo", &self.ort(Ort::AUFTRAG).to_string_lossy()), ("dauer", &Self::dauer(beginn)), ("ergebnis", &format!("{zahl} Briefe"))]);
+        0
+    }
+}
+
 #[derive(Clone)]
 struct Account {
     id: i64,
@@ -6442,7 +7365,7 @@ impl Input {
     }
 }
 
-parts!(Domain = 3: Account, Field, Resources);
+parts!(Domain = 3: Account, Field, Resources, Ampel);
 
 impl FromRequestParts<AppState> for Account {
     type Rejection = Problem;
@@ -7342,7 +8265,20 @@ impl VorschauBefehl {
     }
 }
 
-parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, StartpaketBefehl, VorschauBefehl);
+struct FreigabeBefehl;
+
+impl FreigabeBefehl {
+    const USAGE: &'static str = "Aufruf: werft freigabe";
+
+    fn run(args: &[String], _: &mut dyn io::Write) -> Result<i32, String> {
+        if !args.is_empty() {
+            return Err(Self::USAGE.into());
+        }
+        Ok(Freigabe::neu().alle())
+    }
+}
+
+parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, StartpaketBefehl, VorschauBefehl, FreigabeBefehl);
 
 struct Server;
 
@@ -7421,6 +8357,7 @@ impl Werft {
         ("werft.startpaket", StartpaketBefehl::run),
         ("werft.vorschau", VorschauBefehl::alle),
         ("werft.zeigen", VorschauBefehl::zeigen),
+        ("werft.freigabe", FreigabeBefehl::run),
     ];
     const SCHREIBWEISEN: &'static [(&'static str, &'static str)] = &[("tresor-bestand", "tresorbestand")];
 
@@ -12069,6 +13006,425 @@ mod tests {
                 assert!(Tower::neu().dienste.len() >= Tower::<Schaltpult>::DIENSTE.len(), "feste Liste plus Einstellungen");
                 assert_eq!(Console::neu("").wurzel, Path::new("/"));
                 fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+        }
+
+        mod freigabe {
+            use std::{
+                cell::RefCell,
+                collections::VecDeque,
+                fs,
+                path::{Path, PathBuf},
+                rc::Rc,
+                time::Duration,
+            };
+
+            use crate::{
+                Aenderung, Ampel, Antwort, Ausgabe, Befehl, Brief, Dice, Einstellungen, Entscheidung, Fassung, Fehlschlag, Foundation, Freigabe, FreigabeBefehl, Freigabebrief, Gesuch, JsonLeser,
+                JsonWert, Netzfehler, Ort, Part, Projektliste, Prozess, Stand, Tagebuch, Tier, Werft,
+            };
+
+            const LISTE: &str = r#"{"projekte": {"demo": {"titel": "Demo", "github": "beispiel/demo"}, "ohne": {"titel": "Ohne Repo"}}}"#;
+            const CARGO: &str = "[workspace]\nmembers = [\"crates/*\"]\n\n[package]\nname = \"demo\"\nversion = \"0.4.9\"\n\n[dependencies]\nkern = { path = \"crates/kern\", version = \"0.4.9\" }\nfremd = { version = \"0.4.9\" }\n";
+            const KERN: &str = "[package]\nname = \"kern\"\nversion = \"0.4.9\"\n\n[dependencies]\n";
+            const SPERRE: &str = "[[package]]\nname = \"demo\"\nversion = \"0.4.9\"\n\n[[package]]\nname = \"kern\"\nversion = \"0.4.9\"\n\n[[package]]\nname = \"fremd\"\nversion = \"0.4.9\"\n";
+            const CHRONIK: &str = "# Chronik\n\n## 0.4.9 (2026-12-01)\n\n- alt\n";
+            const PUNKTE: &str = "Kopf\n- Erster Punkt\n  - eingerückt\n- Zweiter Punkt mit Ümlaut\n";
+            const BERICHT: &str = "demo-20261209-101010";
+            const JETZT: f64 = 1_796_807_730.5;
+
+            type Aufrufe = Rc<RefCell<Vec<(Vec<String>, Option<String>)>>>;
+            type Antworten = Rc<RefCell<VecDeque<(&'static str, u16, String)>>>;
+
+            #[derive(Clone)]
+            struct Werkstatt {
+                aufrufe: Aufrufe,
+            }
+
+            impl Part for Werkstatt {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Werkstatt";
+            }
+
+            impl Foundation for Werkstatt {}
+
+            impl Prozess for Werkstatt {
+                fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+                    let teile: Vec<String> = befehl.argumente.iter().map(|teil| teil.to_string_lossy().into_owned()).collect();
+                    let token = befehl.umgebung.as_ref().and_then(|umgebung| umgebung.iter().find(|(name, _)| name == "CARGO_REGISTRY_TOKEN").map(|(_, wert)| wert.to_string_lossy().into_owned()));
+                    self.aufrufe.borrow_mut().push((teile.clone(), token));
+                    let hat = |wort: &str| teile.iter().any(|teil| teil == wort);
+                    if hat("clone") {
+                        let ziel = PathBuf::from(teile.last().expect("Ziel"));
+                        fs::create_dir_all(ziel.join(".git")).expect("Ordner");
+                        fs::create_dir_all(ziel.join("crates/kern")).expect("Ordner");
+                        for (datei, text) in [("Cargo.toml", CARGO), ("crates/kern/Cargo.toml", KERN), ("Cargo.lock", SPERRE), ("CHANGELOG.md", CHRONIK)] {
+                            fs::write(ziel.join(datei), text).expect("Datei");
+                        }
+                    }
+                    if hat("archive") {
+                        let ziel = teile.iter().skip_while(|teil| *teil != "-o").nth(1).expect("Ziel");
+                        fs::write(ziel, b"tar").expect("Archiv");
+                    }
+                    let aus = if hat("rev-parse") {
+                        "abc1234\n"
+                    } else if hat("--name-only") {
+                        "src/lib.rs\n"
+                    } else if hat("--list") {
+                        "Cargo.toml\n.cargo_vcs_info.json\nsrc/lib.rs\n"
+                    } else {
+                        ""
+                    };
+                    Ok(Ausgabe { code: 0, aus: aus.into(), fehler: String::new() })
+                }
+            }
+
+            #[derive(Clone)]
+            struct Postamt {
+                antworten: Antworten,
+                gesuche: Rc<RefCell<Vec<Gesuch>>>,
+            }
+
+            impl Part for Postamt {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Postamt";
+            }
+
+            impl Foundation for Postamt {}
+
+            impl crate::Anfrage for Postamt {
+                fn senden(&self, gesuch: &Gesuch) -> Result<Antwort, Netzfehler> {
+                    self.gesuche.borrow_mut().push(gesuch.clone());
+                    let mut antworten = self.antworten.borrow_mut();
+                    match antworten.front() {
+                        Some((schluessel, _, _)) if gesuch.wo().contains(schluessel) => {
+                            let (_, code, inhalt) = antworten.pop_front().expect("Antwort");
+                            Ok(Antwort { code, inhalt: inhalt.into_bytes() })
+                        }
+                        _ => Err(Netzfehler::Verbindung { wo: gesuch.wo(), grund: "keine Antwort vorbereitet".into() }),
+                    }
+                }
+            }
+
+            impl Postamt {
+                fn bereit(&self, antworten: &[(&'static str, u16, &str)]) {
+                    self.antworten.borrow_mut().extend(antworten.iter().map(|(schluessel, code, inhalt)| (*schluessel, *code, (*inhalt).to_string())));
+                }
+
+                fn gesendet(&self) -> Vec<(String, String)> {
+                    self.gesuche.borrow_mut().drain(..).map(|gesuch| (gesuch.wo(), String::from_utf8_lossy(gesuch.inhalt.as_deref().unwrap_or_default()).into_owned())).collect()
+                }
+            }
+
+            fn werft(name: &str) -> (PathBuf, Freigabe<Werkstatt, Postamt>) {
+                let wurzel = crate::tests::ordner(&format!("freigabe-{name}"));
+                for ordner in [
+                    "srv/seite",
+                    "srv/auftrag/vorschlag",
+                    "srv/auftrag/entscheidung",
+                    "srv/auftrag/wunsch",
+                    "srv/auftrag/vorschau",
+                    "srv/auftrag/aktualisierung",
+                    "srv/auftrag/pakete",
+                    "srv/freigabe/arbeit",
+                ] {
+                    fs::create_dir_all(wurzel.join(ordner)).expect("Ordner");
+                }
+                let bericht = wurzel.join("srv/pruef/berichte").join(BERICHT);
+                fs::create_dir_all(&bericht).expect("Bericht");
+                fs::write(bericht.join("reparatur.patch"), "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n").expect("Patch");
+                fs::write(bericht.join("bericht.md"), b"Bericht\r\nmit \xff").expect("Bericht");
+                fs::write(bericht.join("chronik.md"), PUNKTE).expect("Chronik");
+                let tresor = wurzel.join("srv/freigabe/.config/freigabe");
+                fs::create_dir_all(tresor.join("demo")).expect("Tresor");
+                fs::write(tresor.join("github-token"), "ghp_allgemeinxxxxxxxxxxxxxxxx\n").expect("Token");
+                fs::write(tresor.join("demo/crates-token"), " cio_projektxxxxxxxxxxxxxx \n").expect("Token");
+                fs::write(wurzel.join("srv/seite/projekte.json"), LISTE).expect("Liste");
+                let mut einstellungen = Einstellungen::standard();
+                einstellungen.mischen(vec![("autor".into(), JsonWert::Text("Ada Muster".into())), ("mail".into(), JsonWert::Text("ada@example.org".into()))]);
+                let tagebuch = Tagebuch { ziel: Some(wurzel.join("tagebuch.jsonl")), quellen: vec![wurzel.join("tagebuch.jsonl")] };
+                let werkstatt = Werkstatt { aufrufe: Rc::new(RefCell::new(Vec::new())) };
+                let postamt = Postamt { antworten: Rc::new(RefCell::new(VecDeque::new())), gesuche: Rc::new(RefCell::new(Vec::new())) };
+                let mut freigabe = Freigabe::mit(wurzel.clone(), &einstellungen, Some(tagebuch), werkstatt, postamt);
+                freigabe.uhr = || JETZT;
+                freigabe.warten = Duration::from_millis(200);
+                freigabe.ohne_tests = Duration::from_millis(50);
+                freigabe.takt = Duration::from_millis(5);
+                (wurzel, freigabe)
+            }
+
+            fn tafel(text: &str) -> JsonWert {
+                JsonLeser::lesen(text.as_bytes()).expect("JSON")
+            }
+
+            fn briefe(wurzel: &Path, ordner: &str) -> Vec<String> {
+                let mut namen: Vec<PathBuf> = fs::read_dir(wurzel.join(ordner)).expect("Ordner").map(|eintrag| eintrag.expect("Eintrag").path()).collect();
+                namen.sort();
+                namen.iter().map(|pfad| fs::read_to_string(pfad).expect("Brief")).collect()
+            }
+
+            fn aufrufe(freigabe: &Freigabe<Werkstatt, Postamt>) -> Vec<(Vec<String>, Option<String>)> {
+                freigabe.prozess.aufrufe.borrow_mut().drain(..).collect()
+            }
+
+            fn stand(wurzel: &Path) -> JsonWert {
+                Stand::oeffnen(&wurzel.join("srv/auftrag/stand.json")).projekt("demo")
+            }
+
+            fn status(wurzel: &Path) -> String {
+                Projektliste::wort(stand(wurzel).feld("status"))
+            }
+
+            fn vorschlag() -> JsonWert {
+                tafel(&format!(r#"{{"art": "neu", "projekt": "demo", "bericht": "{BERICHT}", "titel": "  Reparatur \"Ä\". ", "auftrag": "a-1"}}"#))
+            }
+
+            fn demo(freigabe: &Freigabe<Werkstatt, Postamt>) -> crate::Projekt {
+                freigabe.projekt(&freigabe.liste(), "demo")
+            }
+
+            #[test]
+            fn versionsleser_mit_eigenschaften() {
+                assert_eq!(Fassung::lesen("[package]\nversion = \"1.2.3\"\nversion = \"9\""), Some("1.2.3".into()));
+                assert_eq!(Fassung::lesen("  version = \"1\"\nversion = \"\"\n"), None);
+                assert_eq!(Fassung::lesen("version = \"a\nb\""), Some("a\nb".into()), "wie Python: [^\"]+ läuft über Zeilen");
+                assert_eq!(Fassung::naechste("0.4.9"), Ok("0.4.10".into()));
+                assert_eq!(Fassung::naechste(" 7 "), Ok("8".into()));
+                assert_eq!(Fassung::naechste("1.0_0"), Ok("1.1".into()));
+                assert_eq!(Fassung::naechste("1.-1"), Ok("1.0".into()));
+                assert!(Fassung::naechste("1.x").is_err() && Fassung::naechste("").is_err() && Fassung::naechste("1.").is_err());
+                assert!(Fassung::naechste(&format!("1.{}", i128::MAX)).is_err(), "Überlauf wird gemeldet, nicht verschluckt");
+                let mut dice = Dice::new(0x5EED_F001);
+                let zeichen = ['v', 'e', 'r', 's', 'i', 'o', 'n', ' ', '=', '"', '\n', '.', '1', '9', '_', '-', 'Ä', '\r'];
+                for _ in 0..Dice::rounds(3_000) {
+                    let text: String = (0..dice.bis(60)).map(|_| zeichen[dice.bis(zeichen.len() as u64) as usize]).collect();
+                    let gelesen = Fassung::lesen(&text);
+                    let erwartet = std::iter::once(0).chain(text.match_indices('\n').map(|(stelle, _)| stelle + 1)).find_map(|anfang| {
+                        let rest = text[anfang..].strip_prefix("version = \"")?;
+                        let ende = rest.find('"')?;
+                        (ende > 0).then(|| rest[..ende].to_string())
+                    });
+                    assert_eq!(gelesen, erwartet, "{text:?}");
+                    let _ = Fassung::naechste(&text);
+                    let (a, b, c) = (dice.bis(1_000), dice.bis(1_000), dice.bis(u64::MAX));
+                    let version = format!("{a}.{b}.{c}");
+                    assert_eq!(Fassung::lesen(&format!("[package]\n{}version = \"{version}\"\n", if dice.bis(2) == 0 { "name = \"x\"\n" } else { "" })), Some(version.clone()));
+                    assert_eq!(Fassung::naechste(&version), Ok(format!("{a}.{b}.{}", u128::from(c) + 1)));
+                }
+            }
+
+            #[test]
+            fn diffleser_mit_eigenschaften() {
+                assert!(Aenderung::verboten("diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"));
+                assert!(Aenderung::verboten("x\n+++ b/.github/x"));
+                assert!(Aenderung::verboten("x\n--- a/.github/x"));
+                assert!(!Aenderung::verboten(" diff --git a/.github/x\n+ +++ b/.github/\ndiff --git a/src/.github b/src/.github\n"), "Gegenprobe");
+                let teile = ["diff --git a/.github/", "+++ b/.github/", "--- a/.github/", "diff --git a/src/", "+++ b/src", " ", "\n", "x", "\r", "Ä"];
+                let mut dice = Dice::new(0x5EED_F002);
+                for _ in 0..Dice::rounds(3_000) {
+                    let text: String = (0..dice.bis(12)).map(|_| teile[dice.bis(teile.len() as u64) as usize]).collect();
+                    let erwartet = text.split('\n').any(|zeile| Aenderung::VERBOTEN.iter().any(|kopf| zeile.starts_with(kopf)));
+                    assert_eq!(Aenderung::verboten(&text), erwartet, "{text:?}");
+                }
+            }
+
+            #[test]
+            fn ampel_liest_checks_wie_python() {
+                let ampel = |text: &str| Ampel::lesen(&tafel(text));
+                let rot = ampel(
+                    r#"{"check_runs": [{"name": "a", "status": "completed", "conclusion": "failure"}, {"name": "b", "status": "completed", "conclusion": "success"}, {"name": "c", "status": "completed", "conclusion": "startup_failure"}, {"name": "d", "status": "completed", "conclusion": null}]}"#,
+                )
+                .expect("Ampel");
+                assert!(rot.fertig());
+                assert_eq!(rot.rot(), vec!["a", "c"]);
+                let laeuft = ampel(r#"{"check_runs": [{"name": "a", "status": "in_progress", "conclusion": null}]}"#).expect("Ampel");
+                assert!(!laeuft.fertig() && laeuft.rot().is_empty() && !laeuft.leer());
+                let leer = ampel(r#"{"check_runs": []}"#).expect("Ampel");
+                assert!(leer.leer() && !leer.fertig());
+                assert_eq!(ampel("{}").err(), Some("'check_runs'".into()));
+                assert_eq!(ampel(r#"{"check_runs": [{"name": "a", "status": "completed"}]}"#).err(), Some("'conclusion'".into()));
+                assert!(ampel(r#"{"check_runs": [5]}"#).is_err());
+                for rot in Ampel::ROT {
+                    let text = format!(r#"{{"check_runs": [{{"name": "x", "status": "completed", "conclusion": "{rot}"}}]}}"#);
+                    assert_eq!(ampel(&text).expect("Ampel").rot(), vec!["x"]);
+                }
+                let mut dice = Dice::new(0x5EED_F003);
+                let werte = ["\"completed\"", "\"queued\"", "null", "5", "\"failure\"", "\"success\"", "\"timed_out\"", "[]"];
+                for _ in 0..Dice::rounds(1_000) {
+                    let laeufe: Vec<String> = (0..dice.bis(5))
+                        .map(|_| format!(r#"{{"name": {}, "status": {}, "conclusion": {}}}"#, werte[dice.bis(8) as usize], werte[dice.bis(8) as usize], werte[dice.bis(8) as usize]))
+                        .collect();
+                    let gelesen = ampel(&format!(r#"{{"check_runs": [{}]}}"#, laeufe.join(", "))).expect("immer lesbar");
+                    assert!(gelesen.rot().len() <= laeufe.len());
+                }
+            }
+
+            #[test]
+            fn regeln_mit_gegenprobe() {
+                let eintrag = tafel(r#"{"status": "wartet", "sha": "abc"}"#);
+                assert!(Entscheidung::aus(&tafel(r#"{"art": "freigeben", "sha": "abc"}"#), &eintrag).broken().is_empty(), "Gegenprobe");
+                assert_eq!(Entscheidung::aus(&tafel(r#"{"art": "gruenden", "sha": "abc"}"#), &eintrag).broken().len(), 2);
+                assert_eq!(Entscheidung::aus(&tafel(r#"{"art": "freigeben", "sha": "alt"}"#), &eintrag).broken(), vec!["Der Vorschlag hat sich inzwischen geändert. Bitte die Seite neu laden"]);
+                assert_eq!(Entscheidung::aus(&tafel(r#"{"art": "nochmal", "sha": "abc"}"#), &eintrag).broken().len(), 1);
+                assert!(Entscheidung::aus(&tafel(r#"{"art": "verwerfen"}"#), &tafel(r#"{"status": "frage"}"#)).broken().is_empty(), "fehlt beides, gleich wie in Python");
+                assert!(Freigabebrief { repo: true }.broken().is_empty());
+                assert_eq!(Freigabebrief { repo: false }.broken(), vec!["Projekt hat ein GitHub-Repository"]);
+            }
+
+            #[test]
+            fn texte_byte_fuer_byte_wie_python() {
+                let (wurzel, freigabe) = werft("texte");
+                let projekt = demo(&freigabe);
+                assert_eq!(Freigabe::<Werkstatt, Postamt>::beschreibung(&projekt, "tower/0.4.10", "Bericht\nmit `Code` und Ä"), include_str!("../tests/beispiele/freigabe/beschreibung.md"));
+                assert_eq!(Freigabe::<Werkstatt, Postamt>::etikett("1.0.0", false), "(nur GitHub)");
+                assert_eq!(Freigabe::<Werkstatt, Postamt>::titel(None), "Reparatur der Prüfstrecke");
+                assert_eq!(Freigabe::<Werkstatt, Postamt>::titel(Some(&JsonWert::Text(format!(" {}... ", "ä".repeat(200))))).chars().count(), 120);
+                let eintrag = tafel(r#"{"version": "0.4.10", "paket": false, "auftrag": "a-2"}"#);
+                freigabe.zurueckmelden(&projekt, &eintrag, true, "").expect("Brief");
+                assert_eq!(briefe(&wurzel, "srv/auftrag/wunsch"), vec![include_str!("../tests/beispiele/freigabe/wunsch-nur-github.json")]);
+                assert_eq!(freigabe.schluessel(&projekt, "crates-token"), Ok("cio_projektxxxxxxxxxxxxxx".into()));
+                assert_eq!(freigabe.schluessel(&projekt, "github-token"), Ok("ghp_allgemeinxxxxxxxxxxxxxxxx".into()), "allgemeiner Schlüssel, wenn das Projekt keinen hat");
+                fs::remove_file(wurzel.join("srv/freigabe/.config/freigabe/github-token")).expect("weg");
+                assert_eq!(freigabe.schluessel(&projekt, "github-token"), Err("Im Tresor fehlt der GitHub-Token für Demo und für alle Projekte".into()));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn vorschlag_rot_und_veroeffentlichung_wie_python() {
+                let (wurzel, freigabe) = werft("kreis");
+                let projekt = demo(&freigabe);
+                freigabe.anfrage.bereit(&[("/pulls", 201, r#"{"number": 17, "html_url": "https://github.com/beispiel/demo/pull/17"}"#)]);
+                let fehler = freigabe.vorschlagen(&projekt, &vorschlag()).expect_err("Checks nicht erreichbar");
+                assert!(fehler.contains("check-runs"), "{fehler}");
+                assert_eq!(fs::read_to_string(wurzel.join("srv/auftrag/stand.json")).expect("Stand"), include_str!("../tests/beispiele/freigabe/stand.json"));
+                let arbeit = wurzel.join("srv/freigabe/arbeit/demo");
+                for (datei, erwartet) in [
+                    ("Cargo.toml", include_str!("../tests/beispiele/freigabe/cargo-nachher.toml")),
+                    ("crates/kern/Cargo.toml", include_str!("../tests/beispiele/freigabe/kern-nachher.toml")),
+                    ("Cargo.lock", include_str!("../tests/beispiele/freigabe/cargo-nachher.lock")),
+                    ("CHANGELOG.md", include_str!("../tests/beispiele/freigabe/chronik-nachher.md")),
+                ] {
+                    assert_eq!(fs::read_to_string(arbeit.join(datei)).expect("Datei"), erwartet, "{datei}");
+                }
+                let gesendet = freigabe.anfrage.gesendet();
+                assert_eq!(gesendet[0].0, "POST https://api.github.com/repos/beispiel/demo/pulls");
+                let anfrage = tafel(&gesendet[0].1);
+                assert_eq!(Projektliste::wort(anfrage.feld("title")), "Demo 0.4.10: Reparatur \"Ä\"");
+                assert_eq!(Projektliste::wort(anfrage.feld("head")), "tower/0.4.10");
+                assert!(Projektliste::wort(anfrage.feld("body")).contains("Bericht\nmit \u{fffd}"));
+                let befehle: Vec<String> = aufrufe(&freigabe).into_iter().map(|(teile, _)| teile.join(" ")).collect();
+                assert!(
+                    befehle.iter().any(|befehl| befehl.ends_with("commit --quiet -m Demo 0.4.10: Reparatur \"Ä\"") && befehl.contains("-c user.name=Ada Muster -c user.email=ada@example.org")),
+                    "{befehle:?}"
+                );
+                assert!(befehle.iter().any(|befehl| befehl.ends_with("push --quiet --force origin HEAD:refs/heads/tower/0.4.10")));
+                assert!(befehle.iter().any(|befehl| befehl.ends_with("apply --index --3way --whitespace=nowarn")));
+                freigabe.anfrage.bereit(&[
+                    ("check-runs", 200, r#"{"check_runs": [{"name": "clippy", "status": "completed", "conclusion": "failure"}, {"name": "test", "status": "completed", "conclusion": "timed_out"}, {"name": "fmt", "status": "completed", "conclusion": "success"}]}"#),
+                    ("PATCH", 200, "{}"),
+                ]);
+                freigabe.automatisch(&projekt).expect("rot verworfen");
+                assert_eq!(briefe(&wurzel, "srv/auftrag/wunsch"), vec![include_str!("../tests/beispiele/freigabe/wunsch.json")]);
+                assert_eq!(status(&wurzel), "verworfen");
+                let gesendet = freigabe.anfrage.gesendet();
+                assert!(!gesendet[0].0.is_empty() && gesendet[1] == ("PATCH https://api.github.com/repos/beispiel/demo/pulls/17".into(), r#"{"state": "closed"}"#.into()));
+                fs::write(wurzel.join("srv/auftrag/stand.json"), include_str!("../tests/beispiele/freigabe/stand.json")).expect("Stand");
+                fs::write(wurzel.join("srv/auftrag/tresor.json"), r#"{"demo:crates-token": {"zeit": 1.0, "ok": null, "pruefung": "ungeprüft", "hinweis": "x"}}"#).expect("Tresor");
+                for datei in fs::read_dir(wurzel.join("srv/auftrag/wunsch")).expect("Ordner") {
+                    fs::remove_file(datei.expect("Datei").path()).expect("weg");
+                }
+                freigabe.anfrage.bereit(&[
+                    ("check-runs", 200, r#"{"check_runs": [{"name": "test", "status": "in_progress", "conclusion": null}]}"#),
+                    ("check-runs", 200, r#"{"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}"#),
+                    ("merge", 200, r#"{"sha": "def5678", "merged": true}"#),
+                    ("releases", 422, r#"{"message": "already_exists"}"#),
+                ]);
+                freigabe.automatisch(&projekt).expect("veröffentlicht");
+                assert_eq!(status(&wurzel), "veröffentlicht");
+                let gesendet = freigabe.anfrage.gesendet();
+                assert_eq!(tafel(&gesendet[2].1).feld("commit_title").map(|titel| Projektliste::wort(Some(titel))), Some("Demo 0.4.10: Reparatur \"Ä\" (#17)".into()));
+                assert!(gesendet[3].1.contains("\"tag_name\": \"v0.4.10\""), "{:?}", gesendet[3]);
+                let befehle = aufrufe(&freigabe);
+                let veroeffentlicht = befehle.iter().find(|(teile, _)| teile.iter().any(|teil| teil == "publish")).expect("cargo publish");
+                assert_eq!(veroeffentlicht.1.as_deref(), Some("cio_projektxxxxxxxxxxxxxx"));
+                assert!(befehle.iter().any(|(teile, _)| teile.ends_with(&["checkout".into(), "--quiet".into(), "--detach".into(), "def5678".into()])));
+                assert_eq!(briefe(&wurzel, "srv/auftrag/vorschau"), vec![r#"{"projekt": "demo", "sha": "def5678"}"#]);
+                assert_eq!(briefe(&wurzel, "srv/auftrag/wunsch"), vec![r#"{"art": "ergebnis", "projekt": "demo", "auftrag": "a-1", "ok": true, "version": "0.4.10", "grund": ""}"#]);
+                let tresor = tafel(&fs::read_to_string(wurzel.join("srv/auftrag/tresor.json")).expect("Tresor"));
+                let vermerk = tresor.feld("demo:crates-token").expect("Vermerk");
+                assert!(matches!(vermerk.feld("ok"), Some(JsonWert::Wahrheit(true))));
+                assert_eq!(Projektliste::wort(vermerk.feld("pruefung")), "von crates.io angenommen (0.4.10 veröffentlicht)");
+                let tagebuch = fs::read_to_string(wurzel.join("tagebuch.jsonl")).expect("Tagebuch");
+                assert!(tagebuch.contains("GitHub-Release nicht angelegt: GitHub POST /repos/beispiel/demo/releases: 422"), "{tagebuch}");
+                assert!(!tagebuch.contains("cio_projekt") && !tagebuch.contains("ghp_allgemein"), "nie Schlüssel");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn sperre_gegen_github_ordner_mit_gegenprobe() {
+                let (wurzel, freigabe) = werft("github");
+                let projekt = demo(&freigabe);
+                fs::write(wurzel.join("srv/pruef/berichte").join(BERICHT).join("reparatur.patch"), "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n").expect("Patch");
+                assert_eq!(freigabe.vorschlagen(&projekt, &vorschlag()), Err("die Änderung berührt .github, das darf der Tower nicht".into()));
+                assert!(aufrufe(&freigabe).is_empty(), "nichts geholt, nichts gepusht");
+                let kaputt = tafel(r#"{"art": "neu", "projekt": "demo", "bericht": "../x"}"#);
+                assert_eq!(freigabe.vorschlagen(&projekt, &kaputt), Err("Reparatur des Berichts fehlt".into()));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn entscheidungen_aus_dem_briefkasten() {
+                let (wurzel, freigabe) = werft("entscheidungen");
+                fs::write(wurzel.join("srv/auftrag/stand.json"), include_str!("../tests/beispiele/freigabe/stand.json")).expect("Stand");
+                let kasten = crate::Briefkasten::neu(wurzel.join("srv/auftrag/entscheidung"));
+                for brief in [
+                    r#"{"art": "gruenden", "projekt": "demo"}"#,
+                    r#"{"art": "ablehnen", "projekt": "demo", "sha": "alt", "grund": "x"}"#,
+                    r#"{"art": "ablehnen", "projekt": "demo", "sha": "abc1234", "grund": "  zu laut  "}"#,
+                    r#"{"art": "freigeben", "projekt": "ohne", "sha": "abc1234"}"#,
+                ] {
+                    kasten.einwerfen(&tafel(brief)).expect("Brief");
+                }
+                fs::write(wurzel.join("srv/auftrag/entscheidung/kaputt.json"), "{").expect("Brief");
+                assert_eq!(freigabe.alle(), 0);
+                let rest: Vec<Brief> = kasten.briefe().expect("Briefe");
+                assert_eq!(rest.len(), 1, "nur der Gründungsbrief bleibt für Python liegen");
+                assert!(rest[0].zeile().contains("gruenden"));
+                let eintrag = stand(&wurzel);
+                assert_eq!(status(&wurzel), "nacharbeit");
+                assert_eq!(Projektliste::wort(eintrag.feld("runde")), "1");
+                assert_eq!(crate::JsonSchreiber::ZEILE.text(eintrag.feld("ablehnungen").expect("Liste")), r#"[{"grund": "zu laut", "zeit": 1796807730.5}]"#);
+                let tagebuch = fs::read_to_string(wurzel.join("tagebuch.jsonl")).expect("Tagebuch");
+                assert!(tagebuch.contains("ablehnen gescheitert: Der Vorschlag hat sich inzwischen geändert. Bitte die Seite neu laden"), "{tagebuch}");
+                assert!(tagebuch.contains("du hast 0.4.10 abgelehnt: zu laut"));
+                let mut frage = eintrag.clone();
+                frage.setzen("status", JsonWert::Text("frage".into()));
+                Stand::oeffnen(&wurzel.join("srv/auftrag/stand.json")).setzen("demo", frage, JETZT).expect("Stand");
+                kasten.einwerfen(&tafel(r#"{"art": "nochmal", "projekt": "demo", "sha": "abc1234"}"#)).expect("Brief");
+                assert_eq!(freigabe.alle(), 0);
+                let eintrag = stand(&wurzel);
+                assert_eq!((status(&wurzel), Projektliste::wort(eintrag.feld("runde")), Projektliste::wort(eintrag.feld("grenze"))), ("nacharbeit".into(), "2".into(), "4".into()));
+                let mut wartet = eintrag.clone();
+                wartet.setzen("status", JsonWert::Text("wartet".into()));
+                wartet.setzen("grenze", JsonWert::Ganz("2".into()));
+                Stand::oeffnen(&wurzel.join("srv/auftrag/stand.json")).setzen("demo", wartet, JETZT).expect("Stand");
+                kasten.einwerfen(&tafel(r#"{"art": "ablehnen", "projekt": "demo", "sha": "abc1234"}"#)).expect("Brief");
+                freigabe.anfrage.bereit(&[("/pulls/17", 200, "{}")]);
+                assert_eq!(freigabe.alle(), 0);
+                assert_eq!(status(&wurzel), "frage", "nach der Grenze fragt die KI, statt weiterzumachen");
+                kasten.einwerfen(&tafel(r#"{"art": "verwerfen", "projekt": "demo", "sha": "abc1234"}"#)).expect("Brief");
+                assert_eq!(freigabe.alle(), 0);
+                assert_eq!(status(&wurzel), "verworfen");
+                assert_eq!(freigabe.anfrage.gesendet().last().map(|(wo, _)| wo.clone()), Some("PATCH https://api.github.com/repos/beispiel/demo/pulls/17".into()));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn werft_kennt_freigabe() {
+                assert!(Werft.broken().is_empty());
+                assert!(Werft::suchen("freigabe").is_some());
+                assert_eq!(Werft::ausfuehren(&["freigabe".into(), "x".into()], &mut Vec::new()).expect("Befehl"), Err(FreigabeBefehl::USAGE.to_string()));
+                assert_eq!(Ort::STAND, "/srv/auftrag/stand.json");
             }
         }
 

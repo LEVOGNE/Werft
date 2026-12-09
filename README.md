@@ -80,6 +80,14 @@ werft zeigen <Projekt>         # startet die Vorschau eines Projekts (ruft die s
 
 `werft vorschau` schreibt zuerst die Einheit `/etc/systemd/system/werft-vorschau@.service` (nur bei Änderung, mit allen Schutzzeilen und den gesperrten Ordnern aus `gesperrt` der Einstellungen). Danach liest es jeden Brief und löscht ihn; je Projekt zählt nur der neueste. Ein Brief mit `"art": "entfernen"` hält die Vorschau an und räumt Code, Daten und Stand weg. Sonst holt die Werft das Projekt von GitHub, baut es als Benutzer `vorschau` mit Zeitgrenze, startet es auf einem Port von 9001 bis 9020 und wartet bis zu 90 Sekunden auf eine Antwort. Antwortet die neue Fassung nicht, läuft die alte weiter. Der Stand steht in `/srv/vorschau/werft/stand.json` (Recht 0644), genau wie bei der Python-Werft. `werft zeigen` gibt 2 zurück, wenn für das Projekt keine Vorschau eingerichtet ist.
 
+Die Freigabe ohne KI bedient man wie bei der Python-Werft (als Benutzer `freigabe`):
+
+```sh
+werft freigabe                 # Briefe aus /srv/auftrag/vorschlag und /srv/auftrag/entscheidung abarbeiten
+```
+
+`werft freigabe` arbeitet unter der Sperre `/srv/auftrag/freigabe.lock`. Vorschläge (`neu`, `nacharbeit`) werden eingespielt: Eine Änderung unter `.github` wird abgelehnt, bei geändertem Paketinhalt steigt die Version in `Cargo.toml`, `Cargo.lock` und den Abhängigkeiten, `CHANGELOG.md` bekommt einen Eintrag, und der Pull Request entsteht mit Autor und Mail aus den Einstellungen. Danach wartet die Werft auf die GitHub-Checks: Sind sie grün, wird zusammengeführt, auf crates.io veröffentlicht (Schlüssel aus dem Tresor) und ein Release angelegt; sind sie rot, wird der Pull Request geschlossen. Entscheidungen (`freigeben`, `ablehnen`, `nochmal`, `verwerfen`) ändern den Stand in `/srv/auftrag/stand.json` (Recht 0644). Briefe, die die KI oder Python brauchen (`gruenden`, `entfernen`, `frage`), bleiben für Python liegen. Eilmeldungen stehen vorerst nur im Protokoll.
+
 ## Für alle
 
 Eine neue Alternative, um KI-Projekte in Hülle und Fülle zu erstellen.
