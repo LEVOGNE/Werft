@@ -1,0 +1,45 @@
+{
+ "_:anthropic-key": {
+  "zeit": 1796807730.25,
+  "ok": true,
+  "pruefung": "funktioniert",
+  "hinweis": "sk-ant-api03-Werft01|defXYZ"
+ },
+ "_:github-token": {
+  "zeit": 1796807730.25,
+  "ok": true,
+  "pruefung": "funktioniert für werft-bot",
+  "hinweis": "",
+  "konto": "werft-bot"
+ },
+ "beispiel:crates-token": {
+  "zeit": 1796807730.25,
+  "ok": null,
+  "pruefung": "liegt drin, crates.io prüft ihn erst beim Veröffentlichen",
+  "hinweis": ""
+ },
+ "alt-projekt:github-token": {
+  "zeit": 1796800003.25,
+  "ok": true,
+  "pruefung": "funktioniert, darf schreiben",
+  "hinweis": ""
+ },
+ "beispiel:github-token": {
+  "zeit": 1796807730.25,
+  "ok": false,
+  "pruefung": "angemeldet, darf aber nicht in Besitzer/beispiel schreiben: im Token das Repo freigeben und Contents auf Read and write stellen",
+  "hinweis": ""
+ },
+ "_:admin-key": {
+  "zeit": 1796807730.25,
+  "ok": false,
+  "pruefung": "Console lehnt ab (Code 401)",
+  "hinweis": ""
+ },
+ "_:crates-token": {
+  "zeit": 1796807730.25,
+  "ok": false,
+  "pruefung": "kein Schlüssel gespeichert",
+  "hinweis": ""
+ }
+}

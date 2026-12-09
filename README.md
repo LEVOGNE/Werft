@@ -54,6 +54,15 @@ werft standard
 
 Sie wählt die Schritte nach der Projektsprache (Rust: Format, Clippy, Tests; Python: Syntax, Tests), dazu `node --check` für JavaScript und den Wächter `tests/ordnung.test.mjs`, falls vorhanden; jeden Befehl mit einer Stunde Zeitgrenze. Je Schritt erscheint „grün“ oder „rot“ mit Verweis auf das Log und den letzten 40 Zeilen. Logs liegen unter `target/strecke/logs/`, der Stand in `target/strecke/status.json`, genau wie bei der Python-Werft. Der Rückgabewert ist 0 bei grün, 1 bei rot und 2, wenn die Werft für die Sprache keine Prüfung kennt.
 
+Den Tresor bedient man wie bei der Python-Werft (als root, weil die Schlüssel ihren Benutzern übergeben werden):
+
+```sh
+werft tresor                   # Briefe aus /srv/auftrag/schluessel einlagern
+werft tresor-bestand           # jeden gespeicherten Schlüssel neu prüfen
+```
+
+`werft tresor` liest jeden Brief, legt den Schlüssel ab (Ordner 0700, Datei 0600, Besitzer `freigabe`, `pruef` oder `seite`), prüft ihn bei GitHub oder Anthropic und vermerkt das Ergebnis in `/srv/auftrag/tresor.json` (Recht 0644). Briefe mit `"art": "entfernen"` räumen die Schlüssel eines abgemeldeten Projekts weg, Briefe mit `"nachpruefen": true` prüfen einen gespeicherten Schlüssel erneut. Jeder Brief wird danach gelöscht, auch ein abgelehnter. Schlüssel erscheinen nie im Protokoll.
+
 ## Für alle
 
 Eine neue Alternative, um KI-Projekte in Hülle und Fülle zu erstellen.

@@ -1014,7 +1014,6 @@ impl JsonWert {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn setzen(&mut self, name: &str, wert: JsonWert) {
         let Self::Tafel(paare) = self else { return };
         match paare.iter_mut().find(|(vorhanden, _)| vorhanden == name) {
@@ -2660,7 +2659,58 @@ impl<A: Anfrage> GitHub<A> {
     }
 }
 
-parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https);
+struct Benutzerdatenbank {
+    passwd: PathBuf,
+    group: PathBuf,
+}
+
+impl Benutzerdatenbank {
+    const PASSWD: &'static str = "etc/passwd";
+    const GROUP: &'static str = "etc/group";
+
+    fn unter(wurzel: &Path) -> Self {
+        Self { passwd: wurzel.join(Self::PASSWD), group: wurzel.join(Self::GROUP) }
+    }
+
+    fn besitzer(&self, benutzer: &str) -> io::Result<(u32, u32)> {
+        let fehlt = |was: &str| io::Error::new(io::ErrorKind::NotFound, format!("{was} fehlt in der Benutzerdatenbank: {benutzer}"));
+        let kennung = Self::suchen(&fs::read(&self.passwd)?, benutzer).ok_or_else(|| fehlt("Benutzer"))?;
+        let gruppe = Self::suchen(&fs::read(&self.group)?, benutzer).ok_or_else(|| fehlt("Gruppe"))?;
+        Ok((kennung, gruppe))
+    }
+
+    fn suchen(roh: &[u8], name: &str) -> Option<u32> {
+        if name.is_empty() {
+            return None;
+        }
+        roh.split(|byte| *byte == b'\n').find_map(|zeile| {
+            let mut felder = zeile.split(|byte| *byte == b':');
+            if felder.next()? != name.as_bytes() {
+                return None;
+            }
+            felder.next()?;
+            let zahl = felder.next()?;
+            if zahl.is_empty() || !zahl.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            std::str::from_utf8(zahl).ok()?.parse().ok()
+        })
+    }
+}
+
+trait Besitzer: Foundation {
+    fn uebergeben(&self, pfad: &Path, benutzer: u32, gruppe: u32) -> io::Result<()>;
+}
+
+struct Chown;
+
+impl Besitzer for Chown {
+    fn uebergeben(&self, pfad: &Path, benutzer: u32, gruppe: u32) -> io::Result<()> {
+        std::os::unix::fs::chown(pfad, Some(benutzer), Some(gruppe))
+    }
+}
+
+parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Benutzerdatenbank, Chown);
 
 #[cfg(test)]
 struct Dice {
@@ -3791,6 +3841,41 @@ impl<A: Anfrage> Crates<A> {
     }
 }
 
+struct Raeumer {
+    kennung: String,
+    bekannt: bool,
+}
+
+impl Part for Raeumer {
+    type Level = Tier<2>;
+    const NAME: &'static str = "Raeumer";
+    const RULES: &'static [Rule<Self>] =
+        &[Rule { text: "Die Kennung ist gültig", holds: |raeumer| Raeumer::gueltig(&raeumer.kennung) }, Rule { text: "Das Projekt ist von der Liste genommen", holds: |raeumer| !raeumer.bekannt }];
+}
+
+impl Storage for Raeumer {}
+
+impl Raeumer {
+    const LAENGE: usize = 40;
+
+    fn gueltig(kennung: &str) -> bool {
+        let kern = kennung.strip_suffix('\n').unwrap_or(kennung);
+        let mut zeichen = kern.chars();
+        zeichen.next().is_some_and(|erstes| erstes.is_ascii_lowercase() || erstes.is_ascii_digit())
+            && kern.chars().count() <= Self::LAENGE
+            && zeichen.all(|weiter| weiter.is_ascii_lowercase() || weiter.is_ascii_digit() || weiter == '-')
+    }
+
+    fn ordner(&self, basis: &Path) -> io::Result<usize> {
+        let ziel = basis.join(&self.kennung);
+        if ziel.parent() != Some(basis) || !fs::symlink_metadata(&ziel).is_ok_and(|art| art.is_dir()) {
+            return Ok(0);
+        }
+        fs::remove_dir_all(&ziel)?;
+        Ok(1)
+    }
+}
+
 parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse, Paket);
 
 #[cfg_attr(not(test), expect(dead_code))]
@@ -4287,6 +4372,414 @@ impl<P: Prozess> Standardpruefung<P> {
         let ergebnis = if rot.is_empty() { "grün".to_string() } else { format!("rot: {}", rot.join(", ")) };
         Self::log("pruefung", &[("wo", &wo), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &ergebnis), ("status", &ziel.to_string_lossy())]);
         Ok(i32::from(!rot.is_empty()))
+    }
+}
+
+struct Schluesselbrief {
+    art: Option<String>,
+    projekt: String,
+    wert: Option<String>,
+    bekannt: bool,
+}
+
+impl Part for Schluesselbrief {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Schluesselbrief";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Diese Schlüsselart gibt es nicht", holds: |brief| brief.art_in(&Schluesselbrief::ARTEN.map(|(art, _)| art)) },
+        Rule {
+            text: "Diesen Platz gibt es nicht",
+            holds: |brief| if brief.projekt.is_empty() { brief.art_in(Schluesselbrief::ALLGEMEIN) } else { brief.art_in(Schluesselbrief::PROJEKTARTEN) && brief.bekannt },
+        },
+        Rule { text: "Der Schlüssel sieht nicht richtig aus (20 bis 300 Zeichen, ohne Leerzeichen)", holds: |brief| brief.wert.as_deref().is_some_and(Schluesselbrief::form) },
+    ];
+}
+
+impl Domain for Schluesselbrief {}
+
+impl Schluesselbrief {
+    const ARTEN: [(&'static str, &'static str); 4] =
+        [("github-token", "GitHub-Token"), ("crates-token", "crates.io-Token"), ("anthropic-key", "API-Schlüssel (KI)"), ("admin-key", "Admin-Schlüssel (Console)")];
+    const PROJEKTARTEN: &'static [&'static str] = &["github-token", "crates-token", "anthropic-key"];
+    const ALLGEMEIN: &'static [&'static str] = &["anthropic-key", "admin-key", "github-token", "crates-token"];
+    const KUERZESTE: usize = 20;
+    const LAENGSTE: usize = 300;
+    const PROBE: &'static str = "xxxxxxxxxxxxxxxxxxxx";
+
+    fn aus(paare: &[(String, JsonWert)], liste: &Projektliste) -> Self {
+        let brief = JsonWert::Tafel(paare.to_vec());
+        let art = match brief.feld("art") {
+            Some(JsonWert::Text(art)) => Some(art.clone()),
+            _ => None,
+        };
+        let projekt = brief.feld("projekt").filter(|wert| KiKasse::wahr(wert)).map(|wert| Projektliste::wort(Some(wert))).unwrap_or_default();
+        let wert = match brief.feld("wert") {
+            Some(JsonWert::Text(wert)) => Some(wert.clone()),
+            _ => None,
+        };
+        let bekannt = !projekt.is_empty() && liste.eintrag(&projekt).is_some();
+        Self { art, projekt, wert, bekannt }
+    }
+
+    fn art_in(&self, arten: &[&str]) -> bool {
+        self.art.as_deref().is_some_and(|art| arten.contains(&art))
+    }
+
+    fn form(wert: &str) -> bool {
+        let kern = wert.strip_suffix('\n').unwrap_or(wert);
+        (Self::KUERZESTE..=Self::LAENGSTE).contains(&kern.len()) && kern.bytes().all(|zeichen| zeichen.is_ascii_alphanumeric() || b"_.:-".contains(&zeichen))
+    }
+}
+
+struct Tresor<A: Anfrage = Https, B: Besitzer = Chown> {
+    wurzel: PathBuf,
+    anfrage: A,
+    besitzer: B,
+    uhr: fn() -> f64,
+}
+
+impl<A: Anfrage, B: Besitzer> Part for Tresor<A, B> {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Tresor";
+}
+
+impl<A: Anfrage, B: Besitzer> Domain for Tresor<A, B> {}
+
+impl Tresor {
+    fn neu() -> Self {
+        Self::mit(PathBuf::from("/"), Https, Chown, Uhr::jetzt)
+    }
+}
+
+impl<A: Anfrage, B: Besitzer> Tresor<A, B> {
+    const ANTHROPIC: &'static str = "https://api.anthropic.com/v1";
+    const ANTHROPIC_VERSION: &'static str = "2023-06-01";
+    const ZEIT: Duration = Duration::from_secs(20);
+    const FEHLERCODE: u16 = 400;
+    const ORDNERRECHT: u32 = 0o700;
+    const DATEIRECHT: u32 = 0o600;
+    const STANDRECHT: u32 = 0o644;
+    const HINWEIS_ANFANG: usize = 20;
+    const HINWEIS_ENDE: usize = 6;
+
+    fn mit(wurzel: PathBuf, anfrage: A, besitzer: B, uhr: fn() -> f64) -> Self {
+        Self { wurzel, anfrage, besitzer, uhr }
+    }
+
+    fn ort(&self, fest: &str) -> PathBuf {
+        self.wurzel.join(fest.trim_start_matches('/'))
+    }
+
+    fn liste(&self) -> Projektliste {
+        Projektliste::oeffnen(&self.ort(Ort::PROJEKTLISTE))
+    }
+
+    fn platz(projekt: &str, art: &str) -> String {
+        format!("{}:{art}", if projekt.is_empty() { "_" } else { projekt })
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn gleich(hinweis: &str, console: &str) -> bool {
+        let (anfang, ende) = hinweis.split_once('|').unwrap_or((hinweis, ""));
+        let teile = Self::teilen(console);
+        let [vorn, hinten] = teile.as_slice() else { return false };
+        if vorn.is_empty() || hinten.is_empty() {
+            return false;
+        }
+        let kopf: String = vorn.chars().take(Self::HINWEIS_ANFANG).collect();
+        let schwanz: String = hinten.chars().rev().take(Self::HINWEIS_ENDE).collect::<Vec<_>>().into_iter().rev().collect();
+        anfang.starts_with(&kopf) && ende.ends_with(&schwanz)
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn teilen(text: &str) -> Vec<&str> {
+        let mut teile = Vec::new();
+        let mut rest = text;
+        loop {
+            let treffer = [rest.find("...").map(|stelle| (stelle, 3)), rest.find('…').map(|stelle| (stelle, '…'.len_utf8()))].into_iter().flatten().min();
+            let Some((stelle, laenge)) = treffer else {
+                teile.push(rest);
+                return teile;
+            };
+            teile.push(&rest[..stelle]);
+            rest = &rest[stelle + laenge..];
+        }
+    }
+
+    fn stand(&self) -> JsonWert {
+        JsonWert::Tafel(JsonLeser::datei_tafel::<Self>(&self.ort(Ort::TRESORSTAND)).unwrap_or_default())
+    }
+
+    fn schreiben(&self, stand: &JsonWert) -> io::Result<()> {
+        JsonSchreiber::DATEI.ablegen_mit(&self.ort(Ort::TRESORSTAND), stand, Some(Self::STANDRECHT))
+    }
+
+    fn ziele(&self, projekt: &str, art: &str) -> Vec<(PathBuf, &'static str)> {
+        let tresor = self.ort(Ort::TRESOR);
+        let unter = |basis: PathBuf| if projekt.is_empty() { basis.join(art) } else { basis.join(projekt).join(art) };
+        match art {
+            "github-token" | "crates-token" => vec![(unter(tresor), "freigabe")],
+            "admin-key" => vec![(tresor.join(art), "freigabe")],
+            _ if !projekt.is_empty() => vec![(self.ort(Ort::PRUEF).join(".config/pruef/projekte").join(projekt).join(art), "pruef")],
+            _ => vec![(self.ort(Ort::PRUEF).join(".config/pruef").join(art), "pruef"), (self.ort(Ort::SEITENHEIM).join(".config/pruef").join(art), "seite")],
+        }
+    }
+
+    fn ablegen(&self, pfad: &Path, benutzer: &str, wert: &str) -> io::Result<()> {
+        let (kennung, gruppe) = Benutzerdatenbank::unter(&self.wurzel).besitzer(benutzer)?;
+        let eltern = pfad.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Ziel ohne Ordner"))?;
+        let fehlend: Vec<&Path> = eltern.ancestors().take_while(|ordner| !ordner.exists()).collect();
+        for ordner in fehlend.into_iter().rev() {
+            std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), Self::ORDNERRECHT).create(ordner)?;
+            self.besitzer.uebergeben(ordner, kennung, gruppe)?;
+        }
+        let name = pfad.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Ziel ohne Dateinamen"))?;
+        let mut zwischenname = OsString::from(".");
+        zwischenname.push(name);
+        zwischenname.push(".neu");
+        let zwischen = pfad.with_file_name(zwischenname);
+        match fs::remove_file(&zwischen) {
+            Err(fehler) if fehler.kind() != io::ErrorKind::NotFound => return Err(fehler),
+            _ => {}
+        }
+        let ergebnis = std::os::unix::fs::OpenOptionsExt::mode(fs::OpenOptions::new().write(true).create_new(true), Self::DATEIRECHT)
+            .open(&zwischen)
+            .and_then(|mut datei| {
+                datei.write_all(format!("{wert}\n").as_bytes())?;
+                datei.sync_all()
+            })
+            .and_then(|()| self.besitzer.uebergeben(&zwischen, kennung, gruppe))
+            .and_then(|()| fs::rename(&zwischen, pfad));
+        if ergebnis.is_err() {
+            let _ = fs::remove_file(&zwischen);
+        }
+        Self::log("abgelegt", &[("wo", &pfad.to_string_lossy()), ("ergebnis", if ergebnis.is_ok() { "abgelegt" } else { "gescheitert" }), ("benutzer", benutzer)]);
+        ergebnis
+    }
+
+    fn anfrage(&self, adresse: &str, kopf: &[(&str, &str)]) -> (u16, JsonWert) {
+        let gesuch = kopf.iter().fold(Gesuch::neu("GET", adresse, Self::ZEIT), |gesuch, (name, wert)| gesuch.mit_kopf(name, wert));
+        match gesuch.schicken(&self.anfrage) {
+            Err(fehler) => (0, JsonWert::Tafel(vec![("fehler".into(), JsonWert::Text(fehler.to_string()))])),
+            Ok(antwort) if antwort.code >= Self::FEHLERCODE => (antwort.code, JsonWert::Tafel(Vec::new())),
+            Ok(antwort) if antwort.inhalt.is_empty() => (antwort.code, JsonWert::Tafel(Vec::new())),
+            Ok(antwort) => (antwort.code, JsonLeser::lesen(&antwort.inhalt).unwrap_or(JsonWert::Tafel(Vec::new()))),
+        }
+    }
+
+    fn schreibt(&self, wert: &str, repo: &str) -> bool {
+        let anmeldung = Secret::base64(format!("x-access-token:{wert}").as_bytes());
+        Log::verbergen(&anmeldung);
+        let adresse = format!("https://github.com/{repo}.git/info/refs?service=git-receive-pack");
+        self.anfrage(&adresse, &[("Authorization", &format!("Basic {anmeldung}")), ("User-Agent", "git/werft-tresor")]).0 == 200
+    }
+
+    fn konto(&self, wert: &str) -> String {
+        let adresse = format!("{}/user", GitHub::<A>::API);
+        let (code, daten) = self.anfrage(&adresse, &[("Authorization", &format!("Bearer {wert}")), ("User-Agent", "tower-tresor"), ("Accept", "application/vnd.github+json")]);
+        if code != 200 {
+            return String::new();
+        }
+        daten.feld("login").filter(|login| KiKasse::wahr(login)).map(|login| Projektliste::wort(Some(login))).unwrap_or_default()
+    }
+
+    fn pruefen(&self, projekt: &str, art: &str, wert: &str) -> (Option<bool>, String, String) {
+        let fertig = |gut: bool, text: &str| (Some(gut), text.to_string(), String::new());
+        match art {
+            "github-token" if projekt.is_empty() => {
+                let konto = self.konto(wert);
+                if konto.is_empty() { fertig(false, "GitHub lehnt ab") } else { (Some(true), format!("funktioniert für {konto}"), konto) }
+            }
+            "github-token" => {
+                let liste = self.liste();
+                let eintrag = liste.eintrag(projekt).and_then(|eintrag| eintrag.feld("github"));
+                let ziel = match eintrag {
+                    Some(JsonWert::Text(repo)) => repo.clone(),
+                    anders => Projektliste::wort(Some(anders.unwrap_or(&JsonWert::Nichts))),
+                };
+                if self.konto(wert).is_empty() {
+                    return fertig(false, "GitHub lehnt den Token ab");
+                }
+                if !matches!(eintrag, Some(JsonWert::Text(_))) || !self.schreibt(wert, &ziel) {
+                    return fertig(false, &format!("angemeldet, darf aber nicht in {ziel} schreiben: im Token das Repo freigeben und Contents auf Read and write stellen"));
+                }
+                fertig(true, "funktioniert, darf schreiben")
+            }
+            "crates-token" => (None, "liegt drin, crates.io prüft ihn erst beim Veröffentlichen".into(), String::new()),
+            "anthropic-key" => {
+                let code = self.anthropic("models?limit=1", wert);
+                if code == 200 { fertig(true, "funktioniert") } else { fertig(false, &format!("Anthropic lehnt ab (Code {code})")) }
+            }
+            _ => {
+                let code = self.anthropic("organizations/api_keys?limit=1", wert);
+                if code == 200 { fertig(true, "funktioniert, darf Kosten lesen") } else { fertig(false, &format!("Console lehnt ab (Code {code})")) }
+            }
+        }
+    }
+
+    fn anthropic(&self, pfad: &str, wert: &str) -> u16 {
+        self.anfrage(&format!("{}/{pfad}", Self::ANTHROPIC), &[("x-api-key", wert), ("anthropic-version", Self::ANTHROPIC_VERSION)]).0
+    }
+
+    fn hinweis(art: &str, wert: &str) -> String {
+        if art != "anthropic-key" {
+            return String::new();
+        }
+        let anfang: String = wert.chars().take(Self::HINWEIS_ANFANG).collect();
+        let zahl = wert.chars().count();
+        let ende: String = wert.chars().skip(zahl.saturating_sub(Self::HINWEIS_ENDE)).collect();
+        format!("{anfang}|{ende}")
+    }
+
+    fn vermerk(&self, gut: Option<bool>, text: &str, hinweis: String) -> Vec<(String, JsonWert)> {
+        vec![
+            ("zeit".into(), JsonWert::Komma((self.uhr)())),
+            ("ok".into(), gut.map_or(JsonWert::Nichts, JsonWert::Wahrheit)),
+            ("pruefung".into(), JsonWert::Text(text.into())),
+            ("hinweis".into(), JsonWert::Text(hinweis)),
+        ]
+    }
+
+    fn vermerken(&self, projekt: &str, art: &str, wert: &str) -> io::Result<String> {
+        Log::verbergen(wert);
+        let beginn = Instant::now();
+        let (gut, text, konto) = self.pruefen(projekt, art, wert);
+        let mut eintrag = self.vermerk(gut, &text, Self::hinweis(art, wert));
+        if art == "github-token" && projekt.is_empty() {
+            eintrag.push(("konto".into(), JsonWert::Text(if gut == Some(true) { konto } else { String::new() })));
+        }
+        let platz = Self::platz(projekt, art);
+        let mut stand = self.stand();
+        stand.setzen(&platz, JsonWert::Tafel(eintrag));
+        self.schreiben(&stand)?;
+        Self::log("vermerkt", &[("wo", &platz), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &text)]);
+        Ok(format!("{platz}: {text}"))
+    }
+
+    fn entfernen(&self, kennung: &str, liste: &Projektliste) -> io::Result<String> {
+        let raeumer = Raeumer { kennung: kennung.to_string(), bekannt: liste.eintrag(kennung).is_some() };
+        let fehlt = raeumer.broken();
+        if !fehlt.is_empty() {
+            return Ok(format!("Entfernen von {kennung} abgelehnt: {}", fehlt.join(", ")));
+        }
+        let zahl = raeumer.ordner(&self.ort(Ort::TRESOR))? + raeumer.ordner(&self.ort(Ort::PRUEF).join(".config/pruef/projekte"))?;
+        let JsonWert::Tafel(mut paare) = self.stand() else { return Ok(String::new()) };
+        let vorher = paare.len();
+        let praefix = format!("{kennung}:");
+        paare.retain(|(platz, _)| !platz.starts_with(&praefix));
+        let weg = vorher - paare.len();
+        self.schreiben(&JsonWert::Tafel(paare))?;
+        Ok(format!("{kennung}: {zahl} Schlüsselordner und {weg} Vermerke entfernt"))
+    }
+
+    fn einlagern(&self) -> i32 {
+        let beginn = Instant::now();
+        let kasten = self.ort(Ort::SCHLUESSELBRIEFE);
+        let briefe = match Briefkasten::neu(&kasten).briefe() {
+            Ok(briefe) => briefe,
+            Err(fehler) => {
+                Self::log("einlagern", &[("wo", &kasten.to_string_lossy()), ("ergebnis", &format!("Briefkasten nicht lesbar: {fehler}"))]);
+                return 1;
+            }
+        };
+        let liste = self.liste();
+        let mut rot = 0_usize;
+        for brief in &briefe {
+            let start = Instant::now();
+            let ergebnis = self.bearbeiten(brief, &liste).unwrap_or_else(|fehler| {
+                rot += 1;
+                format!("Brief {} gescheitert: {:?}", brief.name(), fehler.kind())
+            });
+            let weg = match fs::remove_file(&brief.pfad) {
+                Err(fehler) if fehler.kind() != io::ErrorKind::NotFound => {
+                    rot += 1;
+                    format!("Brief bleibt liegen: {fehler}")
+                }
+                _ => "Brief gelöscht".to_string(),
+            };
+            Self::log("brief", &[("wo", &brief.pfad.to_string_lossy()), ("dauer", &format!("{:.1} s", start.elapsed().as_secs_f64())), ("ergebnis", &ergebnis), ("brief", &weg)]);
+        }
+        Self::log(
+            "einlagern",
+            &[("wo", &kasten.to_string_lossy()), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &format!("{} Briefe, {rot} gescheitert", briefe.len()))],
+        );
+        0
+    }
+
+    fn bearbeiten(&self, brief: &Brief, liste: &Projektliste) -> io::Result<String> {
+        let paare = match &brief.inhalt {
+            Ok(paare) => paare.as_slice(),
+            Err(_) => return Ok(format!("Brief {} abgelehnt: unlesbar", brief.name())),
+        };
+        let daten = JsonWert::Tafel(paare.to_vec());
+        if !paare.is_empty() && matches!(daten.feld("art"), Some(JsonWert::Text(art)) if art == "entfernen") {
+            return self.entfernen(&Projektliste::wort(daten.feld("projekt")), liste);
+        }
+        let mut fall = Schluesselbrief::aus(paare, liste);
+        if daten.feld("nachpruefen").is_some_and(KiKasse::wahr) {
+            fall.wert = Some(Schluesselbrief::PROBE.into());
+            let fehlt = fall.broken();
+            if !fehlt.is_empty() {
+                return Ok(format!("Brief {} abgelehnt: {}", brief.name(), fehlt.join(", ")));
+            }
+            return self.nachpruefen(&fall.projekt, fall.art.as_deref().unwrap_or_default());
+        }
+        let fehlt = fall.broken();
+        let (false, Some(art), Some(wert)) = (!fehlt.is_empty(), fall.art.as_deref(), fall.wert.as_deref()) else {
+            return Ok(format!("Brief {} abgelehnt: {}", brief.name(), fehlt.join(", ")));
+        };
+        Log::verbergen(wert);
+        for (ziel, benutzer) in self.ziele(&fall.projekt, art) {
+            self.ablegen(&ziel, benutzer, wert)?;
+        }
+        self.vermerken(&fall.projekt, art, wert)
+    }
+
+    fn gespeichert(&self, projekt: &str, art: &str) -> io::Result<Option<String>> {
+        let Some((ziel, _)) = self.ziele(projekt, art).into_iter().next() else { return Ok(None) };
+        if !ziel.is_file() {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&ziel)?;
+        let wert = text.trim_matches(Projektliste::leer).to_string();
+        Log::verbergen(&wert);
+        Ok(Some(wert))
+    }
+
+    fn nachpruefen(&self, projekt: &str, art: &str) -> io::Result<String> {
+        if let Some(wert) = self.gespeichert(projekt, art)? {
+            return self.vermerken(projekt, art, &wert);
+        }
+        let platz = Self::platz(projekt, art);
+        let mut stand = self.stand();
+        stand.setzen(&platz, JsonWert::Tafel(self.vermerk(Some(false), "kein Schlüssel gespeichert", String::new())));
+        self.schreiben(&stand)?;
+        Ok(format!("{platz}: kein Schlüssel gespeichert"))
+    }
+
+    fn bestand(&self) -> i32 {
+        let beginn = Instant::now();
+        let liste = self.liste();
+        let allgemein = Schluesselbrief::ALLGEMEIN.iter().map(|art| (String::new(), *art));
+        let projekte = liste.projekte().iter().flat_map(|(kennung, _)| Schluesselbrief::PROJEKTARTEN.iter().map(move |art| (kennung.clone(), *art)));
+        let mut rot = 0_usize;
+        let mut zahl = 0_usize;
+        for (projekt, art) in allgemein.chain(projekte) {
+            let ergebnis = self.gespeichert(&projekt, art).and_then(|wert| wert.map(|wert| self.vermerken(&projekt, art, &wert)).transpose());
+            match ergebnis {
+                Ok(Some(_)) => zahl += 1,
+                Ok(None) => {}
+                Err(fehler) => {
+                    rot += 1;
+                    Self::log("bestand", &[("wo", &Self::platz(&projekt, art)), ("ergebnis", &format!("gescheitert: {fehler}"))]);
+                }
+            }
+        }
+        Self::log(
+            "bestand",
+            &[("wo", &self.ort(Ort::TRESORSTAND).to_string_lossy()), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &format!("{zahl} geprüft, {rot} gescheitert"))],
+        );
+        i32::from(rot > 0)
     }
 }
 
@@ -5391,7 +5884,28 @@ impl StandardBefehl {
     }
 }
 
-parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl);
+struct TresorBefehl;
+
+impl TresorBefehl {
+    const EINLAGERN: &'static str = "Aufruf: werft tresor";
+    const BESTAND: &'static str = "Aufruf: werft tresor-bestand";
+
+    fn einlagern(args: &[String], _: &mut dyn io::Write) -> Result<i32, String> {
+        if !args.is_empty() {
+            return Err(Self::EINLAGERN.into());
+        }
+        Ok(Tresor::neu().einlagern())
+    }
+
+    fn bestand(args: &[String], _: &mut dyn io::Write) -> Result<i32, String> {
+        if !args.is_empty() {
+            return Err(Self::BESTAND.into());
+        }
+        Ok(Tresor::neu().bestand())
+    }
+}
+
+parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl);
 
 struct Server;
 
@@ -5465,7 +5979,10 @@ impl Werft {
         ("werft.einstellungen", |args, aus| Werft::melden(EinstellungenBefehl::run(args), aus)),
         ("werft.briefe", |args, aus| Werft::melden(BriefeBefehl::run(args), aus)),
         ("werft.standard", StandardBefehl::run),
+        ("werft.tresor", TresorBefehl::einlagern),
+        ("werft.tresorbestand", TresorBefehl::bestand),
     ];
+    const SCHREIBWEISEN: &'static [(&'static str, &'static str)] = &[("tresor-bestand", "tresorbestand")];
 
     fn melden(ergebnis: Result<String, String>, aus: &mut dyn io::Write) -> Result<i32, String> {
         writeln!(aus, "{}", ergebnis?).map_err(|fehler| format!("Ausgabe nicht möglich: {fehler}"))?;
@@ -5473,6 +5990,7 @@ impl Werft {
     }
 
     fn suchen(verb: &str) -> Option<Aufruf> {
+        let verb = Self::SCHREIBWEISEN.iter().find(|(schreibweise, _)| *schreibweise == verb).map_or(verb, |(_, name)| *name);
         Self::REGISTER.iter().find(|(name, _)| name.strip_prefix(Self::BEREICH) == Some(verb)).map(|(_, aufruf)| *aufruf)
     }
 
@@ -6224,7 +6742,7 @@ mod tests {
             }
         }
 
-        fn mitschreiben<T>(arbeit: impl FnOnce() -> T) -> (T, String) {
+        pub(super) fn mitschreiben<T>(arbeit: impl FnOnce() -> T) -> (T, String) {
             Mitschrift::einrichten();
             let puffer = Arc::new(Mutex::new(Vec::new()));
             Mitschrift::ZIEL.with(|ziel| *ziel.borrow_mut() = Some(Arc::clone(&puffer)));
@@ -7815,7 +8333,67 @@ mod tests {
         use std::{collections::BTreeMap, ffi::OsStr, fs, io::Write as _, os::unix::ffi::OsStrExt};
 
         use super::{BEISPIELE, TAGEBUCH};
-        use crate::{Antwort, Briefkasten, Crates, Dice, Einstellungen, GitHub, Https, JsonLeser, JsonSchreiber, JsonWert, KiKasse, Netz, Netzfehler, Part, Projektliste, Tagebuch};
+        use crate::{Antwort, Benutzerdatenbank, Briefkasten, Crates, Dice, Einstellungen, GitHub, Https, JsonLeser, JsonSchreiber, JsonWert, KiKasse, Netz, Netzfehler, Part, Projektliste, Tagebuch};
+
+        fn kleinname(dice: &mut Dice) -> String {
+            (0..1 + dice.bis(6)).map(|_| char::from(b'a' + dice.bis(4) as u8)).collect()
+        }
+
+        #[test]
+        fn benutzerdatenbank_findet_den_ersten_gueltigen_eintrag_in_zufaelligen_dateien() {
+            let mut dice = Dice::new(0x5EED_0601);
+            let fremd: &[u8] = b"ABCXYZ0123456789:#+-_. \t\r\x00\xff\xc3";
+            let (mut gefunden, mut leer) = (0_u64, 0_u64);
+            for runde in 0..Dice::rounds(2_000) {
+                let mut roh = Vec::new();
+                let mut erwartet: BTreeMap<String, u32> = BTreeMap::new();
+                for _ in 0..dice.bis(10) {
+                    match dice.bis(4) {
+                        0 => {
+                            let name = kleinname(&mut dice);
+                            let zahl = dice.zahl() as u32;
+                            let feld = if dice.bis(2) == 0 { "x" } else { "" };
+                            roh.extend_from_slice(format!("{name}:{feld}:{zahl}:{}::/srv/{name}:/bin/sh", dice.zahl() as u32).as_bytes());
+                            erwartet.entry(name).or_insert(zahl);
+                        }
+                        1 => roh.extend((0..dice.bis(30)).map(|_| fremd[dice.bis(fremd.len() as u64) as usize])),
+                        2 => {
+                            let falsch = ["", "-1", "+5", "4294967296", "1x", " 7", "٣"][dice.bis(7) as usize];
+                            roh.extend_from_slice(format!("{}:x:{falsch}:0", kleinname(&mut dice)).as_bytes());
+                        }
+                        _ => roh.extend_from_slice(format!("{}:x", kleinname(&mut dice)).as_bytes()),
+                    }
+                    roh.push(b'\n');
+                }
+                for (name, zahl) in &erwartet {
+                    assert_eq!(Benutzerdatenbank::suchen(&roh, name), Some(*zahl), "Runde {runde}: {name}");
+                    gefunden += 1;
+                }
+                let gesucht = kleinname(&mut dice);
+                let ergebnis = Benutzerdatenbank::suchen(&roh, &gesucht);
+                assert_eq!(ergebnis, erwartet.get(&gesucht).copied(), "Runde {runde}: {gesucht}");
+                leer += u64::from(ergebnis.is_none());
+                assert_eq!(Benutzerdatenbank::suchen(&roh, ""), None);
+                let mut kaputt = roh.clone();
+                if !kaputt.is_empty() {
+                    let stelle = dice.bis(kaputt.len() as u64) as usize;
+                    kaputt[stelle] = fremd[dice.bis(fremd.len() as u64) as usize];
+                }
+                let _ = Benutzerdatenbank::suchen(&kaputt, &gesucht);
+            }
+            assert!(gefunden > 0 && leer > 0, "{gefunden} gefunden, {leer} leer");
+        }
+
+        #[test]
+        fn benutzerdatenbank_liest_echte_formen() {
+            let passwd = b"# Kommentar\nroot:x:0:0:root:/root:/bin/bash\nfreigabe:x:999:998::/srv/freigabe:/usr/sbin/nologin\nfreigabe:x:5:5::/:/bin/sh\nohne\n";
+            assert_eq!(Benutzerdatenbank::suchen(passwd, "root"), Some(0));
+            assert_eq!(Benutzerdatenbank::suchen(passwd, "freigabe"), Some(999));
+            assert_eq!(Benutzerdatenbank::suchen(passwd, "frei"), None);
+            assert_eq!(Benutzerdatenbank::suchen(passwd, "ohne"), None);
+            assert_eq!(Benutzerdatenbank::suchen(b"seite:x:1003:\r\n", "seite"), Some(1003));
+            assert_eq!(Benutzerdatenbank::suchen(b"", "root"), None);
+        }
 
         const FORMEN: [JsonSchreiber; 3] = [JsonSchreiber::DATEI, JsonSchreiber::ZEILE, JsonSchreiber::KASSE];
         const BAUSTEINE: &[&[u8]] = &[
@@ -9106,6 +9684,391 @@ mod tests {
             let mut aus = Vec::new();
             assert_eq!(Werft::ausfuehren(&["briefe".into(), leer.to_string_lossy().into_owned()], &mut aus).expect("Befehl"), Ok(0));
             assert_eq!(String::from_utf8(aus).expect("UTF-8"), format!("Keine Briefe in {}\n", leer.display()));
+        }
+
+        mod tresor {
+            use std::{
+                fs,
+                os::unix::fs::PermissionsExt,
+                path::{Path, PathBuf},
+                sync::{Mutex, PoisonError},
+            };
+
+            use crate::{
+                Besitzer, Brief, Foundation, JsonLeser, JsonSchreiber, JsonWert, Log, Ort, Part, Projektliste, Raeumer, Schluesselbrief, Tier, Tresor, TresorBefehl, Werft,
+                tests::{Netzattrappe, fundament::mitschreiben},
+            };
+
+            const STAND: &[u8] = include_bytes!("../tests/beispiele/tresor.json");
+            const VERMERKT: &[u8] = include_bytes!("../tests/beispiele/tresor-vermerkt.json");
+            const JETZT: f64 = 1_796_807_730.25;
+            const KI: &str = "sk-ant-api03-Werft0123456789abcdefXYZ";
+            const GITHUB: &str = "ghp_Werft0123456789abcdefABCDEF";
+            const CRATES: &str = "cio_Werft0123456789abcdef";
+            const ADMIN: &str = "sk-ant-admin01-Werft0123456789abcdef";
+            const OHNE_PRAEFIX: &str = "Werftschluessel0123456789QQQ";
+            const PASSWD: &str =
+                "root:x:0:0:root:/root:/bin/bash\nfreigabe:x:1001:1001::/srv/freigabe:/usr/sbin/nologin\npruef:x:1002:1002::/srv/pruef:/bin/bash\nseite:x:1003:1003::/srv/seite:/usr/sbin/nologin\n";
+            const GROUP: &str = "root:x:0:\nfreigabe:x:2001:\npruef:x:2002:\nseite:x:2003:\n";
+            const LISTE: &str = r#"{"projekte": {"beispiel": {"titel": "Beispiel", "github": "Besitzer/beispiel"}, "ohne-repo": {"titel": "Ohne"}}}"#;
+
+            type Uebergabe = (PathBuf, u32, u32);
+
+            struct Schluesselbund {
+                uebergaben: Mutex<Vec<Uebergabe>>,
+            }
+
+            impl Part for Schluesselbund {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Schluesselbund";
+            }
+
+            impl Foundation for Schluesselbund {}
+
+            impl Besitzer for Schluesselbund {
+                fn uebergeben(&self, pfad: &Path, benutzer: u32, gruppe: u32) -> std::io::Result<()> {
+                    self.uebergaben.lock().unwrap_or_else(PoisonError::into_inner).push((pfad.to_path_buf(), benutzer, gruppe));
+                    Ok(())
+                }
+            }
+
+            fn werkstatt(name: &str) -> PathBuf {
+                let wurzel = crate::tests::ordner(&format!("tresor-{name}"));
+                for (datei, inhalt) in [("etc/passwd", PASSWD), ("etc/group", GROUP), ("srv/seite/projekte.json", LISTE)] {
+                    let ziel = wurzel.join(datei);
+                    fs::create_dir_all(ziel.parent().expect("Ordner")).expect("Ordner");
+                    fs::write(ziel, inhalt).expect("schreiben");
+                }
+                fs::create_dir_all(wurzel.join("srv/auftrag/schluessel")).expect("Briefkasten");
+                wurzel
+            }
+
+            fn tresor(wurzel: &Path, antworten: Vec<Result<crate::Antwort, crate::Netzfehler>>) -> Tresor<Netzattrappe, Schluesselbund> {
+                Tresor::mit(wurzel.to_path_buf(), Netzattrappe::mit(antworten), Schluesselbund { uebergaben: Mutex::new(Vec::new()) }, || JETZT)
+            }
+
+            fn uebergaben(tresor: &Tresor<Netzattrappe, Schluesselbund>) -> Vec<Uebergabe> {
+                tresor.besitzer.uebergaben.lock().unwrap_or_else(PoisonError::into_inner).clone()
+            }
+
+            fn brief(wurzel: &Path, name: &str, inhalt: &str) -> PathBuf {
+                let pfad = wurzel.join("srv/auftrag/schluessel").join(name);
+                fs::write(&pfad, inhalt).expect("Brief");
+                pfad
+            }
+
+            fn recht(pfad: &Path) -> u32 {
+                fs::metadata(pfad).expect("Metadaten").permissions().mode() & 0o777
+            }
+
+            fn stand(wurzel: &Path) -> JsonWert {
+                JsonLeser::lesen(&fs::read(wurzel.join("srv/auftrag/tresor.json")).expect("Stand")).expect("JSON")
+            }
+
+            fn vermerk(stand: &JsonWert, platz: &str, feld: &str) -> String {
+                stand.feld(platz).and_then(|eintrag| eintrag.feld(feld)).map(|wert| JsonSchreiber::ZEILE.text(wert)).unwrap_or_default()
+            }
+
+            fn fall(art: &str, projekt: &str, wert: &str, liste: &Projektliste) -> Schluesselbrief {
+                let tafel = JsonLeser::lesen(format!(r#"{{"art": "{art}", "projekt": "{projekt}", "wert": "{wert}"}}"#).as_bytes()).expect("Brief");
+                let JsonWert::Tafel(paare) = tafel else { panic!("Tafel") };
+                Schluesselbrief::aus(&paare, liste)
+            }
+
+            #[test]
+            fn regeln_des_schluesselbriefs_wie_python() {
+                let wurzel = werkstatt("regeln");
+                let liste = Projektliste::oeffnen(&wurzel.join("srv/seite/projekte.json"));
+                let gut = "a".repeat(20);
+                assert!(fall("anthropic-key", "", &gut, &liste).broken().is_empty());
+                assert!(fall("github-token", "beispiel", &gut, &liste).broken().is_empty());
+                assert_eq!(fall("geheim", "", &gut, &liste).broken(), ["Diese Schlüsselart gibt es nicht", "Diesen Platz gibt es nicht"]);
+                assert_eq!(fall("admin-key", "beispiel", &gut, &liste).broken(), ["Diesen Platz gibt es nicht"]);
+                assert_eq!(fall("crates-token", "fremd", &gut, &liste).broken(), ["Diesen Platz gibt es nicht"]);
+                let form = ["Der Schlüssel sieht nicht richtig aus (20 bis 300 Zeichen, ohne Leerzeichen)"];
+                for falsch in ["a".repeat(19), "a".repeat(301), format!("{} b", "a".repeat(20)), format!("{}ä", "a".repeat(20)), format!("{}\\n\\n", "a".repeat(20))] {
+                    assert_eq!(fall("anthropic-key", "", &falsch, &liste).broken(), form, "{falsch}");
+                }
+                for richtig in ["a".repeat(300), "Az09_.:-Az09_.:-Az09".into(), format!("{}\\n", "a".repeat(20))] {
+                    assert!(fall("anthropic-key", "", &richtig, &liste).broken().is_empty(), "{richtig}");
+                }
+                let JsonWert::Tafel(paare) = JsonLeser::lesen(br#"{"art": "crates-token", "projekt": 0, "wert": 123456789012345678901}"#).expect("JSON") else { panic!("Tafel") };
+                let zahl = Schluesselbrief::aus(&paare, &liste);
+                assert_eq!(zahl.projekt, "", "falsches projekt zählt als leer wie in Python");
+                assert_eq!(zahl.broken(), form, "ein Wert, der kein Text ist, wird abgelehnt");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn platz_ziele_und_gleich_wie_python() {
+                let wurzel = PathBuf::from("/w");
+                let tresor = tresor(&wurzel, Vec::new());
+                assert_eq!(Tresor::<Netzattrappe, Schluesselbund>::platz("", "admin-key"), "_:admin-key");
+                assert_eq!(Tresor::<Netzattrappe, Schluesselbund>::platz("beispiel", "github-token"), "beispiel:github-token");
+                let ziele = |projekt: &str, art: &str| tresor.ziele(projekt, art).into_iter().map(|(pfad, benutzer)| format!("{} {benutzer}", pfad.display())).collect::<Vec<_>>();
+                assert_eq!(ziele("beispiel", "github-token"), ["/w/srv/freigabe/.config/freigabe/beispiel/github-token freigabe"]);
+                assert_eq!(ziele("", "crates-token"), ["/w/srv/freigabe/.config/freigabe/crates-token freigabe"]);
+                assert_eq!(ziele("beispiel", "admin-key"), ["/w/srv/freigabe/.config/freigabe/admin-key freigabe"]);
+                assert_eq!(ziele("beispiel", "anthropic-key"), ["/w/srv/pruef/.config/pruef/projekte/beispiel/anthropic-key pruef"]);
+                assert_eq!(ziele("", "anthropic-key"), ["/w/srv/pruef/.config/pruef/anthropic-key pruef", "/w/srv/seite/.config/pruef/anthropic-key seite"]);
+                assert_eq!(Tresor::neu().ziele("", "admin-key")[0].0, Path::new(Ort::TRESOR).join("admin-key"));
+                let gleich = Tresor::<Netzattrappe, Schluesselbund>::gleich;
+                assert!(gleich("sk-ant-api03-Werft01|defXYZ", "sk-ant-api03-Werft01...defXYZ"));
+                assert!(gleich("sk-ant-api03-Werft01|defXYZ", "sk-ant-api03…XYZ"));
+                assert!(gleich("sk-ant-api03-Werft01|defXYZ", "sk-ant-api03-Werft01-mehr...ganz-anders-defXYZ"));
+                for nein in ["sk-ant-api03-Werft01defXYZ", "...defXYZ", "sk-ant...", "sk-ant...a...defXYZ", "sk-ant-api03-Werft01...abcXYZ", "sk-ant-api04...defXYZ"] {
+                    assert!(!gleich("sk-ant-api03-Werft01|defXYZ", nein), "{nein}");
+                }
+                assert!(!gleich("ohne-trenner", "ohne...trenner"));
+            }
+
+            #[test]
+            fn standdatei_rundreise_byte_genau_mit_recht_0644() {
+                let wurzel = werkstatt("rundreise");
+                let datei = wurzel.join("srv/auftrag/tresor.json");
+                fs::write(&datei, STAND).expect("schreiben");
+                let tresor = tresor(&wurzel, Vec::new());
+                tresor.schreiben(&tresor.stand()).expect("schreiben");
+                assert_eq!(fs::read(&datei).expect("lesen"), STAND);
+                assert_eq!(recht(&datei), 0o644);
+                fs::write(&datei, b"[1, 2]").expect("kaputt");
+                assert!(matches!(tresor.stand(), JsonWert::Tafel(paare) if paare.is_empty()));
+                fs::remove_file(&datei).expect("weg");
+                assert!(matches!(tresor.stand(), JsonWert::Tafel(paare) if paare.is_empty()));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn vermerke_byte_genau_wie_python() {
+                let wurzel = werkstatt("vermerke");
+                fs::write(wurzel.join("srv/auftrag/tresor.json"), STAND).expect("schreiben");
+                let tresor = tresor(
+                    &wurzel,
+                    vec![
+                        Netzattrappe::antwort(200, b"{}"),
+                        Netzattrappe::antwort(200, br#"{"login": "werft-bot"}"#),
+                        Netzattrappe::antwort(200, br#"{"login": "werft-bot"}"#),
+                        Netzattrappe::antwort(403, b"verboten"),
+                        Netzattrappe::antwort(401, b"{}"),
+                    ],
+                );
+                tresor.vermerken("", "anthropic-key", KI).expect("KI");
+                tresor.vermerken("", "github-token", GITHUB).expect("GitHub");
+                tresor.vermerken("beispiel", "github-token", GITHUB).expect("GitHub Projekt");
+                tresor.vermerken("beispiel", "crates-token", CRATES).expect("crates");
+                tresor.vermerken("", "admin-key", ADMIN).expect("Admin");
+                tresor.nachpruefen("", "crates-token").expect("nachprüfen");
+                let datei = wurzel.join("srv/auftrag/tresor.json");
+                assert_eq!(String::from_utf8(fs::read(&datei).expect("lesen")).expect("UTF-8"), String::from_utf8(VERMERKT.to_vec()).expect("UTF-8"));
+                assert_eq!(recht(&datei), 0o644);
+                let gesuche = tresor.anfrage.gesuche();
+                let adressen: Vec<&str> = gesuche.iter().map(|gesuch| gesuch.adresse.as_str()).collect();
+                assert_eq!(
+                    adressen,
+                    [
+                        "https://api.anthropic.com/v1/models?limit=1",
+                        "https://api.github.com/user",
+                        "https://api.github.com/user",
+                        "https://github.com/Besitzer/beispiel.git/info/refs?service=git-receive-pack",
+                        "https://api.anthropic.com/v1/organizations/api_keys?limit=1",
+                    ]
+                );
+                assert!(gesuche.iter().all(|gesuch| gesuch.methode == "GET" && gesuch.zeit.as_secs() == 20));
+                assert_eq!(gesuche[0].kopfwert("x-api-key"), Some(KI));
+                assert_eq!(gesuche[0].kopfwert("anthropic-version"), Some("2023-06-01"));
+                assert_eq!(gesuche[1].kopfwert("Authorization"), Some(format!("Bearer {GITHUB}").as_str()));
+                assert_eq!(gesuche[1].kopfwert("User-Agent"), Some("tower-tresor"));
+                assert_eq!(gesuche[1].kopfwert("Accept"), Some("application/vnd.github+json"));
+                let basic = format!("Basic {}", crate::Secret::base64(format!("x-access-token:{GITHUB}").as_bytes()));
+                assert_eq!(gesuche[3].kopfwert("Authorization"), Some(basic.as_str()));
+                assert_eq!(gesuche[3].kopfwert("User-Agent"), Some("git/werft-tresor"));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn pruefungen_bei_fehlern_im_netz_und_ohne_repo() {
+                let wurzel = werkstatt("netzfehler");
+                let tresor = tresor(&wurzel, vec![Netzattrappe::antwort(200, br#"{"login": ""}"#), Netzattrappe::antwort(200, br#"{"login": "bot"}"#), Netzattrappe::antwort(500, b"kaputt")]);
+                assert_eq!(tresor.pruefen("", "github-token", GITHUB), (Some(false), "GitHub lehnt ab".into(), String::new()));
+                let ohne = tresor.pruefen("ohne-repo", "github-token", GITHUB);
+                assert_eq!(ohne.1, "angemeldet, darf aber nicht in None schreiben: im Token das Repo freigeben und Contents auf Read and write stellen");
+                assert_eq!(tresor.pruefen("beispiel", "github-token", GITHUB), (Some(false), "GitHub lehnt den Token ab".into(), String::new()));
+                assert_eq!(tresor.pruefen("", "anthropic-key", KI), (Some(false), "Anthropic lehnt ab (Code 0)".into(), String::new()));
+                assert_eq!(tresor.anfrage.gesuche().len(), 4, "ohne Repo kein Gesuch an github.com");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn einlagern_legt_ab_vermerkt_und_loescht_jeden_brief() {
+                let wurzel = werkstatt("einlagern");
+                let briefe = [
+                    brief(&wurzel, "1.json", &format!(r#"{{"art": "anthropic-key", "wert": "{KI}"}}"#)),
+                    brief(&wurzel, "2.json", &format!(r#"{{"art": "crates-token", "projekt": "beispiel", "wert": "{CRATES}"}}"#)),
+                    brief(&wurzel, "3.json", r#"{"art": "geheim", "wert": "zu kurz"}"#),
+                    brief(&wurzel, "4.json", "kein json"),
+                    brief(&wurzel, "5.json", "{}"),
+                    brief(&wurzel, "6.json", r#"{"art": "admin-key", "nachpruefen": true}"#),
+                ];
+                let versteckt = brief(&wurzel, ".7.json", "{}");
+                let tresor = tresor(&wurzel, vec![Netzattrappe::antwort(200, b"{}")]);
+                assert_eq!(tresor.einlagern(), 0);
+                assert!(briefe.iter().all(|pfad| !pfad.exists()), "jeder Brief ist gelöscht");
+                assert!(versteckt.exists(), "Zwischendateien bleiben unberührt");
+                for (datei, wert) in [("srv/pruef/.config/pruef/anthropic-key", KI), ("srv/seite/.config/pruef/anthropic-key", KI), ("srv/freigabe/.config/freigabe/beispiel/crates-token", CRATES)] {
+                    let ziel = wurzel.join(datei);
+                    assert_eq!(fs::read_to_string(&ziel).expect("abgelegt"), format!("{wert}\n"), "{datei}");
+                    assert_eq!(recht(&ziel), 0o600, "{datei}");
+                    assert_eq!(recht(ziel.parent().expect("Ordner")), 0o700, "{datei}");
+                }
+                assert_eq!(recht(&wurzel.join("srv/freigabe")), 0o700, "fehlende Ordner von oben nach unten mit 0700");
+                let mut erwartet = Vec::new();
+                for (ordner, kennung, gruppe) in [
+                    (vec!["srv/pruef", "srv/pruef/.config", "srv/pruef/.config/pruef"], 1002, 2002),
+                    (vec!["srv/seite/.config", "srv/seite/.config/pruef"], 1003, 2003),
+                    (vec!["srv/freigabe", "srv/freigabe/.config", "srv/freigabe/.config/freigabe", "srv/freigabe/.config/freigabe/beispiel"], 1001, 2001),
+                ] {
+                    let (datei, letzter) = match kennung {
+                        1002 => ("srv/pruef/.config/pruef/.anthropic-key.neu", "srv/pruef/.config/pruef"),
+                        1003 => ("srv/seite/.config/pruef/.anthropic-key.neu", "srv/seite/.config/pruef"),
+                        _ => ("srv/freigabe/.config/freigabe/beispiel/.crates-token.neu", "srv/freigabe/.config/freigabe/beispiel"),
+                    };
+                    assert!(ordner.last() == Some(&letzter));
+                    erwartet.extend(ordner.into_iter().map(|teil| (wurzel.join(teil), kennung, gruppe)));
+                    erwartet.push((wurzel.join(datei), kennung, gruppe));
+                }
+                assert_eq!(uebergaben(&tresor), erwartet);
+                let stand = stand(&wurzel);
+                assert_eq!(vermerk(&stand, "_:anthropic-key", "hinweis"), "\"sk-ant-api03-Werft01|defXYZ\"");
+                assert_eq!(vermerk(&stand, "_:anthropic-key", "ok"), "true");
+                assert_eq!(vermerk(&stand, "beispiel:crates-token", "ok"), "null");
+                assert_eq!(vermerk(&stand, "_:admin-key", "pruefung"), "\"kein Schlüssel gespeichert\"");
+                assert_eq!(tresor.anfrage.gesuche().len(), 1);
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn einlagern_ohne_benutzer_legt_nichts_ab_und_loescht_den_brief() {
+                let wurzel = werkstatt("ohne-benutzer");
+                fs::write(wurzel.join("etc/group"), "root:x:0:\n").expect("Gruppen");
+                let pfad = brief(&wurzel, "1.json", &format!(r#"{{"art": "admin-key", "wert": "{ADMIN}"}}"#));
+                let tresor = tresor(&wurzel, Vec::new());
+                assert_eq!(tresor.einlagern(), 0);
+                assert!(!pfad.exists());
+                assert!(!wurzel.join("srv/freigabe").exists());
+                assert!(uebergaben(&tresor).is_empty());
+                assert!(!wurzel.join("srv/auftrag/tresor.json").exists(), "ohne Ablage kein Vermerk");
+                let fehler = crate::Benutzerdatenbank::unter(&wurzel).besitzer("freigabe").expect_err("Gruppe fehlt");
+                assert_eq!(fehler.kind(), std::io::ErrorKind::NotFound);
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn ablegen_ersetzt_atomar_und_folgt_keinem_link() {
+                let wurzel = werkstatt("ablegen");
+                let tresor = tresor(&wurzel, Vec::new());
+                let ziel = wurzel.join("srv/freigabe/.config/freigabe/admin-key");
+                tresor.ablegen(&ziel, "freigabe", "alt").expect("erstes");
+                let fremd = wurzel.join("fremd");
+                fs::write(&fremd, "unberührt").expect("fremd");
+                std::os::unix::fs::symlink(&fremd, ziel.with_file_name(".admin-key.neu")).expect("Link");
+                tresor.ablegen(&ziel, "freigabe", "neu").expect("zweites");
+                assert_eq!(fs::read_to_string(&ziel).expect("lesen"), "neu\n");
+                assert_eq!(fs::read_to_string(&fremd).expect("fremd"), "unberührt");
+                let namen: Vec<String> = fs::read_dir(ziel.parent().expect("Ordner")).expect("lesen").map(|eintrag| eintrag.expect("Eintrag").file_name().to_string_lossy().into_owned()).collect();
+                assert_eq!(namen, ["admin-key"]);
+                assert!(tresor.ablegen(&ziel, "niemand", "x").is_err());
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn entfernen_raeumt_nur_abgemeldete_projekte() {
+                let wurzel = werkstatt("entfernen");
+                for ordner in ["srv/freigabe/.config/freigabe/alt-projekt", "srv/pruef/.config/pruef/projekte/alt-projekt", "srv/freigabe/.config/freigabe/beispiel"] {
+                    fs::create_dir_all(wurzel.join(ordner)).expect("Ordner");
+                }
+                fs::write(wurzel.join("srv/auftrag/tresor.json"), STAND).expect("Stand");
+                let tresor = tresor(&wurzel, Vec::new());
+                let briefe = [
+                    brief(&wurzel, "1.json", r#"{"art": "entfernen", "projekt": "alt-projekt"}"#),
+                    brief(&wurzel, "2.json", r#"{"art": "entfernen", "projekt": "beispiel"}"#),
+                    brief(&wurzel, "3.json", r#"{"art": "entfernen", "projekt": "../etc"}"#),
+                ];
+                let (code, protokoll) = mitschreiben(|| tresor.einlagern());
+                assert_eq!(code, 0);
+                assert!(briefe.iter().all(|pfad| !pfad.exists()));
+                assert!(!wurzel.join("srv/freigabe/.config/freigabe/alt-projekt").exists());
+                assert!(!wurzel.join("srv/pruef/.config/pruef/projekte/alt-projekt").exists());
+                assert!(wurzel.join("srv/freigabe/.config/freigabe/beispiel").is_dir(), "angemeldetes Projekt bleibt");
+                assert!(wurzel.join("etc/passwd").is_file());
+                assert!(protokoll.contains("alt-projekt: 2 Schlüsselordner und 1 Vermerke entfernt"), "{protokoll}");
+                assert!(protokoll.contains("Entfernen von beispiel abgelehnt: Das Projekt ist von der Liste genommen"), "{protokoll}");
+                assert!(protokoll.contains("Entfernen von ../etc abgelehnt: Die Kennung ist gültig"), "{protokoll}");
+                let gelesen = stand(&wurzel);
+                assert!(gelesen.feld("alt-projekt:github-token").is_none());
+                assert!(gelesen.feld("beispiel:crates-token").is_some());
+                assert_eq!(recht(&wurzel.join("srv/auftrag/tresor.json")), 0o644);
+                for (kennung, gut) in
+                    [("a", true), ("a-1", true), (&"a".repeat(40) as &str, true), ("abc\n", true), (&"a".repeat(41), false), ("-a", false), ("A", false), ("", false), ("a/b", false), ("ä", false)]
+                {
+                    assert_eq!(Raeumer::gueltig(kennung), gut, "{kennung:?}");
+                }
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn bestand_prueft_jeden_gespeicherten_schluessel() {
+                let wurzel = werkstatt("bestand");
+                for (datei, wert) in [("srv/pruef/.config/pruef/anthropic-key", format!("  {KI}\n\n")), ("srv/freigabe/.config/freigabe/beispiel/crates-token", CRATES.to_string())] {
+                    let ziel = wurzel.join(datei);
+                    fs::create_dir_all(ziel.parent().expect("Ordner")).expect("Ordner");
+                    fs::write(ziel, wert).expect("Schlüssel");
+                }
+                let tresor = tresor(&wurzel, vec![Netzattrappe::antwort(200, b"{}")]);
+                assert_eq!(tresor.bestand(), 0);
+                let gelesen = stand(&wurzel);
+                let JsonWert::Tafel(paare) = &gelesen else { panic!("Tafel") };
+                assert_eq!(paare.iter().map(|(platz, _)| platz.as_str()).collect::<Vec<_>>(), ["_:anthropic-key", "beispiel:crates-token"]);
+                assert_eq!(vermerk(&gelesen, "_:anthropic-key", "hinweis"), "\"sk-ant-api03-Werft01|defXYZ\"", "Wert ohne Leerraum wie strip()");
+                assert_eq!(tresor.anfrage.gesuche()[0].kopfwert("x-api-key"), Some(KI));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn schluessel_erscheinen_nie_im_protokoll() {
+                let wurzel = werkstatt("protokoll");
+                brief(&wurzel, "1.json", &format!(r#"{{"art": "crates-token", "wert": "{OHNE_PRAEFIX}"}}"#));
+                brief(&wurzel, "2.json", &format!(r#"{{"art": "github-token", "projekt": "beispiel", "wert": "{GITHUB}"}}"#));
+                let tresor = tresor(&wurzel, vec![Netzattrappe::antwort(200, br#"{"login": "bot"}"#), Netzattrappe::antwort(200, b"")]);
+                let (code, protokoll) = mitschreiben(|| tresor.einlagern());
+                assert_eq!(code, 0);
+                assert!(protokoll.contains("_:crates-token: liegt drin"), "das Protokoll wurde geschrieben: {protokoll}");
+                assert!(protokoll.contains("beispiel:github-token: funktioniert, darf schreiben"), "{protokoll}");
+                let basic = crate::Secret::base64(format!("x-access-token:{GITHUB}").as_bytes());
+                for geheim in [OHNE_PRAEFIX, GITHUB, basic.as_str(), &OHNE_PRAEFIX[..20]] {
+                    assert!(!protokoll.contains(geheim), "{geheim} im Protokoll: {protokoll}");
+                }
+                assert_eq!(fs::read_to_string(wurzel.join("srv/freigabe/.config/freigabe/crates-token")).expect("abgelegt"), format!("{OHNE_PRAEFIX}\n"));
+                let roh = Log::roh("Tresor", "vermerkt", &[("wo", OHNE_PRAEFIX)]);
+                assert!(roh.zeile().contains(OHNE_PRAEFIX), "Gegenprobe: ungereinigt stünde der Schlüssel in der Zeile");
+                assert!(!roh.broken().is_empty(), "Gegenprobe: die Regel des Protokolls erkennt den Schlüssel");
+                let (_, gegenprobe) = mitschreiben(|| Tresor::<Netzattrappe, Schluesselbund>::log("vermerkt", &[("wo", OHNE_PRAEFIX)]));
+                assert!(!gegenprobe.contains(OHNE_PRAEFIX) && gegenprobe.contains("wo=***"), "{gegenprobe}");
+                let ungesehen = "Ungesehen0123456789abcdefQQ";
+                let (_, leck) = mitschreiben(|| Tresor::<Netzattrappe, Schluesselbund>::log("vermerkt", &[("wo", ungesehen)]));
+                assert!(leck.contains(ungesehen), "Gegenprobe: ohne Log::verbergen fände die Mitschrift den Schlüssel: {leck}");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn werft_kennt_tresor_und_tresor_bestand() {
+                assert!(Werft.broken().is_empty());
+                assert!(Werft::suchen("tresor").is_some());
+                assert!(Werft::suchen("tresor-bestand").is_some());
+                assert!(Werft::suchen("tresorbestand").is_some());
+                assert_eq!(Werft::ausfuehren(&["tresor".into(), "x".into()], &mut Vec::new()).expect("Befehl"), Err(TresorBefehl::EINLAGERN.to_string()));
+                assert_eq!(Werft::ausfuehren(&["tresor-bestand".into(), "x".into()], &mut Vec::new()).expect("Befehl"), Err(TresorBefehl::BESTAND.to_string()));
+                assert!(Brief::lesen(PathBuf::from("/gibt/es/nicht.json")).inhalt.is_err());
+            }
         }
     }
 }

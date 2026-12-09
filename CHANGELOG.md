@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.13 (2026-12-09)
+
+- Tresor in Rust ist neu: Mit `werft tresor` lagerst du Schlüssel sicher ein, und `werft tresor-bestand` zeigt, was im Tresor liegt.
+- Der Tresor prüft Schlüssel vor dem Einlagern bei GitHub und Anthropic, und Schlüssel landen nie im Protokoll.
+- Das Ausgabeformat ist unverändert zur bisherigen Python-Version, und die Dateien bleiben kompatibel.
+- Ein Schlüssel mit Zeilenende am Ende wird wie in Python übernommen, und ein Schlüssel, der kein Text ist, wird jetzt abgelehnt.
+
 ## 0.1.12 (2026-12-09)
 
 - Neu: `werft standard` führt die Standardprüfung je Sprache aus, hält eine Zeitgrenze ein und schreibt Protokolle sowie die Statusdatei `status.json`.
