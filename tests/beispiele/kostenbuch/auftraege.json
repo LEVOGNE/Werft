@@ -1,0 +1,12 @@
+[
+ {"fall": "mitziel", "kennung": "werft", "auftrag": {"id": "a1", "teile": [{"status": "veröffentlicht"}, {"status": "veröffentlicht"}, {"status": "offen"}, {"status": "offen"}], "ziel": {"name": "Werft", "abschnitt": 2, "von": 5}}},
+ {"fall": "ohneziel", "kennung": "alpha", "auftrag": {"id": "b7", "teile": [{"status": "veröffentlicht"}, {"status": "offen"}]}},
+ {"fall": "ohneteile", "kennung": "alpha", "auftrag": {"id": "b7", "teile": []}},
+ {"fall": "keinebuchung", "kennung": "alpha", "auftrag": {"id": "zz", "teile": [{"status": "offen"}]}},
+ {"fall": "nurziel", "kennung": "werft", "auftrag": {"id": "neu", "teile": [{"status": "offen"}], "ziel": {"name": "Werft", "abschnitt": 3, "von": 4}}},
+ {"fall": "ziel-erster-abschnitt", "kennung": "werft", "auftrag": {"id": "neu", "teile": [], "ziel": {"name": "Werft", "abschnitt": 1, "von": 4}}},
+ {"fall": "ziel-ohne-von", "kennung": "werft", "auftrag": {"id": "a1", "teile": [{"status": "veröffentlicht"}], "ziel": {"name": "Werft", "abschnitt": 2, "von": 0}}},
+ {"fall": "fremdes-projekt", "kennung": "gibtesnicht", "auftrag": {"id": "a1", "teile": [{"status": "veröffentlicht"}]}},
+ {"fall": "ohne-id", "kennung": "werft", "auftrag": {"teile": []}},
+ {"fall": "kein-auftrag", "kennung": "werft", "auftrag": null}
+]

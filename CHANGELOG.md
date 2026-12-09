@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.28 (2026-12-09)
+
+- Neu: Das Kostenbuch gibt es jetzt auch in Rust. Es liest dieselben Dateien wie bisher und liefert Gesamt- und Projektberichte sowie Hochrechnungen je Projekt und Auftrag.
+- Kaputte Zeilen, ungültige Zeichen und unlesbare Dateien werden übersprungen, statt das Programm zum Absturz zu bringen.
+- Geändert: Summen werden immer als Kommazahl ausgegeben, etwa `3.0` statt `3`. Zeitangaben, die keine Zahl sind, zählen als 0.
+- Noch nicht enthalten: Buchungen schreiben.
+
+## Unveröffentlicht
+
+- Das Kostenbuch gibt es jetzt auch in Rust (`Kostenbuch`, Schicht Speicher). Es liest dieselben Dateien wie Python, merkt sich jede Datei, bis sich Größe oder Zeit ändern, und rechnet `bericht` (gesamt und je Projekt) und `hochrechnung` (je Projekt und Auftrag) mit denselben Zahlen wie Python. Kaputte oder fremde Zeilen werden übersprungen, nie ein Absturz. Python läuft unverändert weiter.
+
 ## 0.1.27 (2026-12-09)
 
 - `werft seite` nimmt Verbindungen nur noch verschlüsselt über TLS 1.2 oder 1.3 an. Klartextverbindungen werden abgewiesen.

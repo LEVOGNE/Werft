@@ -807,6 +807,7 @@ impl Ort {
         &[(Self::PRUEF, "/srv/pruef/strecke/tagebuch.jsonl"), (Self::SEITENHEIM, "/srv/seite/tagebuch.jsonl"), (Self::FREIGABEHEIM, "/srv/auftrag/tagebuch.jsonl")];
     const KASSE: &'static str = "/srv/pruef/strecke/ki-kasse.json";
     const KASSEN: &'static [(&'static str, &'static str)] = &[(Self::PRUEF, Self::KASSE), (Self::SEITENHEIM, "/srv/seite/ki-kasse.json")];
+    const KOSTENBUECHER: &'static [(&'static str, &'static str)] = &[(Self::PRUEF, "/srv/pruef/strecke/kostenbuch.jsonl"), (Self::SEITENHEIM, "/srv/seite/kostenbuch.jsonl")];
 
     fn umgebung() -> Result<Self, String> {
         let code = env::current_exe().and_then(fs::canonicalize).ok().and_then(|programm| programm.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from(Self::PROGRAMM));
@@ -5542,7 +5543,305 @@ impl Warteschlange {
     }
 }
 
-parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse, Paket, Stand, Anweisungen, Warteschlange);
+type Kostenstand = BTreeMap<PathBuf, ((u64, i64, i64), Arc<Vec<Arc<Buchung>>>)>;
+
+#[derive(Clone)]
+#[cfg_attr(not(test), expect(dead_code))]
+struct Buchung {
+    betrag: f64,
+    zeit: f64,
+    daten: JsonWert,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Buchung {
+    fn lesen(zeile: &str) -> Option<Self> {
+        let daten = JsonLeser::lesen(zeile.as_bytes()).ok()?;
+        let betrag = Kostenbuch::zahl(daten.feld("betrag")?)?;
+        let zeit = daten.feld("zeit").and_then(Kostenbuch::zahl).unwrap_or(0.0);
+        Some(Self { betrag, zeit, daten })
+    }
+
+    fn feld(&self, name: &str) -> Option<&JsonWert> {
+        self.daten.feld(name)
+    }
+
+    fn gehoert(&self, name: &str, wert: &JsonWert) -> bool {
+        self.feld(name).is_some_and(|eigener| Kostenbuch::gleich(eigener, wert))
+    }
+
+    fn teil(&self) -> Option<i64> {
+        match self.feld("teil")? {
+            JsonWert::Ganz(ziffern) => ziffern.parse().ok(),
+            JsonWert::Wahrheit(wahr) => Some(i64::from(*wahr)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+struct Kostenposten {
+    titel: JsonWert,
+    abschnitt: JsonWert,
+    ziel: JsonWert,
+    betrag: f64,
+    teile: BTreeMap<i64, f64>,
+    erste: f64,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+struct Kostenbuch {
+    quellen: Vec<PathBuf>,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Kostenbuch {
+    const VORHER: &'static str = "vor dem Kostenbuch";
+    const OHNE: &'static str = "ohne Auftrag (Roadmap, Momentaufnahme, Gespräch, Reparatur)";
+    const UNBEKANNT: &'static str = "unbekannt";
+    const FERTIG: &'static str = "veröffentlicht";
+
+    fn standard() -> Self {
+        Self::neu(Ort::KOSTENBUECHER.iter().map(|(_, datei)| PathBuf::from(datei)).collect())
+    }
+
+    fn neu(quellen: Vec<PathBuf>) -> Self {
+        Self { quellen }
+    }
+
+    fn gelesen() -> MutexGuard<'static, Kostenstand> {
+        static GELESEN: Mutex<Kostenstand> = Mutex::new(BTreeMap::new());
+        GELESEN.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn zeilen(&self) -> Vec<Arc<Buchung>> {
+        let mut alle = Vec::new();
+        for datei in &self.quellen {
+            let Ok(stand) = fs::metadata(datei) else { continue };
+            let marke = (stand.len(), std::os::unix::fs::MetadataExt::mtime(&stand), std::os::unix::fs::MetadataExt::mtime_nsec(&stand));
+            let gemerkt = Self::gelesen().get(datei).filter(|(alt, _)| *alt == marke).map(|(_, eintraege)| Arc::clone(eintraege));
+            let eintraege = match gemerkt {
+                Some(eintraege) => eintraege,
+                None => {
+                    let roh = match fs::read(datei) {
+                        Ok(roh) => roh,
+                        Err(fehler) => {
+                            Self::log("unlesbar", &[("datei", &datei.to_string_lossy()), ("grund", &fehler.to_string())]);
+                            continue;
+                        }
+                    };
+                    let text = String::from_utf8_lossy(&roh);
+                    let eintraege = Arc::new(Tagebuch::zeilen(&text).into_iter().filter_map(Buchung::lesen).map(Arc::new).collect::<Vec<_>>());
+                    Self::gelesen().insert(datei.clone(), (marke, Arc::clone(&eintraege)));
+                    eintraege
+                }
+            };
+            alle.extend(eintraege.iter().cloned());
+        }
+        alle.sort_by(|links, rechts| links.zeit.total_cmp(&rechts.zeit));
+        alle
+    }
+
+    fn zahl(wert: &JsonWert) -> Option<f64> {
+        match wert {
+            JsonWert::Wahrheit(wahr) => Some(f64::from(u8::from(*wahr))),
+            JsonWert::Ganz(ziffern) => ziffern.parse().ok(),
+            JsonWert::Komma(zahl) => Some(*zahl),
+            _ => None,
+        }
+    }
+
+    fn wahr(wert: Option<&JsonWert>) -> bool {
+        match wert {
+            None | Some(JsonWert::Nichts) => false,
+            Some(JsonWert::Wahrheit(wahr)) => *wahr,
+            Some(JsonWert::Ganz(ziffern)) => ziffern.bytes().any(|byte| matches!(byte, b'1'..=b'9')),
+            Some(JsonWert::Komma(zahl)) => *zahl != 0.0,
+            Some(JsonWert::Text(text)) => !text.is_empty(),
+            Some(JsonWert::Liste(werte)) => !werte.is_empty(),
+            Some(JsonWert::Tafel(paare)) => !paare.is_empty(),
+        }
+    }
+
+    fn gleich(links: &JsonWert, rechts: &JsonWert) -> bool {
+        match (links, rechts) {
+            (JsonWert::Text(links), JsonWert::Text(rechts)) => links == rechts,
+            _ => matches!((Self::zahl(links), Self::zahl(rechts)), (Some(links), Some(rechts)) if links == rechts),
+        }
+    }
+
+    fn schluessel(wert: Option<&JsonWert>) -> String {
+        match wert {
+            Some(JsonWert::Text(text)) if !text.is_empty() => text.clone(),
+            Some(JsonWert::Ganz(_) | JsonWert::Komma(_)) if Self::wahr(wert) => wert.map_or_else(String::new, |wert| JsonSchreiber::ZEILE.text(wert)),
+            Some(JsonWert::Wahrheit(true)) => "True".to_owned(),
+            _ => Self::UNBEKANNT.to_owned(),
+        }
+    }
+
+    fn anzeige(wert: Option<&JsonWert>, vorgabe: &str) -> String {
+        match wert {
+            None => vorgabe.to_owned(),
+            Some(JsonWert::Nichts) => "None".to_owned(),
+            Some(JsonWert::Text(text)) => text.clone(),
+            Some(JsonWert::Wahrheit(wahr)) => (if *wahr { "True" } else { "False" }).to_owned(),
+            Some(wert) => JsonSchreiber::ZEILE.text(wert),
+        }
+    }
+
+    fn tafel(paare: Vec<(&str, JsonWert)>) -> JsonWert {
+        JsonWert::Tafel(paare.into_iter().map(|(name, wert)| (name.to_owned(), wert)).collect())
+    }
+
+    fn gerundet(summe: f64) -> JsonWert {
+        JsonWert::Komma(Projektliste::runden(summe))
+    }
+
+    fn summe(werte: impl Iterator<Item = f64>) -> JsonWert {
+        let mut zahl = 0.0;
+        let mut leer = true;
+        for wert in werte {
+            zahl += wert;
+            leer = false;
+        }
+        if leer { JsonWert::Ganz("0".to_owned()) } else { Self::gerundet(zahl) }
+    }
+
+    fn je(zeilen: &[Arc<Buchung>], name: &str) -> JsonWert {
+        let mut werte: Vec<(String, f64)> = Vec::new();
+        let mut stellen: HashMap<String, usize> = HashMap::new();
+        for buchung in zeilen {
+            let schluessel = Self::schluessel(buchung.feld(name));
+            match stellen.get(&schluessel) {
+                Some(&stelle) => werte[stelle].1 += buchung.betrag,
+                None => {
+                    stellen.insert(schluessel.clone(), werte.len());
+                    werte.push((schluessel, buchung.betrag));
+                }
+            }
+        }
+        werte.sort_by(|links, rechts| (-links.1).total_cmp(&(-rechts.1)));
+        JsonWert::Tafel(werte.into_iter().map(|(schluessel, betrag)| (schluessel, Self::gerundet(betrag))).collect())
+    }
+
+    fn bericht(&self, kennung: Option<&str>) -> JsonWert {
+        let zeilen: Vec<Arc<Buchung>> =
+            self.zeilen().into_iter().filter(|buchung| kennung.is_none_or(|kennung| buchung.feld("konto").is_some_and(|konto| matches!(konto, JsonWert::Text(text) if text == kennung)))).collect();
+        let mut posten: Vec<Kostenposten> = Vec::new();
+        let mut stellen: HashMap<String, usize> = HashMap::new();
+        for buchung in &zeilen {
+            let (schluessel, titel) = if matches!(buchung.feld("art"), Some(JsonWert::Text(art)) if art == "vorher") {
+                let titel = match buchung.feld("titel") {
+                    Some(titel) if Self::wahr(Some(titel)) => titel.clone(),
+                    _ => JsonWert::Text(Self::VORHER.to_owned()),
+                };
+                (format!("vorher-{}-{}", Self::anzeige(buchung.feld("konto"), "None"), Self::anzeige(buchung.feld("ziel"), "")), titel)
+            } else if Self::wahr(buchung.feld("auftrag")) {
+                (Self::anzeige(buchung.feld("auftrag"), ""), buchung.feld("titel").cloned().unwrap_or_else(|| JsonWert::Text(String::new())))
+            } else {
+                ("ohne".to_owned(), JsonWert::Text(Self::OHNE.to_owned()))
+            };
+            let stelle = *stellen.entry(schluessel).or_insert_with(|| {
+                posten.push(Kostenposten {
+                    titel,
+                    abschnitt: buchung.feld("abschnitt").cloned().unwrap_or(JsonWert::Nichts),
+                    ziel: buchung.feld("ziel").cloned().unwrap_or(JsonWert::Nichts),
+                    betrag: 0.0,
+                    teile: BTreeMap::new(),
+                    erste: buchung.zeit,
+                });
+                posten.len() - 1
+            });
+            posten[stelle].betrag += buchung.betrag;
+            if let Some(teil) = buchung.teil() {
+                *posten[stelle].teile.entry(teil).or_insert(0.0) += buchung.betrag;
+            }
+        }
+        posten.sort_by(|links, rechts| links.erste.total_cmp(&rechts.erste));
+        let posten = posten
+            .into_iter()
+            .map(|eintrag| {
+                let teile = eintrag.teile.iter().map(|(nummer, betrag)| JsonWert::Liste(vec![JsonWert::Ganz(nummer.saturating_add(1).to_string()), Self::gerundet(*betrag)])).collect();
+                Self::tafel(vec![("titel", eintrag.titel), ("abschnitt", eintrag.abschnitt), ("ziel", eintrag.ziel), ("betrag", Self::gerundet(eintrag.betrag)), ("teile", JsonWert::Liste(teile))])
+            })
+            .collect();
+        Self::tafel(vec![
+            ("gesamt", Self::summe(zeilen.iter().map(|buchung| buchung.betrag))),
+            ("seit", zeilen.first().map_or(JsonWert::Nichts, |buchung| buchung.feld("zeit").cloned().unwrap_or(JsonWert::Nichts))),
+            ("buchungen", JsonWert::Ganz(zeilen.len().to_string())),
+            ("projekte", Self::je(&zeilen, "konto")),
+            ("modelle", Self::je(&zeilen, "modell")),
+            ("ziele", Self::je(&zeilen, "ziel")),
+            ("zeitraeume", Self::je(&zeilen, "zeitraum")),
+            ("posten", JsonWert::Liste(posten)),
+        ])
+    }
+
+    fn hochrechnung(&self, kennung: &str, auftrag: &JsonWert) -> Option<JsonWert> {
+        let id = auftrag.feld("id").filter(|id| Self::wahr(Some(id)))?;
+        let eigene: Vec<Arc<Buchung>> = self.zeilen().into_iter().filter(|buchung| matches!(buchung.feld("konto"), Some(JsonWert::Text(konto)) if konto == kennung)).collect();
+        let mut je_teil_summe: BTreeMap<i64, f64> = BTreeMap::new();
+        for buchung in eigene.iter().filter(|buchung| buchung.gehoert("auftrag", id)) {
+            if let Some(teil) = buchung.teil() {
+                *je_teil_summe.entry(teil).or_insert(0.0) += buchung.betrag;
+            }
+        }
+        let bisher_auftrag = eigene.iter().filter(|buchung| buchung.gehoert("auftrag", id)).map(|buchung| buchung.betrag);
+        let bisher_auftrag_summe: f64 = bisher_auftrag.clone().sum::<f64>() + 0.0;
+        let teile: &[JsonWert] = match auftrag.feld("teile") {
+            Some(JsonWert::Liste(teile)) => teile,
+            _ => &[],
+        };
+        let fertig: Vec<i64> = teile
+            .iter()
+            .enumerate()
+            .filter(|(_, teil)| matches!(teil.feld("status"), Some(JsonWert::Text(status)) if status == Self::FERTIG))
+            .filter_map(|(nummer, _)| i64::try_from(nummer).ok())
+            .collect();
+        let gemessen: Vec<f64> = fertig.iter().filter_map(|nummer| je_teil_summe.get(nummer).copied()).collect();
+        let je_teil = (!gemessen.is_empty()).then(|| gemessen.iter().sum::<f64>() / gemessen.len() as f64);
+        let offen = (teile.len() - fertig.len()) as f64;
+        let gesamt = je_teil.map(|je_teil| bisher_auftrag_summe + je_teil * offen);
+        let mut ergebnis = Self::tafel(vec![
+            ("bisher", Self::summe(bisher_auftrag)),
+            ("fertig", JsonWert::Ganz(fertig.len().to_string())),
+            ("teile", JsonWert::Ganz(teile.len().to_string())),
+            ("je_teil", je_teil.map_or(JsonWert::Nichts, Self::gerundet)),
+            ("gesamt", gesamt.map_or(JsonWert::Nichts, Self::gerundet)),
+            ("ziel", JsonWert::Nichts),
+        ]);
+        let Some(ziel) = auftrag.feld("ziel").filter(|ziel| Self::wahr(ziel.feld("von"))) else { return Some(ergebnis) };
+        let (Some(name), Some(abschnitt), Some(von)) = (ziel.feld("name"), ziel.feld("abschnitt"), ziel.feld("von")) else { return Some(ergebnis) };
+        let (Some(abschnitt_zahl), Some(von_zahl)) = (Self::zahl(abschnitt), Self::zahl(von)) else { return Some(ergebnis) };
+        let bisher: f64 = eigene.iter().filter(|buchung| buchung.gehoert("ziel", name)).map(|buchung| buchung.betrag).sum::<f64>() + 0.0;
+        let anteil = if teile.is_empty() { 0.0 } else { fertig.len() as f64 / teile.len() as f64 };
+        let geschafft = abschnitt_zahl - 1.0 + anteil;
+        if geschafft <= 0.0 || bisher <= 0.0 {
+            return Some(ergebnis);
+        }
+        let je_abschnitt = bisher / geschafft;
+        if gesamt.is_none() {
+            ergebnis.setzen("gesamt", Self::gerundet(bisher_auftrag_summe.max(je_abschnitt)));
+        }
+        let ziel_gesamt = je_abschnitt * von_zahl;
+        ergebnis.setzen(
+            "ziel",
+            Self::tafel(vec![
+                ("name", name.clone()),
+                ("bisher", Self::gerundet(bisher)),
+                ("je_abschnitt", Self::gerundet(je_abschnitt)),
+                ("gesamt", Self::gerundet(ziel_gesamt)),
+                ("rest", Self::gerundet(ziel_gesamt - bisher)),
+                ("geschafft", Self::gerundet(geschafft)),
+                ("abschnitt", abschnitt.clone()),
+                ("von", von.clone()),
+            ]),
+        );
+        Some(ergebnis)
+    }
+}
+
+parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse, Paket, Stand, Anweisungen, Warteschlange, Buchung, Kostenposten, Kostenbuch);
 
 struct Projekt {
     kennung: String,
@@ -17729,6 +18028,131 @@ mod tests {
             }
             fs::remove_dir_all(&ordner).expect("aufräumen");
         }
+
+        mod kostenbuch {
+            use std::{fs, path::PathBuf, sync::Arc};
+
+            use crate::{JsonLeser, JsonSchreiber, JsonWert, Kostenbuch, Ort};
+
+            const PRUEF: &[u8] = include_bytes!("../tests/beispiele/kostenbuch/pruef.jsonl");
+            const SEITE: &[u8] = include_bytes!("../tests/beispiele/kostenbuch/seite.jsonl");
+            const AUFTRAEGE: &[u8] = include_bytes!("../tests/beispiele/kostenbuch/auftraege.json");
+            const ERWARTET: &[u8] = include_bytes!("../tests/beispiele/kostenbuch/erwartet.json");
+            const STRECKE: &str = include_str!("../strecke/strecke.py");
+
+            fn aufbau(name: &str, pruef: &[u8], seite: &[u8]) -> (PathBuf, Kostenbuch) {
+                let ordner = super::super::ordner(name);
+                let (eine, andere) = (ordner.join("pruef.jsonl"), ordner.join("seite.jsonl"));
+                fs::write(&eine, pruef).expect("schreiben");
+                fs::write(&andere, seite).expect("schreiben");
+                (ordner, Kostenbuch::neu(vec![eine, andere]))
+            }
+
+            fn erwartet() -> JsonWert {
+                JsonLeser::lesen(ERWARTET).expect("erwartet.json")
+            }
+
+            fn text(wert: &JsonWert) -> String {
+                JsonSchreiber::ZEILE.text(wert)
+            }
+
+            fn feld<'a>(wert: &'a JsonWert, name: &str) -> &'a JsonWert {
+                wert.feld(name).unwrap_or_else(|| panic!("Feld {name} fehlt"))
+            }
+
+            #[test]
+            fn die_dateien_sind_wortgleich_die_von_python() {
+                let zeile = r#"KOSTENBUECHER = {PRUEF: STRECKE / "kostenbuch.jsonl", SEITENHEIM: SEITENHEIM / "kostenbuch.jsonl"}"#;
+                assert!(STRECKE.contains(zeile));
+                assert!(STRECKE.contains(r#"PRUEF = Path("/srv/pruef")"#) && STRECKE.contains(r#"SEITENHEIM = Path("/srv/seite")"#));
+                assert!(STRECKE.contains(r#"STRECKE = PRUEF / "strecke""#));
+                let soll: Vec<PathBuf> = vec!["/srv/pruef/strecke/kostenbuch.jsonl".into(), "/srv/seite/kostenbuch.jsonl".into()];
+                assert_eq!(Kostenbuch::standard().quellen, soll);
+                assert_eq!(Ort::KOSTENBUECHER.len(), 2);
+            }
+
+            #[test]
+            fn bericht_gesamt_und_je_projekt_gleicht_python_zeichen_fuer_zeichen() {
+                let (ordner, buch) = aufbau("kostenbuch-bericht", PRUEF, SEITE);
+                let erwartet = erwartet();
+                assert_eq!(text(&buch.bericht(None)), text(feld(&erwartet, "gesamt")));
+                let Some(JsonWert::Tafel(projekte)) = erwartet.feld("projekte") else { panic!("projekte") };
+                assert_eq!(projekte.len(), 4);
+                for (kennung, soll) in projekte {
+                    assert_eq!(text(&buch.bericht(Some(kennung))), text(soll), "{kennung}");
+                }
+                fs::remove_dir_all(&ordner).expect("aufräumen");
+            }
+
+            #[test]
+            fn hochrechnung_je_projekt_und_auftrag_gleicht_python_zeichen_fuer_zeichen() {
+                let (ordner, buch) = aufbau("kostenbuch-hochrechnung", PRUEF, SEITE);
+                let erwartet = erwartet();
+                let Ok(JsonWert::Liste(faelle)) = JsonLeser::lesen(AUFTRAEGE) else { panic!("auftraege.json") };
+                assert_eq!(faelle.len(), 10);
+                let mut mit_ziel = 0;
+                for fall in &faelle {
+                    let (Some(JsonWert::Text(name)), Some(JsonWert::Text(kennung)), Some(auftrag)) = (fall.feld("fall"), fall.feld("kennung"), fall.feld("auftrag")) else { panic!("Fall") };
+                    let soll = feld(feld(&erwartet, "hochrechnung"), name);
+                    let ist = buch.hochrechnung(kennung, auftrag).unwrap_or(JsonWert::Nichts);
+                    assert_eq!(text(&ist), text(soll), "{name}");
+                    mit_ziel += usize::from(matches!(ist.feld("ziel"), Some(JsonWert::Tafel(_))));
+                }
+                assert_eq!(mit_ziel, 2, "zwei Fälle rechnen das Ziel vor");
+                fs::remove_dir_all(&ordner).expect("aufräumen");
+            }
+
+            #[test]
+            fn fremde_zeilen_und_kaputte_bytes_aendern_nichts() {
+                let mut pruef = PRUEF.to_vec();
+                pruef.extend_from_slice(
+                    b"\xff\xfe kaputt\n{\"betrag\": 1.0, \"konto\": \"werft\"\n[]\nnull\n\"text\"\n{\"betrag\": null}\n{\"betrag\": [1]}\n{\"betrag\": {}}\n\r\n\n{\"betrag\": \"3\"}\n",
+                );
+                let (ordner, buch) = aufbau("kostenbuch-fremd", &pruef, SEITE);
+                let erwartet = erwartet();
+                assert_eq!(text(&buch.bericht(None)), text(feld(&erwartet, "gesamt")));
+                assert_eq!(text(&buch.bericht(Some("alpha"))), text(feld(feld(&erwartet, "projekte"), "alpha")));
+                let Some(JsonWert::Ganz(zahl)) = feld(&erwartet, "gesamt").feld("buchungen") else { panic!("Zahl") };
+                assert_eq!(zahl, "16");
+                fs::remove_dir_all(&ordner).expect("aufräumen");
+            }
+
+            #[test]
+            fn ohne_dateien_oder_mit_verzeichnissen_bleibt_das_buch_leer() {
+                let ordner = super::super::ordner("kostenbuch-leer");
+                fs::create_dir_all(ordner.join("verzeichnis.jsonl")).expect("Ordner");
+                let buch = Kostenbuch::neu(vec![ordner.join("fehlt.jsonl"), ordner.join("verzeichnis.jsonl")]);
+                assert!(buch.zeilen().is_empty());
+                let bericht = buch.bericht(None);
+                assert_eq!(text(&bericht), r#"{"gesamt": 0, "seit": null, "buchungen": 0, "projekte": {}, "modelle": {}, "ziele": {}, "zeitraeume": {}, "posten": []}"#);
+                assert_eq!(text(&buch.bericht(Some("x"))), text(&bericht));
+                let auftrag = JsonLeser::lesen(br#"{"id": "a", "teile": []}"#).expect("Auftrag");
+                assert_eq!(text(&buch.hochrechnung("x", &auftrag).expect("Ergebnis")), r#"{"bisher": 0, "fertig": 0, "teile": 0, "je_teil": null, "gesamt": null, "ziel": null}"#);
+                assert!(Kostenbuch::neu(Vec::new()).bericht(None).feld("posten").is_some());
+                fs::remove_dir_all(&ordner).expect("aufräumen");
+            }
+
+            #[test]
+            fn zwischenspeicher_je_datei_liest_nur_bei_neuer_marke_und_hat_eine_gegenprobe() {
+                let (ordner, buch) = aufbau("kostenbuch-speicher", PRUEF, SEITE);
+                let erste = buch.zeilen();
+                let zweite = buch.zeilen();
+                assert_eq!(erste.len(), zweite.len());
+                assert!(erste.iter().zip(&zweite).all(|(links, rechts)| Arc::ptr_eq(links, rechts)), "unveränderte Dateien werden nicht neu gelesen");
+                let gleiche_marke = Kostenbuch::neu(vec![ordner.join("pruef.jsonl")]);
+                assert!(gleiche_marke.zeilen().iter().all(|zeile| erste.iter().any(|alt| Arc::ptr_eq(alt, zeile))), "der Zwischenspeicher gilt je Datei und für jedes Buch");
+                let mut neu = PRUEF.to_vec();
+                neu.extend_from_slice(b"{\"zeit\": 1796900000.0, \"konto\": \"werft\", \"betrag\": 100.0}\n");
+                fs::write(ordner.join("pruef.jsonl"), &neu).expect("schreiben");
+                let danach = buch.zeilen();
+                assert_eq!(danach.len(), erste.len() + 1, "eine neue Größe löst das erneute Lesen aus");
+                assert!(!danach.iter().zip(&erste).all(|(links, rechts)| Arc::ptr_eq(links, rechts)));
+                assert!(text(feld(&buch.bericht(None), "projekte")).contains("119.85"));
+                fs::remove_file(ordner.join("pruef.jsonl")).expect("löschen");
+                assert_eq!(buch.zeilen().len(), 4, "eine verschwundene Datei wird übersprungen");
+                fs::remove_dir_all(&ordner).expect("aufräumen");
+            }
+        }
     }
 
     mod leser {
@@ -18833,6 +19257,248 @@ mod tests {
 
         const MITTWOCH: i64 = 1_796_817_600;
         const KONTEN: [&str; 4] = ["beispiel", "chat", "ölmühle", "neu"];
+
+        mod kostenbuch {
+            use std::{fs, path::PathBuf};
+
+            use super::{KONTEN, verderben, wert};
+            use crate::{Dice, JsonSchreiber, JsonWert, Kostenbuch};
+
+            const AUFTRAEGE: [&str; 3] = ["a1", "a2", "b7"];
+            const MODELLE: [&str; 4] = ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", ""];
+
+            struct Zufall {
+                roh: Vec<u8>,
+                gueltig: usize,
+                summe: f64,
+                je_konto: Vec<usize>,
+                auftrag: f64,
+            }
+
+            fn paar(name: &str, wert: JsonWert) -> (String, JsonWert) {
+                (name.to_owned(), wert)
+            }
+
+            fn buchung(dice: &mut Dice) -> (JsonWert, f64, usize, bool) {
+                let betrag = dice.bis(100_000) as f64 / 100.0;
+                let konto = dice.bis(KONTEN.len() as u64) as usize;
+                let auftrag = dice.bis(3) != 0;
+                let mut paare = vec![paar("betrag", JsonWert::Komma(betrag)), paar("konto", JsonWert::Text(KONTEN[konto].to_owned()))];
+                if dice.bis(5) != 0 {
+                    paare.push(paar("zeit", JsonWert::Komma(1_796_000_000.0 + dice.bis(10_000_000) as f64 / 10.0)));
+                }
+                paare.push(paar("modell", if dice.bis(4) == 0 { JsonWert::Nichts } else { JsonWert::Text(MODELLE[dice.bis(4) as usize].to_owned()) }));
+                if dice.bis(3) != 0 {
+                    paare.push(paar("zeitraum", JsonWert::Text(["2026-11", "2026-12"][dice.bis(2) as usize].to_owned())));
+                }
+                if dice.bis(6) == 0 {
+                    paare.push(paar("art", JsonWert::Text("vorher".to_owned())));
+                }
+                let gruppe = AUFTRAEGE[dice.bis(3) as usize];
+                if auftrag {
+                    paare.push(paar("auftrag", JsonWert::Text(gruppe.to_owned())));
+                    paare.push(paar("titel", JsonWert::Text(format!("Auftrag {gruppe}"))));
+                    if dice.bis(2) == 0 {
+                        paare.push(paar("teil", JsonWert::Ganz(dice.bis(5).to_string())));
+                    }
+                }
+                if dice.bis(3) == 0 {
+                    paare.push(paar("ziel", JsonWert::Text("Ziel".to_owned())));
+                    paare.push(paar("abschnitt", JsonWert::Ganz((1 + dice.bis(4)).to_string())));
+                }
+                (JsonWert::Tafel(paare), betrag, konto, auftrag && gruppe == "a1")
+            }
+
+            fn gueltig(wert: &JsonWert) -> bool {
+                matches!(wert.feld("betrag"), Some(JsonWert::Ganz(_) | JsonWert::Komma(_) | JsonWert::Wahrheit(_)))
+            }
+
+            fn zufallsbuch(dice: &mut Dice, verdorben: bool) -> Zufall {
+                let mut zufall = Zufall { roh: Vec::new(), gueltig: 0, summe: 0.0, je_konto: vec![0; KONTEN.len()], auftrag: 0.0 };
+                for _ in 0..dice.bis(40) {
+                    let zeile = match dice.bis(5) {
+                        0 => {
+                            let fremd = wert(dice, 0);
+                            if gueltig(&fremd) {
+                                zufall.gueltig += 1;
+                            }
+                            JsonSchreiber::ANFRAGE.text(&fremd)
+                        }
+                        1 => String::new(),
+                        _ => {
+                            let (eintrag, betrag, konto, a1) = buchung(dice);
+                            zufall.gueltig += 1;
+                            zufall.summe += betrag;
+                            zufall.je_konto[konto] += 1;
+                            if a1 && konto == 0 {
+                                zufall.auftrag += betrag;
+                            }
+                            JsonSchreiber::ANFRAGE.text(&eintrag)
+                        }
+                    };
+                    zufall.roh.extend_from_slice(zeile.as_bytes());
+                    zufall.roh.extend_from_slice(["\n", "\r\n"][dice.bis(2) as usize].as_bytes());
+                }
+                if verdorben {
+                    zufall.roh = verderben(dice, std::mem::take(&mut zufall.roh));
+                }
+                zufall
+            }
+
+            fn zahl(wert: Option<&JsonWert>) -> f64 {
+                match wert {
+                    Some(JsonWert::Komma(zahl)) => *zahl,
+                    Some(JsonWert::Ganz(ziffern)) => ziffern.parse().unwrap_or(f64::NAN),
+                    andere => panic!("keine Zahl: {andere:?}"),
+                }
+            }
+
+            fn tafel_summe(wert: Option<&JsonWert>) -> (f64, usize) {
+                let Some(JsonWert::Tafel(paare)) = wert else { panic!("keine Tafel") };
+                (paare.iter().map(|(_, betrag)| zahl(Some(betrag))).sum(), paare.len())
+            }
+
+            fn auftrag(dice: &mut Dice) -> JsonWert {
+                if dice.bis(3) == 0 {
+                    return wert(dice, 0);
+                }
+                let teile: Vec<JsonWert> =
+                    (0..dice.bis(6)).map(|_| JsonWert::Tafel(vec![paar("status", if dice.bis(2) == 0 { JsonWert::Text("veröffentlicht".to_owned()) } else { wert(dice, 2) })])).collect();
+                let mut paare = vec![paar("id", JsonWert::Text(AUFTRAEGE[dice.bis(3) as usize].to_owned())), paar("teile", if dice.bis(8) == 0 { wert(dice, 1) } else { JsonWert::Liste(teile) })];
+                if dice.bis(2) == 0 {
+                    let abschnitt = if dice.bis(4) == 0 { wert(dice, 3) } else { JsonWert::Ganz((1 + dice.bis(4)).to_string()) };
+                    let von = if dice.bis(4) == 0 { wert(dice, 3) } else { JsonWert::Ganz((1 + dice.bis(6)).to_string()) };
+                    let ziel = vec![paar("name", JsonWert::Text("Ziel".to_owned())), paar("abschnitt", abschnitt), paar("von", von)];
+                    paare.push(paar("ziel", if dice.bis(4) == 0 { wert(dice, 1) } else { JsonWert::Tafel(ziel) }));
+                }
+                JsonWert::Tafel(paare)
+            }
+
+            fn pruefen(buch: &Kostenbuch, dice: &mut Dice, zufall: Option<&Zufall>, runde: u64) {
+                let zeilen = buch.zeilen();
+                assert!(zeilen.windows(2).all(|paar| paar[0].zeit.total_cmp(&paar[1].zeit).is_le()), "Runde {runde}: nicht nach Zeit geordnet");
+                let bericht = buch.bericht(None);
+                assert_eq!(zahl(bericht.feld("buchungen")), zeilen.len() as f64, "Runde {runde}");
+                let Some(JsonWert::Liste(posten)) = bericht.feld("posten") else { panic!("Runde {runde}: posten") };
+                let gesamt: f64 = zeilen.iter().map(|zeile| zeile.betrag).sum();
+                let rund = gesamt.is_finite() && zeilen.iter().all(|zeile| zeile.betrag.abs() < 1e12);
+                if rund {
+                    let toleranz = 0.006 * (zeilen.len() + 1) as f64;
+                    assert!((zahl(bericht.feld("gesamt")) - gesamt).abs() <= toleranz, "Runde {runde}");
+                    for name in ["projekte", "modelle", "ziele", "zeitraeume"] {
+                        let (summe, anzahl) = tafel_summe(bericht.feld(name));
+                        assert!((summe - gesamt).abs() <= toleranz * anzahl.max(1) as f64, "Runde {runde}: {name} {summe} gegen {gesamt}");
+                    }
+                    let summe: f64 = posten.iter().map(|eintrag| zahl(eintrag.feld("betrag"))).sum();
+                    assert!((summe - gesamt).abs() <= toleranz * posten.len().max(1) as f64, "Runde {runde}: posten");
+                }
+                for (nummer, konto) in KONTEN.iter().enumerate() {
+                    let einzeln = buch.bericht(Some(konto));
+                    let erwartet = zeilen.iter().filter(|zeile| matches!(zeile.feld("konto"), Some(JsonWert::Text(text)) if text == konto)).count();
+                    assert_eq!(zahl(einzeln.feld("buchungen")), erwartet as f64, "Runde {runde}");
+                    if let Some(zufall) = zufall {
+                        assert_eq!(erwartet, zufall.je_konto[nummer], "Runde {runde}: {konto}");
+                    }
+                }
+                for _ in 0..4 {
+                    let auftrag = auftrag(dice);
+                    let ergebnis = buch.hochrechnung(KONTEN[dice.bis(KONTEN.len() as u64) as usize], &auftrag);
+                    if let Some(ergebnis) = ergebnis {
+                        for feld in ["bisher", "fertig", "teile", "je_teil", "gesamt", "ziel"] {
+                            assert!(ergebnis.feld(feld).is_some(), "Runde {runde}: {feld}");
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn zufaellige_kostenbuecher_ergeben_stimmige_berichte() {
+                let mut dice = Dice::new(0x4B4F_5354);
+                let ordner = super::super::ordner("kostenbuch-zufall");
+                let (mut mit_buchungen, mut leer) = (0_u64, 0_u64);
+                for runde in 0..Dice::rounds(300) {
+                    let (zufall, andere) = (zufallsbuch(&mut dice, false), zufallsbuch(&mut dice, false));
+                    let dateien: Vec<PathBuf> = (0..2).map(|nummer| ordner.join(format!("buch-{runde}-{nummer}.jsonl"))).collect();
+                    fs::write(&dateien[0], &zufall.roh).expect("schreiben");
+                    fs::write(&dateien[1], &andere.roh).expect("schreiben");
+                    let buch = Kostenbuch::neu(dateien);
+                    let zeilen = buch.zeilen();
+                    assert_eq!(zeilen.len(), zufall.gueltig + andere.gueltig, "Runde {runde}");
+                    let summe: f64 = zeilen.iter().map(|zeile| zeile.betrag).sum();
+                    let soll: f64 = zufall.summe + andere.summe;
+                    let fremd = zeilen.iter().filter(|zeile| zeile.feld("betrag").is_some_and(|betrag| !matches!(betrag, JsonWert::Komma(_)))).count();
+                    if fremd == 0 {
+                        assert!((summe - soll).abs() <= 1e-6, "Runde {runde}: {summe} gegen {soll}");
+                    }
+                    let mut gesamt = Dice::new(runde);
+                    let summe_je_konto: Vec<usize> = zufall.je_konto.iter().zip(&andere.je_konto).map(|(links, rechts)| links + rechts).collect();
+                    let beides = Zufall { roh: Vec::new(), gueltig: 0, summe: 0.0, je_konto: summe_je_konto, auftrag: zufall.auftrag + andere.auftrag };
+                    if fremd == 0 {
+                        pruefen(&buch, &mut gesamt, Some(&beides), runde);
+                    } else {
+                        pruefen(&buch, &mut gesamt, None, runde);
+                    }
+                    let a1 = JsonWert::Tafel(vec![paar("id", JsonWert::Text("a1".to_owned())), paar("teile", JsonWert::Liste(Vec::new()))]);
+                    let bisher = zahl(buch.hochrechnung(KONTEN[0], &a1).expect("Ergebnis").feld("bisher"));
+                    if fremd == 0 {
+                        assert!((bisher - beides.auftrag).abs() <= 0.006, "Runde {runde}: {bisher} gegen {}", beides.auftrag);
+                    }
+                    if zeilen.is_empty() {
+                        leer += 1;
+                    } else {
+                        mit_buchungen += 1;
+                    }
+                }
+                assert!(mit_buchungen > 0 && leer > 0, "{mit_buchungen} gefüllt, {leer} leer");
+                fs::remove_dir_all(&ordner).expect("aufräumen");
+            }
+
+            #[test]
+            fn verdorbene_kostenbuecher_fuehren_nie_zum_absturz() {
+                let mut dice = Dice::new(0x4B4F_5345);
+                let ordner = super::super::ordner("kostenbuch-verdorben");
+                let mut lesbar = 0_u64;
+                for runde in 0..Dice::rounds(400) {
+                    let zufall = zufallsbuch(&mut dice, true);
+                    let datei = ordner.join(format!("buch-{runde}.jsonl"));
+                    fs::write(&datei, &zufall.roh).expect("schreiben");
+                    let buch = Kostenbuch::neu(vec![datei, ordner.join("fehlt.jsonl"), ordner.clone()]);
+                    let mut weiter = Dice::new(runde ^ 0x55);
+                    pruefen(&buch, &mut weiter, None, runde);
+                    lesbar += u64::from(!buch.zeilen().is_empty());
+                }
+                assert!(lesbar > 0, "kein verdorbenes Buch blieb lesbar");
+                fs::remove_dir_all(&ordner).expect("aufräumen");
+            }
+
+            #[test]
+            fn zufaellige_auftraege_und_ziele_fuehren_nie_zum_absturz() {
+                let mut dice = Dice::new(0x4B4F_4155);
+                let ordner = super::super::ordner("kostenbuch-auftraege");
+                let datei = ordner.join("buch.jsonl");
+                let buch_roh = loop {
+                    let zufall = zufallsbuch(&mut dice, false);
+                    if zufall.gueltig >= 30 {
+                        break zufall.roh;
+                    }
+                };
+                fs::write(&datei, buch_roh).expect("schreiben");
+                let buch = Kostenbuch::neu(vec![datei]);
+                let (mut ergebnisse, mut mit_ziel) = (0_u64, 0_u64);
+                for runde in 0..Dice::rounds(3_000) {
+                    let auftrag = auftrag(&mut dice);
+                    let kennung = if dice.bis(5) == 0 { "x".to_owned() } else { KONTEN[dice.bis(KONTEN.len() as u64) as usize].to_owned() };
+                    if let Some(ergebnis) = buch.hochrechnung(&kennung, &auftrag) {
+                        ergebnisse += 1;
+                        mit_ziel += u64::from(matches!(ergebnis.feld("ziel"), Some(JsonWert::Tafel(_))));
+                        let text = JsonSchreiber::ZEILE.text(&ergebnis);
+                        assert!(crate::JsonLeser::lesen(text.as_bytes()).is_ok(), "Runde {runde}: {text}");
+                    }
+                }
+                assert!(ergebnisse > 0 && mit_ziel > 0, "{ergebnisse} Ergebnisse, {mit_ziel} mit Ziel");
+                fs::remove_dir_all(&ordner).expect("aufräumen");
+            }
+        }
 
         fn betragswert(dice: &mut Dice) -> (JsonWert, f64) {
             match dice.bis(6) {
