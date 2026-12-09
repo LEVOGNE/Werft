@@ -46,6 +46,14 @@ werft briefe <Ordner>          # z. B. /srv/auftrag/wunsch
 
 Je Brief erscheint eine Zeile: Dateiname, dann der Inhalt als JSON oder der Lesefehler. Gelesen werden alle `*.json` sortiert nach Namen, versteckte Zwischendateien nie. Ein fehlender Ordner hat keine Briefe.
 
+Die Standardprüfung eines Projekts startet man im Projektordner:
+
+```sh
+werft standard
+```
+
+Sie wählt die Schritte nach der Projektsprache (Rust: Format, Clippy, Tests; Python: Syntax, Tests), dazu `node --check` für JavaScript und den Wächter `tests/ordnung.test.mjs`, falls vorhanden; jeden Befehl mit einer Stunde Zeitgrenze. Je Schritt erscheint „grün“ oder „rot“ mit Verweis auf das Log und den letzten 40 Zeilen. Logs liegen unter `target/strecke/logs/`, der Stand in `target/strecke/status.json`, genau wie bei der Python-Werft. Der Rückgabewert ist 0 bei grün, 1 bei rot und 2, wenn die Werft für die Sprache keine Prüfung kennt.
+
 ## Für alle
 
 Eine neue Alternative, um KI-Projekte in Hülle und Fülle zu erstellen.

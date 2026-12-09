@@ -896,6 +896,12 @@ impl Uhr {
         format!("{jahr:04}{monat:02}{tag:02}-{:02}{:02}{:02}", rest / 3_600, rest % 3_600 / 60, rest % 60)
     }
 
+    fn minute(sekunden: f64) -> String {
+        let ganz = if sekunden.is_finite() { sekunden.floor() as i64 } else { 0 };
+        let (jahr, monat, tag, rest) = Self::ortszeit(ganz.clamp(Self::ERSTE, Self::LETZTE));
+        format!("{jahr:04}-{monat:02}-{tag:02}T{:02}:{:02}", rest / 3_600, rest % 3_600 / 60)
+    }
+
     fn ortszeit(utc: i64) -> (i64, i64, i64, i64) {
         let lokal = utc + Self::versatz(utc);
         let (jahr, monat, tag) = Self::datum(lokal.div_euclid(Self::TAG));
@@ -993,7 +999,6 @@ enum JsonWert {
 }
 
 impl JsonWert {
-    #[cfg_attr(not(test), expect(dead_code))]
     fn feld(&self, name: &str) -> Option<&JsonWert> {
         match self {
             Self::Tafel(paare) => paare.iter().find(|(vorhanden, _)| vorhanden == name).map(|(_, wert)| wert),
@@ -1029,7 +1034,6 @@ impl JsonLeser {
     const TIEFE: usize = 500;
     const STELLEN: usize = 4_300;
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn datei_tafel<P: Part>(datei: &Path) -> Option<Vec<(String, JsonWert)>> {
         let grund = match fs::read(datei) {
             Ok(roh) => match Self::lesen(&roh) {
@@ -1687,6 +1691,471 @@ impl Einstellungen {
     }
 }
 
+#[cfg_attr(not(test), expect(dead_code))]
+struct TomlLeser {
+    zeichen: Vec<char>,
+    stelle: usize,
+    tiefe: usize,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl TomlLeser {
+    const TIEFE: usize = 100;
+
+    fn lesen(text: &str) -> Result<JsonWert, String> {
+        let mut leser = Self { zeichen: text.chars().collect(), stelle: 0, tiefe: 0 };
+        let mut wurzel = JsonWert::Tafel(Vec::new());
+        let mut aktuell: Vec<String> = Vec::new();
+        let mut kopfzeilen: Vec<Vec<String>> = Vec::new();
+        let mut tabellenlisten: Vec<Vec<String>> = Vec::new();
+        loop {
+            leser.leerzeilen();
+            match leser.zeichen() {
+                None => return Ok(wurzel),
+                Some('[') if leser.danach(1) == Some('[') => {
+                    leser.stelle += 2;
+                    let pfad = leser.schluessel()?;
+                    leser.erwarten(']')?;
+                    leser.erwarten(']')?;
+                    Self::anhaengen(&mut wurzel, &pfad, tabellenlisten.contains(&pfad)).map_err(|grund| leser.fehler(&grund))?;
+                    if !tabellenlisten.contains(&pfad) {
+                        tabellenlisten.push(pfad.clone());
+                    }
+                    kopfzeilen.retain(|kopf| !kopf.starts_with(&pfad));
+                    aktuell = pfad;
+                }
+                Some('[') => {
+                    leser.stelle += 1;
+                    let pfad = leser.schluessel()?;
+                    leser.erwarten(']')?;
+                    if kopfzeilen.contains(&pfad) {
+                        return Err(leser.fehler("Tabelle doppelt"));
+                    }
+                    Self::tafel(&mut wurzel, &pfad)?;
+                    kopfzeilen.push(pfad.clone());
+                    aktuell = pfad;
+                }
+                Some(_) => {
+                    let pfad = leser.schluessel()?;
+                    leser.erwarten('=')?;
+                    leser.leer();
+                    let wert = leser.wert()?;
+                    let mut voll = aktuell.clone();
+                    voll.extend(pfad);
+                    Self::setzen(&mut wurzel, &voll, wert).map_err(|grund| leser.fehler(&grund))?;
+                }
+            }
+            leser.zeilenende()?;
+        }
+    }
+
+    fn fehler(&self, was: &str) -> String {
+        format!("{was} an Zeichen {}", self.stelle)
+    }
+
+    fn zeichen(&self) -> Option<char> {
+        self.zeichen.get(self.stelle).copied()
+    }
+
+    fn danach(&self, weiter: usize) -> Option<char> {
+        self.zeichen.get(self.stelle.saturating_add(weiter)).copied()
+    }
+
+    fn leer(&mut self) {
+        while matches!(self.zeichen(), Some(' ' | '\t')) {
+            self.stelle += 1;
+        }
+    }
+
+    fn kommentar(&mut self) {
+        if self.zeichen() == Some('#') {
+            while self.zeichen().is_some_and(|zeichen| zeichen != '\n') {
+                self.stelle += 1;
+            }
+        }
+    }
+
+    fn leerzeilen(&mut self) {
+        loop {
+            self.leer();
+            self.kommentar();
+            match self.zeichen() {
+                Some('\n') => self.stelle += 1,
+                Some('\r') if self.danach(1) == Some('\n') => self.stelle += 2,
+                _ => return,
+            }
+        }
+    }
+
+    fn zeilenende(&mut self) -> Result<(), String> {
+        self.leer();
+        self.kommentar();
+        match self.zeichen() {
+            None | Some('\n') => Ok(()),
+            Some('\r') if self.danach(1) == Some('\n') => Ok(()),
+            Some(_) => Err(self.fehler("Zeilenende erwartet")),
+        }
+    }
+
+    fn erwarten(&mut self, zeichen: char) -> Result<(), String> {
+        self.leer();
+        if self.zeichen() != Some(zeichen) {
+            return Err(self.fehler(&format!("{zeichen} erwartet")));
+        }
+        self.stelle += 1;
+        Ok(())
+    }
+
+    fn nackt(zeichen: char) -> bool {
+        zeichen.is_ascii_alphanumeric() || zeichen == '_' || zeichen == '-'
+    }
+
+    fn schluessel(&mut self) -> Result<Vec<String>, String> {
+        let mut teile = Vec::new();
+        loop {
+            self.leer();
+            let teil = match self.zeichen() {
+                Some('"') => self.einfacher_text()?,
+                Some('\'') => self.woertlicher_text()?,
+                Some(zeichen) if Self::nackt(zeichen) => {
+                    let start = self.stelle;
+                    while self.zeichen().is_some_and(Self::nackt) {
+                        self.stelle += 1;
+                    }
+                    self.zeichen.get(start..self.stelle).unwrap_or_default().iter().collect()
+                }
+                _ => return Err(self.fehler("Schlüssel erwartet")),
+            };
+            teile.push(teil);
+            self.leer();
+            if self.zeichen() != Some('.') {
+                return Ok(teile);
+            }
+            self.stelle += 1;
+        }
+    }
+
+    fn wert(&mut self) -> Result<JsonWert, String> {
+        match self.zeichen() {
+            Some('"') if self.danach(1) == Some('"') && self.danach(2) == Some('"') => self.mehrzeilig('"').map(JsonWert::Text),
+            Some('\'') if self.danach(1) == Some('\'') && self.danach(2) == Some('\'') => self.mehrzeilig('\'').map(JsonWert::Text),
+            Some('"') => self.einfacher_text().map(JsonWert::Text),
+            Some('\'') => self.woertlicher_text().map(JsonWert::Text),
+            Some('[') => self.verschachtelt(Self::liste),
+            Some('{') => self.verschachtelt(Self::inline),
+            Some(_) => self.wort(),
+            None => Err(self.fehler("Wert erwartet")),
+        }
+    }
+
+    fn verschachtelt(&mut self, teil: fn(&mut Self) -> Result<JsonWert, String>) -> Result<JsonWert, String> {
+        if self.tiefe >= Self::TIEFE {
+            return Err(self.fehler("zu tief verschachtelt"));
+        }
+        self.tiefe += 1;
+        self.stelle += 1;
+        let wert = teil(self);
+        self.tiefe -= 1;
+        wert
+    }
+
+    fn liste(&mut self) -> Result<JsonWert, String> {
+        let mut werte = Vec::new();
+        loop {
+            self.leerzeilen();
+            if self.zeichen() == Some(']') {
+                self.stelle += 1;
+                return Ok(JsonWert::Liste(werte));
+            }
+            werte.push(self.wert()?);
+            self.leerzeilen();
+            match self.zeichen() {
+                Some(',') => self.stelle += 1,
+                Some(']') => {}
+                _ => return Err(self.fehler(", oder ] erwartet")),
+            }
+        }
+    }
+
+    fn inline(&mut self) -> Result<JsonWert, String> {
+        let mut tafel = JsonWert::Tafel(Vec::new());
+        self.leer();
+        if self.zeichen() == Some('}') {
+            self.stelle += 1;
+            return Ok(tafel);
+        }
+        loop {
+            let pfad = self.schluessel()?;
+            self.erwarten('=')?;
+            self.leer();
+            let wert = self.wert()?;
+            Self::setzen(&mut tafel, &pfad, wert).map_err(|grund| self.fehler(&grund))?;
+            self.leer();
+            match self.zeichen() {
+                Some(',') => self.stelle += 1,
+                Some('}') => {
+                    self.stelle += 1;
+                    return Ok(tafel);
+                }
+                _ => return Err(self.fehler(", oder } erwartet")),
+            }
+        }
+    }
+
+    fn steuerzeichen(zeichen: char, mehrzeilig: bool) -> bool {
+        zeichen.is_control() && zeichen != '\t' && !(mehrzeilig && zeichen == '\n') && !('\u{80}'..='\u{9f}').contains(&zeichen)
+    }
+
+    fn einfacher_text(&mut self) -> Result<String, String> {
+        self.stelle += 1;
+        let mut text = String::new();
+        loop {
+            match self.zeichen() {
+                None => return Err(self.fehler("Text nicht beendet")),
+                Some('"') => {
+                    self.stelle += 1;
+                    return Ok(text);
+                }
+                Some('\\') => text.push(self.maskiert()?),
+                Some(zeichen) if Self::steuerzeichen(zeichen, false) => return Err(self.fehler("Steuerzeichen im Text")),
+                Some(zeichen) => {
+                    text.push(zeichen);
+                    self.stelle += 1;
+                }
+            }
+        }
+    }
+
+    fn woertlicher_text(&mut self) -> Result<String, String> {
+        self.stelle += 1;
+        let mut text = String::new();
+        loop {
+            match self.zeichen() {
+                None => return Err(self.fehler("Text nicht beendet")),
+                Some('\'') => {
+                    self.stelle += 1;
+                    return Ok(text);
+                }
+                Some(zeichen) if Self::steuerzeichen(zeichen, false) => return Err(self.fehler("Steuerzeichen im Text")),
+                Some(zeichen) => {
+                    text.push(zeichen);
+                    self.stelle += 1;
+                }
+            }
+        }
+    }
+
+    fn mehrzeilig(&mut self, ende: char) -> Result<String, String> {
+        self.stelle += 3;
+        if self.zeichen() == Some('\n') {
+            self.stelle += 1;
+        } else if self.zeichen() == Some('\r') && self.danach(1) == Some('\n') {
+            self.stelle += 2;
+        }
+        let mut text = String::new();
+        loop {
+            match self.zeichen() {
+                None => return Err(self.fehler("Text nicht beendet")),
+                Some(zeichen) if zeichen == ende && self.danach(1) == Some(ende) && self.danach(2) == Some(ende) => {
+                    self.stelle += 3;
+                    for _ in 0..2 {
+                        if self.zeichen() == Some(ende) {
+                            text.push(ende);
+                            self.stelle += 1;
+                        }
+                    }
+                    return Ok(text);
+                }
+                Some('\\') if ende == '"' && self.zeilenfortsetzung() => {
+                    self.stelle += 1;
+                    while matches!(self.zeichen(), Some(' ' | '\t' | '\n' | '\r')) {
+                        self.stelle += 1;
+                    }
+                }
+                Some('\\') if ende == '"' => text.push(self.maskiert()?),
+                Some('\r') if self.danach(1) == Some('\n') => {
+                    text.push('\n');
+                    self.stelle += 2;
+                }
+                Some(zeichen) if Self::steuerzeichen(zeichen, true) => return Err(self.fehler("Steuerzeichen im Text")),
+                Some(zeichen) => {
+                    text.push(zeichen);
+                    self.stelle += 1;
+                }
+            }
+        }
+    }
+
+    fn zeilenfortsetzung(&self) -> bool {
+        let mut weiter = 1;
+        while matches!(self.danach(weiter), Some(' ' | '\t')) {
+            weiter += 1;
+        }
+        matches!(self.danach(weiter), Some('\n')) || (self.danach(weiter) == Some('\r') && self.danach(weiter + 1) == Some('\n'))
+    }
+
+    fn maskiert(&mut self) -> Result<char, String> {
+        self.stelle += 1;
+        let zeichen = self.zeichen().ok_or_else(|| self.fehler("Maskierung nicht beendet"))?;
+        self.stelle += 1;
+        let laenge = match zeichen {
+            'b' => return Ok('\u{8}'),
+            't' => return Ok('\t'),
+            'n' => return Ok('\n'),
+            'f' => return Ok('\u{c}'),
+            'r' => return Ok('\r'),
+            '"' => return Ok('"'),
+            '\\' => return Ok('\\'),
+            'u' => 4,
+            'U' => 8,
+            _ => return Err(self.fehler("unbekannte Maskierung")),
+        };
+        let ziffern: String = self.zeichen.get(self.stelle..self.stelle.saturating_add(laenge)).unwrap_or_default().iter().collect();
+        if ziffern.chars().count() != laenge || !ziffern.chars().all(|ziffer| ziffer.is_ascii_hexdigit()) {
+            return Err(self.fehler("Unicode-Maskierung ungültig"));
+        }
+        self.stelle += laenge;
+        u32::from_str_radix(&ziffern, 16).ok().and_then(char::from_u32).ok_or_else(|| self.fehler("kein Unicode-Zeichen"))
+    }
+
+    fn wort(&mut self) -> Result<JsonWert, String> {
+        let start = self.stelle;
+        while self.zeichen().is_some_and(|zeichen| zeichen.is_ascii_alphanumeric() || "_+-.:".contains(zeichen)) {
+            self.stelle += 1;
+        }
+        if self.stelle - start == 10 && self.zeichen() == Some(' ') && self.danach(1).is_some_and(|zeichen| zeichen.is_ascii_digit()) {
+            self.stelle += 1;
+            while self.zeichen().is_some_and(|zeichen| zeichen.is_ascii_alphanumeric() || "_+-.:".contains(zeichen)) {
+                self.stelle += 1;
+            }
+        }
+        let wort: String = self.zeichen.get(start..self.stelle).unwrap_or_default().iter().collect();
+        Self::deuten(&wort).ok_or_else(|| {
+            self.stelle = start;
+            self.fehler("ungültiger Wert")
+        })
+    }
+
+    fn deuten(wort: &str) -> Option<JsonWert> {
+        match wort {
+            "true" => return Some(JsonWert::Wahrheit(true)),
+            "false" => return Some(JsonWert::Wahrheit(false)),
+            "inf" | "+inf" => return Some(JsonWert::Komma(f64::INFINITY)),
+            "-inf" => return Some(JsonWert::Komma(f64::NEG_INFINITY)),
+            "nan" | "+nan" | "-nan" => return Some(JsonWert::Komma(f64::NAN)),
+            _ => {}
+        }
+        if Self::zeitpunkt(wort) {
+            return Some(JsonWert::Text(wort.to_string()));
+        }
+        for (praefix, basis) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+            if let Some(ziffern) = wort.strip_prefix(praefix) {
+                let ziffern = Self::ohne_striche(ziffern, |zeichen| zeichen.is_digit(basis))?;
+                return u64::from_str_radix(&ziffern, basis).ok().map(|zahl| JsonWert::Ganz(zahl.to_string()));
+            }
+        }
+        let (vorzeichen, betrag) = match wort.strip_prefix('-') {
+            Some(rest) => ("-", rest),
+            None => ("", wort.strip_prefix('+').unwrap_or(wort)),
+        };
+        if betrag.chars().all(|zeichen| zeichen.is_ascii_digit() || zeichen == '_') {
+            let ziffern = Self::ohne_striche(betrag, |zeichen| zeichen.is_ascii_digit())?;
+            if ziffern.len() > 1 && ziffern.starts_with('0') {
+                return None;
+            }
+            let zahl: i64 = format!("{vorzeichen}{ziffern}").parse().ok()?;
+            return Some(JsonWert::Ganz(zahl.to_string()));
+        }
+        Self::kommazahl(betrag).map(|zahl| JsonWert::Komma(if vorzeichen == "-" { -zahl } else { zahl }))
+    }
+
+    fn kommazahl(betrag: &str) -> Option<f64> {
+        let (vorne, hoch) = match betrag.split_once(['e', 'E']) {
+            Some((vorne, hoch)) => (vorne, Some(hoch)),
+            None => (betrag, None),
+        };
+        let (ganz, bruch) = match vorne.split_once('.') {
+            Some((ganz, bruch)) => (ganz, Some(bruch)),
+            None => (vorne, None),
+        };
+        if bruch.is_none() && hoch.is_none() {
+            return None;
+        }
+        let ganz = Self::ohne_striche(ganz, |zeichen| zeichen.is_ascii_digit())?;
+        if ganz.len() > 1 && ganz.starts_with('0') {
+            return None;
+        }
+        let mut text = ganz;
+        if let Some(bruch) = bruch {
+            text.push('.');
+            text.push_str(&Self::ohne_striche(bruch, |zeichen| zeichen.is_ascii_digit())?);
+        }
+        if let Some(hoch) = hoch {
+            let (zeichen, ziffern) = match hoch.strip_prefix(['+', '-']) {
+                Some(rest) => (hoch.get(..1).unwrap_or_default(), rest),
+                None => ("", hoch),
+            };
+            text.push('e');
+            text.push_str(zeichen);
+            text.push_str(&Self::ohne_striche(ziffern, |zeichen| zeichen.is_ascii_digit())?);
+        }
+        text.parse().ok()
+    }
+
+    fn ohne_striche(text: &str, ziffer: impl Fn(char) -> bool) -> Option<String> {
+        let gut = !text.is_empty() && !text.starts_with('_') && !text.ends_with('_') && !text.contains("__") && text.chars().all(|zeichen| zeichen == '_' || ziffer(zeichen));
+        gut.then(|| text.replace('_', ""))
+    }
+
+    fn zeitpunkt(wort: &str) -> bool {
+        let roh = wort.as_bytes();
+        let datum = roh.len() >= 10 && roh.get(4) == Some(&b'-') && roh.get(7) == Some(&b'-');
+        let zeit = roh.len() >= 8 && roh.get(2) == Some(&b':') && roh.get(5) == Some(&b':');
+        (datum || zeit) && wort.chars().all(|zeichen| zeichen.is_ascii_digit() || "-:.+TtZz ".contains(zeichen))
+    }
+
+    fn tafel<'a>(wurzel: &'a mut JsonWert, pfad: &[String]) -> Result<&'a mut JsonWert, String> {
+        let mut ort = wurzel;
+        for teil in pfad {
+            let JsonWert::Tafel(paare) = ort else { return Err(format!("{teil} liegt in keiner Tabelle")) };
+            let stelle = match paare.iter().position(|(name, _)| name == teil) {
+                Some(stelle) => stelle,
+                None => {
+                    paare.push((teil.clone(), JsonWert::Tafel(Vec::new())));
+                    paare.len() - 1
+                }
+            };
+            let (_, wert) = paare.get_mut(stelle).ok_or_else(|| format!("{teil} fehlt"))?;
+            ort = match wert {
+                JsonWert::Liste(liste) => liste.last_mut().ok_or_else(|| format!("{teil} ist eine leere Liste"))?,
+                anders => anders,
+            };
+        }
+        if matches!(ort, JsonWert::Tafel(_)) { Ok(ort) } else { Err("Schlüssel ist keine Tabelle".into()) }
+    }
+
+    fn anhaengen(wurzel: &mut JsonWert, pfad: &[String], tabellenliste: bool) -> Result<(), String> {
+        let (letzter, eltern) = pfad.split_last().ok_or("leerer Schlüssel")?;
+        let JsonWert::Tafel(paare) = Self::tafel(wurzel, eltern)? else { return Err("keine Tabelle".into()) };
+        match paare.iter_mut().find(|(name, _)| name == letzter) {
+            Some((_, JsonWert::Liste(liste))) if tabellenliste => liste.push(JsonWert::Tafel(Vec::new())),
+            Some(_) => return Err(format!("{letzter} ist keine Liste von Tabellen")),
+            None => paare.push((letzter.clone(), JsonWert::Liste(vec![JsonWert::Tafel(Vec::new())]))),
+        }
+        Ok(())
+    }
+
+    fn setzen(wurzel: &mut JsonWert, pfad: &[String], wert: JsonWert) -> Result<(), String> {
+        let (letzter, eltern) = pfad.split_last().ok_or("leerer Schlüssel")?;
+        let JsonWert::Tafel(paare) = Self::tafel(wurzel, eltern)? else { return Err("keine Tabelle".into()) };
+        if paare.iter().any(|(name, _)| name == letzter) {
+            return Err(format!("Schlüssel {letzter} doppelt"));
+        }
+        paare.push((letzter.clone(), wert));
+        Ok(())
+    }
+}
+
 struct Ausgabe {
     code: i32,
     aus: String,
@@ -2250,7 +2719,7 @@ impl Dice {
 #[cfg(test)]
 parts!(Foundation = 1: Dice);
 
-parts!(Foundation = 1: Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber, Netz);
+parts!(Foundation = 1: Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber, Netz, TomlLeser);
 
 #[derive(Clone)]
 struct Database {
@@ -3323,6 +3792,503 @@ impl<A: Anfrage> Crates<A> {
 }
 
 parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse, Paket);
+
+#[cfg_attr(not(test), expect(dead_code))]
+struct Projekt {
+    kennung: String,
+    ordner: PathBuf,
+    regeln: PathBuf,
+    programm: PathBuf,
+    eintrag: JsonWert,
+    bekannt: bool,
+}
+
+impl Part for Projekt {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Projekt";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Projekt ist in der Strecke angemeldet", holds: |projekt| projekt.bekannt },
+        Rule { text: "Projekt ist gegründet", holds: |projekt| !projekt.eintrag.feld("gruendung").is_some_and(KiKasse::wahr) || projekt.ordner.join(".git").is_dir() },
+    ];
+}
+
+impl Domain for Projekt {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Projekt {
+    const STATUS: &'static str = "target/strecke/status.json";
+    const PRUEFUNG: &'static str = "tools/pruefung.py";
+    const PRUEFUNG_STATUS: &'static str = "target/pruefung/status.json";
+    const REGELDATEI: &'static str = "CLAUDE.md";
+    const REGELN_NEU: &'static str = "CLAUDE.md.neu";
+    const MANIFEST: &'static str = "Cargo.toml";
+    const ZWEIG: &'static str = "main";
+    const RECHT: u32 = 0o644;
+    const EIGENE: &'static [(&'static str, &'static str, bool)] = &[("werft", "selbst", true)];
+    const PLATZHALTER: [char; 3] = ['*', '?', '['];
+
+    fn neu(kennung: &str) -> Self {
+        let programm = env::current_exe().unwrap_or_else(|_| Path::new(Ort::PROGRAMM).join("werft"));
+        Self::aus(&Projektliste::laden(), kennung, Ort::fest(Ort::PROJEKTE), Ort::fest(Ort::REGELN), programm)
+    }
+
+    fn aus(liste: &Projektliste, kennung: &str, projekte: &Path, regeln: &Path, programm: PathBuf) -> Self {
+        let mut eintrag = match liste.eintrag(kennung) {
+            Some(JsonWert::Tafel(paare)) => JsonWert::Tafel(paare.clone()),
+            _ => JsonWert::Tafel(Vec::new()),
+        };
+        for (eigen, feld, wert) in Self::EIGENE {
+            if *eigen == kennung {
+                eintrag.setzen(feld, JsonWert::Wahrheit(*wert));
+            }
+        }
+        Self { kennung: kennung.to_string(), ordner: projekte.join(kennung), regeln: regeln.to_path_buf(), programm, eintrag, bekannt: liste.eintrag(kennung).is_some() }
+    }
+
+    fn titel(&self) -> String {
+        match self.eintrag.feld("titel") {
+            None => self.kennung.clone(),
+            wert => Projektliste::wort(wert),
+        }
+    }
+
+    fn budget(&self) -> f64 {
+        self.eintrag.feld("budget").and_then(Projektliste::zahl).unwrap_or(0.0)
+    }
+
+    fn eigene_pruefung(&self) -> bool {
+        self.ordner.join(Self::PRUEFUNG).is_file()
+    }
+
+    fn befehl(&self) -> Vec<OsString> {
+        if let Some(befehl) = self.eintrag.feld("befehl") {
+            let JsonWert::Liste(teile) = befehl else { return Vec::new() };
+            return teile.iter().map(|teil| OsString::from(Projektliste::wort(Some(teil)))).collect();
+        }
+        if self.eigene_pruefung() {
+            return ["uv", "run", "--no-project", "python", Self::PRUEFUNG, "nightly"].into_iter().map(OsString::from).collect();
+        }
+        vec![self.programm.clone().into_os_string(), OsString::from("standard")]
+    }
+
+    fn statusdatei(&self) -> PathBuf {
+        if let Some(JsonWert::Text(status)) = self.eintrag.feld("status") {
+            return self.ordner.join(status);
+        }
+        self.ordner.join(if self.eigene_pruefung() { Self::PRUEFUNG_STATUS } else { Self::STATUS })
+    }
+
+    fn pruefungen(&self) -> JsonWert {
+        JsonLeser::datei_tafel::<Self>(&self.statusdatei()).map(JsonWert::Tafel).and_then(|status| status.feld("checks").cloned()).unwrap_or(JsonWert::Tafel(Vec::new()))
+    }
+
+    fn repo(&self) -> Option<&str> {
+        match self.eintrag.feld("github") {
+            Some(JsonWert::Text(repo)) if !repo.is_empty() => Some(repo),
+            _ => None,
+        }
+    }
+
+    fn selbst(&self) -> bool {
+        self.eintrag.feld("selbst").is_some_and(KiKasse::wahr)
+    }
+
+    fn holen(&self) -> Result<bool, Fehlschlag> {
+        self.holen_mit(&Git::neu(&self.ordner, None))
+    }
+
+    fn holen_mit<P: Prozess>(&self, git: &Git<P>) -> Result<bool, Fehlschlag> {
+        let Some(repo) = self.repo() else { return Ok(false) };
+        let beginn = Instant::now();
+        git.holen(repo, Self::ZWEIG)?;
+        self.regeln_sichern();
+        let ziel = self.ordner.join(Self::REGELDATEI);
+        self.regeln_einspielen().map_err(|grund| Fehlschlag::Ordner { wo: ziel.to_string_lossy().into_owned(), grund: grund.to_string() })?;
+        Self::log(
+            "holen",
+            &[("wo", &self.ordner.to_string_lossy()), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", "geholt"), ("projekt", &self.kennung), ("repo", repo)],
+        );
+        Ok(true)
+    }
+
+    fn regelwerk(&self) -> PathBuf {
+        self.regeln.join(format!("{}.md", self.kennung))
+    }
+
+    fn text(datei: &Path) -> io::Result<String> {
+        fs::read(datei).map(|roh| String::from_utf8_lossy(&roh).into_owned())
+    }
+
+    fn gefuellt(text: &str) -> bool {
+        !text.trim_matches(Projektliste::leer).is_empty()
+    }
+
+    fn regeln_sichern(&self) -> bool {
+        let regelwerk = self.regelwerk();
+        let wo = regelwerk.to_string_lossy();
+        match self.sichern(&regelwerk) {
+            Ok((gesichert, neu)) => {
+                if neu {
+                    Self::log("regeln_gesichert", &[("wo", &wo), ("ergebnis", "aus der CLAUDE.md des Projekts übernommen"), ("projekt", &self.kennung)]);
+                }
+                gesichert
+            }
+            Err(grund) => {
+                Self::log("regeln_nicht_gesichert", &[("wo", &wo), ("ergebnis", &grund.to_string()), ("projekt", &self.kennung)]);
+                false
+            }
+        }
+    }
+
+    fn sichern(&self, regelwerk: &Path) -> io::Result<(bool, bool)> {
+        if regelwerk.is_file() && Self::gefuellt(&Self::text(regelwerk)?) {
+            return Ok((true, false));
+        }
+        let quelle = self.ordner.join(Self::REGELDATEI);
+        if !quelle.is_file() || !Self::gefuellt(&Self::text(&quelle)?) {
+            return Ok((false, false));
+        }
+        if let Some(eltern) = regelwerk.parent() {
+            fs::create_dir_all(eltern)?;
+        }
+        let zwischen = regelwerk.with_extension("tmp");
+        fs::copy(&quelle, &zwischen)?;
+        fs::set_permissions(&zwischen, fs::Permissions::from_mode(Self::RECHT))?;
+        fs::rename(&zwischen, regelwerk)?;
+        Ok((true, true))
+    }
+
+    fn regeln_lesen(&self) -> String {
+        [self.regelwerk(), self.ordner.join(Self::REGELDATEI)].iter().find_map(|pfad| Self::text(pfad).ok()).unwrap_or_default()
+    }
+
+    fn regeln_einspielen(&self) -> io::Result<()> {
+        let Ok(text) = Self::text(&self.regelwerk()) else { return Ok(()) };
+        let ziel = self.ordner.join(Self::REGELDATEI);
+        if Self::text(&ziel).is_ok_and(|alt| alt == text) {
+            return Ok(());
+        }
+        let zwischen = self.ordner.join(Self::REGELN_NEU);
+        fs::write(&zwischen, text.as_bytes())?;
+        fs::set_permissions(&zwischen, fs::Permissions::from_mode(Self::RECHT))?;
+        fs::rename(&zwischen, &ziel)?;
+        Self::log("regeln_eingespielt", &[("wo", &ziel.to_string_lossy()), ("ergebnis", "geschrieben"), ("projekt", &self.kennung)]);
+        Ok(())
+    }
+
+    fn manifest(ordner: &Path, relativ: &Path) -> Result<JsonWert, String> {
+        let datei = ordner.join(relativ);
+        let text = fs::read_to_string(&datei).map_err(|grund| format!("{} nicht lesbar: {grund}", datei.display()))?;
+        TomlLeser::lesen(&text).map_err(|grund| format!("{} ist kein gültiges TOML: {grund}", datei.display()))
+    }
+
+    fn pakete(ordner: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+        let wurzel = Self::manifest(ordner, Path::new(Self::MANIFEST))?;
+        let mut manifeste: Vec<PathBuf> = if wurzel.feld("package").is_some() { vec![PathBuf::from(Self::MANIFEST)] } else { Vec::new() };
+        let basis = fs::canonicalize(ordner).map_err(|grund| format!("{} nicht lesbar: {grund}", ordner.display()))?;
+        let mitglieder: Vec<&str> = match wurzel.feld("workspace").and_then(|bereich| bereich.feld("members")) {
+            Some(JsonWert::Liste(muster)) => muster.iter().filter_map(|wert| if let JsonWert::Text(text) = wert { Some(text.as_str()) } else { None }).collect(),
+            _ => Vec::new(),
+        };
+        for muster in mitglieder {
+            let treffer = if muster.contains(Self::PLATZHALTER) { Self::suchen(ordner, muster) } else { vec![ordner.join(muster)] };
+            for pfad in treffer {
+                let Ok(echt) = fs::canonicalize(pfad.join(Self::MANIFEST)) else { continue };
+                let manifest = echt.strip_prefix(&basis).map_err(|_| format!("{} liegt außerhalb von {}", echt.display(), basis.display()))?.to_path_buf();
+                if ordner.join(&manifest).is_file() && !manifeste.contains(&manifest) {
+                    manifeste.push(manifest);
+                }
+            }
+        }
+        let mut pakete = Vec::new();
+        for manifest in &manifeste {
+            let daten = Self::manifest(ordner, manifest)?;
+            let Some(paket) = daten.feld("package") else { continue };
+            let Some(JsonWert::Text(name)) = paket.feld("name") else { continue };
+            if !name.is_empty() && !matches!(paket.feld("publish"), Some(JsonWert::Wahrheit(false))) {
+                pakete.push(name.clone());
+            }
+        }
+        Ok((pakete, manifeste.iter().map(|manifest| manifest.to_string_lossy().into_owned()).collect()))
+    }
+
+    fn suchen(ordner: &Path, muster: &str) -> Vec<PathBuf> {
+        let mut treffer = vec![ordner.to_path_buf()];
+        for teil in muster.split('/').filter(|teil| !teil.is_empty() && *teil != ".") {
+            treffer = treffer.iter().flat_map(|basis| Self::stufe(basis, teil)).collect();
+        }
+        treffer.sort();
+        treffer.dedup();
+        treffer
+    }
+
+    fn stufe(basis: &Path, teil: &str) -> Vec<PathBuf> {
+        if teil == "**" {
+            return Self::unterordner(basis);
+        }
+        if !teil.contains(Self::PLATZHALTER) {
+            let pfad = basis.join(teil);
+            return if fs::symlink_metadata(&pfad).is_ok() { vec![pfad] } else { Vec::new() };
+        }
+        let Ok(eintraege) = fs::read_dir(basis) else { return Vec::new() };
+        eintraege.flatten().filter(|eintrag| Self::passt(&eintrag.file_name().to_string_lossy(), teil)).map(|eintrag| eintrag.path()).collect()
+    }
+
+    fn unterordner(basis: &Path) -> Vec<PathBuf> {
+        let mut gefunden = vec![basis.to_path_buf()];
+        let mut offen = vec![basis.to_path_buf()];
+        while let Some(ordner) = offen.pop() {
+            let Ok(eintraege) = fs::read_dir(&ordner) else { continue };
+            for eintrag in eintraege.flatten() {
+                if eintrag.file_type().is_ok_and(|art| art.is_dir()) {
+                    gefunden.push(eintrag.path());
+                    offen.push(eintrag.path());
+                }
+            }
+        }
+        gefunden
+    }
+
+    fn passt(name: &str, muster: &str) -> bool {
+        let name: Vec<char> = name.chars().collect();
+        let muster: Vec<char> = muster.chars().collect();
+        let (mut stelle, mut zeiger) = (0, 0);
+        let mut stern: Option<(usize, usize)> = None;
+        while let Some(&zeichen) = name.get(stelle) {
+            if muster.get(zeiger) == Some(&'*') {
+                stern = Some((zeiger, stelle));
+                zeiger += 1;
+                continue;
+            }
+            if let Some(weiter) = Self::zeichen_passt(&muster, zeiger, zeichen) {
+                zeiger = weiter;
+                stelle += 1;
+                continue;
+            }
+            let Some((stern_zeiger, stern_stelle)) = stern else { return false };
+            zeiger = stern_zeiger + 1;
+            stelle = stern_stelle + 1;
+            stern = Some((stern_zeiger, stelle));
+        }
+        muster.get(zeiger..).unwrap_or_default().iter().all(|zeichen| *zeichen == '*')
+    }
+
+    fn zeichen_passt(muster: &[char], zeiger: usize, zeichen: char) -> Option<usize> {
+        match *muster.get(zeiger)? {
+            '?' => Some(zeiger + 1),
+            '[' => match Self::menge(muster, zeiger, zeichen) {
+                Some((weiter, true)) => Some(weiter),
+                Some((_, false)) => None,
+                None => (zeichen == '[').then_some(zeiger + 1),
+            },
+            erwartet => (erwartet == zeichen).then_some(zeiger + 1),
+        }
+    }
+
+    fn menge(muster: &[char], zeiger: usize, zeichen: char) -> Option<(usize, bool)> {
+        let mut stelle = zeiger + 1;
+        let nicht = muster.get(stelle) == Some(&'!');
+        if nicht {
+            stelle += 1;
+        }
+        let anfang = stelle;
+        let mut treffer = false;
+        loop {
+            let erstes = *muster.get(stelle)?;
+            if erstes == ']' && stelle > anfang {
+                return Some((stelle + 1, treffer != nicht));
+            }
+            match (muster.get(stelle + 1), muster.get(stelle + 2)) {
+                (Some('-'), Some(&letztes)) if letztes != ']' => {
+                    treffer |= (erstes..=letztes).contains(&zeichen);
+                    stelle += 3;
+                }
+                _ => {
+                    treffer |= erstes == zeichen;
+                    stelle += 1;
+                }
+            }
+        }
+    }
+}
+
+struct Standardpruefung<P: Prozess = Prozesse> {
+    prozess: P,
+    uhr: fn() -> f64,
+    zeit: Duration,
+}
+
+impl<P: Prozess> Part for Standardpruefung<P> {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Standardpruefung";
+}
+
+impl<P: Prozess> Domain for Standardpruefung<P> {}
+
+impl Standardpruefung {
+    fn neu() -> Self {
+        Self::mit(Prozesse, Uhr::jetzt)
+    }
+}
+
+impl<P: Prozess> Standardpruefung<P> {
+    const ZEIT: Duration = Duration::from_secs(3_600);
+    const ZEITLIMIT: &'static str = "Zeitlimit von einer Stunde überschritten.";
+    const FREMD: &'static [&'static str] = &["node_modules", "target", ".git", ".venv", "__pycache__"];
+    const PYTHON: &'static str = "python3";
+    const CACHE: &'static str = "PYTHONPYCACHEPREFIX";
+    const ZEILEN: usize = 40;
+    const FAELLIG: &'static str = "jeder Lauf";
+    const ORDNUNG: &'static str = "tests/ordnung.test.mjs";
+
+    fn mit(prozess: P, uhr: fn() -> f64) -> Self {
+        Self { prozess, uhr, zeit: Self::ZEIT }
+    }
+
+    fn befehl(teile: &[&str]) -> Vec<OsString> {
+        teile.iter().map(OsString::from).collect()
+    }
+
+    fn sprache(kennung: &str, ordner: &Path) -> Vec<(&'static str, Vec<Vec<OsString>>)> {
+        match kennung {
+            "rust" => vec![
+                ("format", vec![Self::befehl(&["cargo", "fmt", "--all", "--", "--check"])]),
+                ("clippy", vec![Self::befehl(&["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])]),
+                ("tests", vec![Self::befehl(&["cargo", "test", "--workspace"])]),
+            ],
+            "python" => vec![
+                ("syntax", vec![Self::befehl(&[Self::PYTHON, "-m", "compileall", "-q", "-x", r"(^|/)(\.venv|node_modules|target|\.git)(/|$)", "."])]),
+                ("tests", if Self::python_tests(ordner) { vec![Self::befehl(&[Self::PYTHON, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"])] } else { Vec::new() }),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn python_tests(ordner: &Path) -> bool {
+        fs::read_dir(ordner.join("tests")).is_ok_and(|eintraege| {
+            eintraege.flatten().any(|eintrag| {
+                let name = eintrag.file_name();
+                let name = name.as_bytes();
+                name.len() >= 8 && name.starts_with(b"test_") && name.ends_with(b".py")
+            })
+        })
+    }
+
+    fn skripte(ordner: &Path) -> Vec<PathBuf> {
+        let mut gefunden = Vec::new();
+        let mut offen = vec![ordner.to_path_buf()];
+        while let Some(stelle) = offen.pop() {
+            let Ok(eintraege) = fs::read_dir(&stelle) else { continue };
+            for eintrag in eintraege.flatten() {
+                let name = eintrag.file_name();
+                let ordner_art = eintrag.file_type().is_ok_and(|art| art.is_dir());
+                if ordner_art && Self::FREMD.iter().any(|fremd| name.as_bytes() == fremd.as_bytes()) {
+                    continue;
+                }
+                if name.as_bytes().ends_with(b".js")
+                    && let Ok(relativ) = eintrag.path().strip_prefix(ordner)
+                {
+                    gefunden.push(relativ.to_path_buf());
+                }
+                if ordner_art {
+                    offen.push(eintrag.path());
+                }
+            }
+        }
+        gefunden.sort();
+        gefunden
+    }
+
+    fn schritte(ordner: &Path) -> Vec<(&'static str, Vec<Vec<OsString>>)> {
+        let mut liste: Vec<(&'static str, Vec<Vec<OsString>>)> = Sprache::alle(ordner).iter().flat_map(|sprache| Self::sprache(sprache.kennung, ordner)).collect();
+        liste.push(("javascript", Self::skripte(ordner).into_iter().map(|datei| vec![OsString::from("node"), OsString::from("--check"), datei.into_os_string()]).collect()));
+        liste.push(("ordnung", if ordner.join(Self::ORDNUNG).is_file() { vec![Self::befehl(&["node", Self::ORDNUNG])] } else { Vec::new() }));
+        liste.retain(|(_, befehle)| !befehle.is_empty());
+        liste
+    }
+
+    fn schritt(&self, befehle: &[Vec<OsString>], ordner: &Path, umgebung: &[(OsString, OsString)]) -> (i32, String) {
+        let mut texte = Vec::new();
+        for teile in befehle {
+            let befehl = Befehl::neu(teile.clone()).im(ordner).mit_umgebung(umgebung.to_vec()).mit_zeit(self.zeit);
+            let beginn = Instant::now();
+            let ergebnis = self.prozess.starten(&befehl);
+            let bericht = match &ergebnis {
+                Ok(ausgabe) => format!("Code {}", ausgabe.code),
+                Err(fehlschlag) => fehlschlag.to_string(),
+            };
+            Self::log(&befehl.kopf(), &[("wo", &befehl.wo()), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &bericht)]);
+            let ausgabe = match ergebnis {
+                Ok(ausgabe) => ausgabe,
+                Err(Fehlschlag::Zeit { .. }) => return (-1, Self::ZEITLIMIT.to_string()),
+                Err(Fehlschlag::Start { grund, .. }) => return (-2, format!("{} ließ sich nicht starten: {grund}", teile.first().map(|programm| programm.to_string_lossy()).unwrap_or_default())),
+                Err(fehlschlag) => return (-2, fehlschlag.to_string()),
+            };
+            let zeile = teile.iter().map(|teil| teil.to_string_lossy()).collect::<Vec<_>>().join(" ");
+            texte.push(format!("$ {zeile}\n{}{}", ausgabe.aus, ausgabe.fehler));
+            if ausgabe.code != 0 {
+                return (ausgabe.code, texte.join("\n"));
+            }
+        }
+        (0, texte.join("\n"))
+    }
+
+    fn ende(text: &str) -> String {
+        let zeilen = Tagebuch::zeilen(text.trim_matches(Projektliste::leer));
+        zeilen.get(zeilen.len().saturating_sub(Self::ZEILEN)..).unwrap_or_default().join("\n")
+    }
+
+    fn eintrag(&self, gruen: bool, alt: Option<&JsonWert>) -> JsonWert {
+        let erfolg = if gruen { JsonWert::Text(Uhr::minute((self.uhr)())) } else { alt.and_then(|alt| alt.feld("success_iso")).cloned().unwrap_or(JsonWert::Nichts) };
+        JsonWert::Tafel(vec![
+            ("result".to_string(), JsonWert::Text(if gruen { "ok" } else { "fail" }.to_string())),
+            ("success_iso".to_string(), erfolg),
+            ("next_due".to_string(), JsonWert::Text(Self::FAELLIG.to_string())),
+        ])
+    }
+
+    fn ausfuehren(&self, ordner: &Path, aus: &mut dyn io::Write) -> io::Result<i32> {
+        let beginn = Instant::now();
+        let wo = ordner.to_string_lossy();
+        let schritte = Self::schritte(ordner);
+        if schritte.is_empty() {
+            writeln!(aus, "- prüfung: rot (für diese Projektsprache kennt die Werft noch keine Prüfung)")?;
+            Self::log("pruefung", &[("wo", &wo), ("dauer", "0.0 s"), ("ergebnis", "keine Prüfung für diese Projektsprache")]);
+            return Ok(2);
+        }
+        let ziel = ordner.join(Projekt::STATUS);
+        let heim = ziel.parent().map_or_else(|| ordner.to_path_buf(), Path::to_path_buf);
+        let logs = heim.join("logs");
+        fs::create_dir_all(&logs)?;
+        let alt = JsonLeser::datei_tafel::<Self>(&ziel).map(JsonWert::Tafel).and_then(|status| status.feld("checks").cloned()).unwrap_or(JsonWert::Tafel(Vec::new()));
+        let mut umgebung: Vec<(OsString, OsString)> = env::vars_os().filter(|(name, _)| name != Self::CACHE).collect();
+        umgebung.push((Self::CACHE.into(), heim.join("pycache").into_os_string()));
+        let mut checks = Vec::new();
+        let mut rot = Vec::new();
+        for (name, befehle) in schritte {
+            let protokoll = logs.join(format!("{name}.log"));
+            let start = Instant::now();
+            let (code, text) = self.schritt(&befehle, ordner, &umgebung);
+            fs::write(&protokoll, text.as_bytes())?;
+            let gruen = code == 0;
+            checks.push((name.to_string(), self.eintrag(gruen, alt.feld(name))));
+            if gruen {
+                writeln!(aus, "- {name}: grün")?;
+            } else {
+                writeln!(aus, "- {name}: rot → {}", protokoll.display())?;
+                writeln!(aus, "{}", Self::ende(&text))?;
+                rot.push(name);
+            }
+            aus.flush()?;
+            let ergebnis = if gruen { "grün".to_string() } else { format!("rot mit Code {code}") };
+            Self::log("schritt", &[("wo", &wo), ("dauer", &format!("{:.1} s", start.elapsed().as_secs_f64())), ("ergebnis", &ergebnis), ("schritt", name)]);
+        }
+        JsonSchreiber::DATEI.ablegen(&ziel, &JsonWert::Tafel(vec![("checks".to_string(), JsonWert::Tafel(checks))]))?;
+        let ergebnis = if rot.is_empty() { "grün".to_string() } else { format!("rot: {}", rot.join(", ")) };
+        Self::log("pruefung", &[("wo", &wo), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &ergebnis), ("status", &ziel.to_string_lossy())]);
+        Ok(i32::from(!rot.is_empty()))
+    }
+}
 
 #[derive(Clone)]
 struct Account {
@@ -4411,7 +5377,21 @@ impl BriefeBefehl {
     }
 }
 
-parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl);
+struct StandardBefehl;
+
+impl StandardBefehl {
+    const USAGE: &'static str = "Aufruf: werft standard";
+
+    fn run(args: &[String], aus: &mut dyn io::Write) -> Result<i32, String> {
+        if !args.is_empty() {
+            return Err(Self::USAGE.into());
+        }
+        let ordner = env::current_dir().map_err(|fehler| format!("Arbeitsordner nicht lesbar: {fehler}"))?;
+        Standardpruefung::neu().ausfuehren(&ordner, aus).map_err(|fehler| format!("Prüfung in {} abgebrochen: {fehler}", ordner.display()))
+    }
+}
+
+parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl);
 
 struct Server;
 
@@ -4460,19 +5440,77 @@ impl Server {
 
 parts!(Control = 6: Server);
 
+type Aufruf = fn(&[String], &mut dyn io::Write) -> Result<i32, String>;
+
+struct Werft;
+
+impl Part for Werft {
+    type Level = Tier<6>;
+    const NAME: &'static str = "Werft";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Jeder Unterbefehl heißt werft.<verb> nach bereich.verb", holds: |_| Werft::REGISTER.iter().all(|(name, _)| name.starts_with(Werft::BEREICH) && Command::named(name)) },
+        Rule {
+            text: "Jeder Unterbefehl ist einmalig",
+            holds: |_| Werft::REGISTER.iter().enumerate().all(|(stelle, (name, _))| Werft::REGISTER.iter().skip(stelle + 1).all(|(anderer, _)| anderer != name)),
+        },
+    ];
+}
+
+impl Control for Werft {}
+
+impl Werft {
+    const BEREICH: &'static str = "werft.";
+    const REGISTER: &'static [(&'static str, Aufruf)] = &[
+        ("werft.admin", |args, aus| Werft::melden(AdminCommand::run(args), aus)),
+        ("werft.einstellungen", |args, aus| Werft::melden(EinstellungenBefehl::run(args), aus)),
+        ("werft.briefe", |args, aus| Werft::melden(BriefeBefehl::run(args), aus)),
+        ("werft.standard", StandardBefehl::run),
+    ];
+
+    fn melden(ergebnis: Result<String, String>, aus: &mut dyn io::Write) -> Result<i32, String> {
+        writeln!(aus, "{}", ergebnis?).map_err(|fehler| format!("Ausgabe nicht möglich: {fehler}"))?;
+        Ok(0)
+    }
+
+    fn suchen(verb: &str) -> Option<Aufruf> {
+        Self::REGISTER.iter().find(|(name, _)| name.strip_prefix(Self::BEREICH) == Some(verb)).map(|(_, aufruf)| *aufruf)
+    }
+
+    fn ausfuehren(args: &[String], aus: &mut dyn io::Write) -> Option<Result<i32, String>> {
+        let (verb, rest) = args.split_first()?;
+        let aufruf = Self::suchen(verb)?;
+        let gebrochen = Werft.broken();
+        if !gebrochen.is_empty() {
+            return Some(Err(gebrochen.join("; ")));
+        }
+        let beginn = Instant::now();
+        let ergebnis = aufruf(rest, aus);
+        let wo = env::current_dir().map_or_else(|_| "?".to_string(), |ordner| ordner.to_string_lossy().into_owned());
+        let bericht = match &ergebnis {
+            Ok(code) => format!("Code {code}"),
+            Err(fehler) => fehler.clone(),
+        };
+        Self::log(&format!("{}{verb}", Self::BEREICH), &[("wo", &wo), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &bericht)]);
+        Some(ergebnis)
+    }
+}
+
 #[tokio::main]
 async fn main() {
     Log::starten();
     let args: Vec<String> = env::args().skip(1).collect();
-    let result = match args.split_first() {
-        Some((first, rest)) if first == "admin" => AdminCommand::run(rest).map(|message| println!("{message}")),
-        Some((first, rest)) if first == "einstellungen" => EinstellungenBefehl::run(rest).map(|message| println!("{message}")),
-        Some((first, rest)) if first == "briefe" => BriefeBefehl::run(rest).map(|message| println!("{message}")),
-        _ => Server::run().await,
+    let befehl = Werft::ausfuehren(&args, &mut io::stdout().lock());
+    let result = match befehl {
+        Some(ergebnis) => ergebnis,
+        None => Server::run().await.map(|()| 0),
     };
-    if let Err(message) = result {
-        eprintln!("{message}");
-        std::process::exit(1);
+    match result {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -5143,7 +6181,7 @@ mod tests {
         const TOKEN: &str = "ghp_Werft0123456789abcdefABCDEF";
         const ANMELDUNG: &str = "eC1hY2Nlc3MtdG9rZW46Z2hwX1dlcmZ0MDEyMzQ1Njc4OWFiY2RlZkFCQ0RFRg==";
 
-        struct Mitschrift(Arc<Mutex<Vec<u8>>>);
+        struct Mitschrift(Option<Arc<Mutex<Vec<u8>>>>);
 
         impl Part for Mitschrift {
             type Level = Tier<1>;
@@ -5154,7 +6192,9 @@ mod tests {
 
         impl io::Write for Mitschrift {
             fn write(&mut self, daten: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(daten);
+                if let Some(puffer) = &self.0 {
+                    puffer.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(daten);
+                }
                 Ok(daten.len())
             }
 
@@ -5163,12 +6203,33 @@ mod tests {
             }
         }
 
+        impl Mitschrift {
+            thread_local! {
+                static ZIEL: std::cell::RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { std::cell::RefCell::new(None) };
+            }
+
+            fn aktuell() -> Self {
+                Self(Self::ZIEL.with(|ziel| ziel.borrow().clone()))
+            }
+
+            fn einrichten() {
+                use tracing_subscriber::layer::SubscriberExt as _;
+                static EINMAL: std::sync::Once = std::sync::Once::new();
+                EINMAL.call_once(|| {
+                    let abo = tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_ansi(false).without_time().with_writer(Self::aktuell));
+                    if tracing::subscriber::set_global_default(abo).is_err() {
+                        eprintln!("Mitschrift: Protokoll bereits eingerichtet");
+                    }
+                });
+            }
+        }
+
         fn mitschreiben<T>(arbeit: impl FnOnce() -> T) -> (T, String) {
-            use tracing_subscriber::layer::SubscriberExt as _;
+            Mitschrift::einrichten();
             let puffer = Arc::new(Mutex::new(Vec::new()));
-            let ziel = Arc::clone(&puffer);
-            let abo = tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_ansi(false).without_time().with_writer(move || Mitschrift(Arc::clone(&ziel))));
-            let ergebnis = tracing::subscriber::with_default(abo, arbeit);
+            Mitschrift::ZIEL.with(|ziel| *ziel.borrow_mut() = Some(Arc::clone(&puffer)));
+            let ergebnis = arbeit();
+            Mitschrift::ZIEL.with(|ziel| *ziel.borrow_mut() = None);
             let text = String::from_utf8_lossy(&puffer.lock().unwrap_or_else(PoisonError::into_inner)).into_owned();
             (ergebnis, text)
         }
@@ -7522,6 +8583,529 @@ mod tests {
                 }
                 assert_eq!(roh, name.as_bytes(), "Runde {runde}");
             }
+        }
+    }
+
+    mod fach {
+        use std::{cell::RefCell, ffi::OsString, fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+
+        use crate::{
+            Ausgabe, Befehl, Command, Dice, Fehlschlag, Foundation, Git, JsonLeser, JsonSchreiber, JsonWert, Part, Projekt, Projektliste, Prozess, Prozesse, StandardBefehl, Standardpruefung, Tier,
+            TomlLeser, Uhr, Werft,
+        };
+
+        const STATUS: &[u8] = include_bytes!("../tests/beispiele/status.json");
+        const JETZT: f64 = 1_796_807_730.0;
+
+        struct Werkbank {
+            aufrufe: RefCell<Vec<Vec<String>>>,
+            gruen: bool,
+        }
+
+        impl Part for Werkbank {
+            type Level = Tier<1>;
+            const NAME: &'static str = "Werkbank";
+        }
+
+        impl Foundation for Werkbank {}
+
+        impl Prozess for Werkbank {
+            fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+                let teile: Vec<String> = befehl.argumente.iter().map(|teil| teil.to_string_lossy().into_owned()).collect();
+                self.aufrufe.borrow_mut().push(teile.clone());
+                let hat = |wort: &str| teile.iter().any(|teil| teil == wort);
+                if hat("langsam") {
+                    return Err(Fehlschlag::Zeit { kopf: befehl.kopf(), wo: befehl.wo(), sekunden: befehl.zeit.as_secs() });
+                }
+                if hat("fehlt") {
+                    return Err(Fehlschlag::Start { kopf: befehl.kopf(), grund: "No such file or directory (os error 2)".into() });
+                }
+                let code = match () {
+                    () if self.gruen => 0,
+                    () if hat("clippy") => 1,
+                    () if hat("test") => 101,
+                    () => 0,
+                };
+                Ok(Ausgabe { code, aus: "ausgabe\n".into(), fehler: if code == 0 { String::new() } else { "fehler\n".into() } })
+            }
+        }
+
+        fn werkbank(gruen: bool) -> Standardpruefung<Werkbank> {
+            Standardpruefung::mit(Werkbank { aufrufe: RefCell::new(Vec::new()), gruen }, || JETZT)
+        }
+
+        fn liste(wurzel: &Path, inhalt: &str) -> Projektliste {
+            let datei = wurzel.join("projekte.json");
+            fs::write(&datei, inhalt).expect("Projektliste");
+            Projektliste::oeffnen(&datei)
+        }
+
+        fn projekt(wurzel: &Path, kennung: &str, inhalt: &str) -> Projekt {
+            Projekt::aus(&liste(wurzel, inhalt), kennung, &wurzel.join("projekte"), &wurzel.join("regeln"), "/opt/werft/werft".into())
+        }
+
+        fn schreiben(datei: &Path, inhalt: &str) {
+            if let Some(eltern) = datei.parent() {
+                fs::create_dir_all(eltern).expect("Ordner");
+            }
+            fs::write(datei, inhalt).expect("Datei");
+        }
+
+        fn text(wert: &str) -> JsonWert {
+            JsonWert::Text(wert.into())
+        }
+
+        fn sicht(wert: &JsonWert) -> String {
+            JsonSchreiber::ZEILE.text(wert)
+        }
+
+        #[test]
+        fn toml_leser_liest_ein_volles_manifest() {
+            let manifest = concat!(
+                "# Kopf\n",
+                "[package]\n",
+                "name = \"wer\\u00e4ft\" # Name\n",
+                "version = '0.1.0'\n",
+                "edition = \"2024\"\r\n",
+                "authors = [\n  \"A \\\"B\\\"\",\n  'C', # Kommentar\n]\n",
+                "description = \"\"\"\nzwei\\\n   zeilen\"\"\"\n",
+                "lizenz = '''\nroh \\n'''\n",
+                "metadata.docs.rs = { all-features = true, ziele = [\"x\"] }\n",
+                "\n[dependencies]\n",
+                "serde = { version = \"1\", features = [\"derive\"] }\n",
+                "\"quoted.key\" = 1_000\n",
+                "hex = 0xff\nokt = 0o17\nbin = 0b101\nneg = -42\nnull = 0\n",
+                "komma = 6.25e-1\ngross = 1e3\nunendlich = -inf\n",
+                "wahr = true\nfalsch = false\n",
+                "datum = 1979-05-27\nzeitpunkt = 1979-05-27 07:32:00Z\nuhr = 07:32:00\n",
+                "[[bin]]\nname = \"eins\"\n[[bin]]\nname = \"zwei\"\n[bin.extra]\nfeld = 1\n",
+                "[workspace]\nmembers = [\"crates/*\",]\n",
+            );
+            let wert = TomlLeser::lesen(manifest).expect("gültiges TOML");
+            let paket = wert.feld("package").expect("package");
+            assert_eq!(sicht(paket.feld("name").expect("name")), "\"weräft\"");
+            assert_eq!(sicht(paket.feld("authors").expect("authors")), r#"["A \"B\"", "C"]"#);
+            assert_eq!(sicht(paket.feld("description").expect("description")), r#""zweizeilen""#);
+            assert_eq!(sicht(paket.feld("lizenz").expect("lizenz")), r#""roh \\n""#);
+            assert_eq!(sicht(paket.feld("metadata").expect("metadata")), r#"{"docs": {"rs": {"all-features": true, "ziele": ["x"]}}}"#);
+            let abh = wert.feld("dependencies").expect("dependencies");
+            assert_eq!(sicht(abh.feld("serde").expect("serde")), r#"{"version": "1", "features": ["derive"]}"#);
+            for (name, soll) in [
+                ("quoted.key", "1000"),
+                ("hex", "255"),
+                ("okt", "15"),
+                ("bin", "5"),
+                ("neg", "-42"),
+                ("null", "0"),
+                ("komma", "0.625"),
+                ("gross", "1000.0"),
+                ("unendlich", "-Infinity"),
+                ("wahr", "true"),
+                ("falsch", "false"),
+                ("datum", "\"1979-05-27\""),
+                ("zeitpunkt", "\"1979-05-27 07:32:00Z\""),
+                ("uhr", "\"07:32:00\""),
+            ] {
+                assert_eq!(sicht(abh.feld(name).expect(name)), soll, "{name}");
+            }
+            assert_eq!(sicht(wert.feld("bin").expect("bin")), r#"[{"name": "eins"}, {"name": "zwei", "extra": {"feld": 1}}]"#);
+            assert_eq!(sicht(wert.feld("workspace").expect("workspace")), r#"{"members": ["crates/*"]}"#);
+        }
+
+        #[test]
+        fn toml_leser_weist_kaputtes_zurueck() {
+            let tief = format!("a = {}", "[".repeat(TomlLeser::TIEFE + 5));
+            for kaputt in [
+                "a = 1\na = 2",
+                "[a]\n[a]",
+                "a = \"offen",
+                "a = 'offen",
+                "a = \"\"\"offen",
+                "a =",
+                "= 1",
+                "a = 01",
+                "a = 1_",
+                "a = 1__0",
+                "a = .5",
+                "a = 5.",
+                "a = 0x",
+                "a = +0x10",
+                "a = 99999999999999999999",
+                "a = 1 b = 2",
+                "[a",
+                "[[a]",
+                "a = \"\\q\"",
+                "a = \"\\uD800\"",
+                "a = \"\\u12\"",
+                "a = \"zeile\nneu\"",
+                "a = \"\u{7}\"",
+                "a = [1 2]",
+                "a = {b = 1",
+                "a = {b = 1,}",
+                "a = wahr",
+                "a = 1\na.b = 2",
+                "a = [1]\n[[a]]",
+                "a = 1\n[a]",
+                tief.as_str(),
+            ] {
+                assert!(TomlLeser::lesen(kaputt).is_err(), "{kaputt:?}");
+            }
+        }
+
+        #[test]
+        fn toml_leser_uebersteht_zufaellige_eingaben() {
+            let alphabet: Vec<char> = "[]{}=\"'.,#\\\n\r\t -_+:0123456789abcdefxobnuUtrinf äß\u{0}\u{7f}\u{2028}".chars().collect();
+            let mut dice = Dice::new(0x544F_4D4C);
+            for runde in 0..Dice::rounds(20_000) {
+                let laenge = dice.bis(60) as usize;
+                let text: String = (0..laenge).map(|_| alphabet[dice.bis(alphabet.len() as u64) as usize]).collect();
+                if let Ok(wert) = TomlLeser::lesen(&text) {
+                    assert!(matches!(wert, JsonWert::Tafel(_)), "Runde {runde}: {text:?}");
+                }
+            }
+        }
+
+        fn toml_text(text: &str) -> String {
+            let mut aus = String::from("\"");
+            for zeichen in text.chars() {
+                match zeichen {
+                    '"' => aus.push_str("\\\""),
+                    '\\' => aus.push_str("\\\\"),
+                    zeichen if zeichen.is_control() && zeichen != '\t' => aus.push_str(&format!("\\U{:08X}", u32::from(zeichen))),
+                    zeichen => aus.push(zeichen),
+                }
+            }
+            aus.push('"');
+            aus
+        }
+
+        #[test]
+        fn toml_leser_rundreise_mit_zufaelligen_werten() {
+            let zeichen: Vec<char> = "ab_-.\"\\'#[]{}= äöü€\n\r\t\u{1}\u{7f}\u{85}😀".chars().collect();
+            let mut dice = Dice::new(0x544F_4D32);
+            for runde in 0..Dice::rounds(5_000) {
+                let name: String = (0..dice.bis(12)).map(|_| zeichen[dice.bis(zeichen.len() as u64) as usize]).collect();
+                let zahl = dice.zahl() as i64;
+                let wahr = dice.bis(2) == 1;
+                let schluessel = format!("k{}", dice.bis(1_000));
+                let dokument = format!("[package]\nname = {}\n{} = {zahl}\n\n[workspace]\nmembers = [{}, 'lit']\npublish = {wahr}\n", toml_text(&name), toml_text(&schluessel), toml_text(&name));
+                let wert = TomlLeser::lesen(&dokument).unwrap_or_else(|fehler| panic!("Runde {runde}: {fehler} in {dokument:?}"));
+                let paket = wert.feld("package").expect("package");
+                assert!(matches!(paket.feld("name"), Some(JsonWert::Text(gelesen)) if *gelesen == name), "Runde {runde}");
+                assert!(matches!(paket.feld(&schluessel), Some(JsonWert::Ganz(gelesen)) if *gelesen == zahl.to_string()), "Runde {runde}");
+                let bereich = wert.feld("workspace").expect("workspace");
+                assert_eq!(sicht(bereich.feld("members").expect("members")), sicht(&JsonWert::Liste(vec![text(&name), text("lit")])), "Runde {runde}");
+                assert!(matches!(bereich.feld("publish"), Some(JsonWert::Wahrheit(gelesen)) if *gelesen == wahr), "Runde {runde}");
+            }
+        }
+
+        #[test]
+        fn projekt_liest_eintrag_wie_python() {
+            let wurzel = super::ordner("fach-projekt");
+            let inhalt =
+                r#"{"projekte": {"demo": {"titel": "Demo", "budget": "7.5", "github": "o/demo", "gruendung": {"weg": "rust"}}, "werft": {"github": "o/werft", "budget": 3}, "leer": {"github": ""}}}"#;
+            let demo = projekt(&wurzel, "demo", inhalt);
+            assert_eq!(demo.titel(), "Demo");
+            assert_eq!(demo.budget(), 7.5);
+            assert_eq!(demo.repo(), Some("o/demo"));
+            assert!(!demo.selbst());
+            assert_eq!(demo.befehl(), vec![OsString::from("/opt/werft/werft"), OsString::from("standard")]);
+            assert_eq!(demo.statusdatei(), wurzel.join("projekte/demo/target/strecke/status.json"));
+            assert_eq!(demo.broken(), vec!["Projekt ist gegründet"]);
+            fs::create_dir_all(demo.ordner.join(".git")).expect(".git");
+            assert!(demo.broken().is_empty());
+            schreiben(&demo.ordner.join("tools/pruefung.py"), "");
+            assert_eq!(demo.befehl(), ["uv", "run", "--no-project", "python", "tools/pruefung.py", "nightly"].map(OsString::from).to_vec());
+            assert_eq!(demo.statusdatei(), wurzel.join("projekte/demo/target/pruefung/status.json"));
+            let werft = projekt(&wurzel, "werft", inhalt);
+            assert!(werft.selbst());
+            assert_eq!((werft.titel(), werft.budget()), ("werft".to_string(), 3.0));
+            assert!(werft.broken().is_empty());
+            assert_eq!(projekt(&wurzel, "leer", inhalt).repo(), None);
+            let fremd = projekt(&wurzel, "fremd", inhalt);
+            assert_eq!(fremd.broken(), vec!["Projekt ist in der Strecke angemeldet"]);
+            assert_eq!((fremd.titel(), fremd.budget(), fremd.repo()), ("fremd".to_string(), 0.0, None));
+            let eigen = projekt(&wurzel, "eigen", r#"{"projekte": {"eigen": {"befehl": ["make", "pruefen"], "status": "aus/status.json", "titel": null}}}"#);
+            assert_eq!(eigen.befehl(), vec![OsString::from("make"), OsString::from("pruefen")]);
+            assert_eq!(eigen.statusdatei(), wurzel.join("projekte/eigen/aus/status.json"));
+            assert_eq!(eigen.titel(), "None");
+            assert_eq!(sicht(&eigen.pruefungen()), "{}");
+            schreiben(&eigen.statusdatei(), r#"{"checks": {"tests": {"result": "ok"}}}"#);
+            assert_eq!(sicht(&eigen.pruefungen()), r#"{"tests": {"result": "ok"}}"#);
+            schreiben(&eigen.statusdatei(), "kaputt");
+            assert_eq!(sicht(&eigen.pruefungen()), "{}");
+        }
+
+        #[test]
+        fn projekt_sichert_liest_und_spielt_regeln_ein() {
+            let wurzel = super::ordner("fach-regeln");
+            let demo = projekt(&wurzel, "demo", r#"{"projekte": {"demo": {}}}"#);
+            assert_eq!(demo.regelwerk(), wurzel.join("regeln/demo.md"));
+            assert!(!demo.regeln_sichern());
+            assert_eq!(demo.regeln_lesen(), "");
+            schreiben(&demo.ordner.join("CLAUDE.md"), " \n\t");
+            assert!(!demo.regeln_sichern());
+            assert!(!demo.regelwerk().exists());
+            schreiben(&demo.ordner.join("CLAUDE.md"), "# Regeln\n");
+            fs::set_permissions(demo.ordner.join("CLAUDE.md"), fs::Permissions::from_mode(0o600)).expect("Recht");
+            assert!(demo.regeln_sichern());
+            assert_eq!(fs::read_to_string(demo.regelwerk()).expect("gesichert"), "# Regeln\n");
+            assert_eq!(fs::metadata(demo.regelwerk()).expect("Recht").permissions().mode() & 0o777, 0o644);
+            assert!(!wurzel.join("regeln/demo.tmp").exists());
+            schreiben(&demo.regelwerk(), "# Tower\n\u{fffd}");
+            assert!(demo.regeln_sichern());
+            assert_eq!(fs::read_to_string(demo.regelwerk()).expect("bleibt"), "# Tower\n\u{fffd}");
+            assert_eq!(demo.regeln_lesen(), "# Tower\n\u{fffd}");
+            demo.regeln_einspielen().expect("einspielen");
+            assert_eq!(fs::read_to_string(demo.ordner.join("CLAUDE.md")).expect("eingespielt"), "# Tower\n\u{fffd}");
+            assert_eq!(fs::metadata(demo.ordner.join("CLAUDE.md")).expect("Recht").permissions().mode() & 0o777, 0o644);
+            assert!(!demo.ordner.join("CLAUDE.md.neu").exists());
+            fs::write(demo.regelwerk(), b"kaputt \xff").expect("roh");
+            assert_eq!(demo.regeln_lesen(), "kaputt \u{fffd}");
+            fs::remove_file(demo.regelwerk()).expect("weg");
+            demo.regeln_einspielen().expect("ohne Regelwerk");
+            assert_eq!(demo.regeln_lesen(), "# Tower\n\u{fffd}");
+        }
+
+        #[test]
+        fn projekt_holt_nur_mit_repo_und_spielt_regeln_ein() {
+            let wurzel = super::ordner("fach-holen");
+            let inhalt = r#"{"projekte": {"demo": {"github": "o/demo"}, "lokal": {}}}"#;
+            let demo = projekt(&wurzel, "demo", inhalt);
+            schreiben(&demo.ordner.join("CLAUDE.md"), "# Aus dem Repo\n");
+            let git = Git::mit(&demo.ordner, None, Git::<Werkbank>::QUELLE, Werkbank { aufrufe: RefCell::new(Vec::new()), gruen: true });
+            assert!(demo.holen_mit(&git).expect("geholt"));
+            let aufrufe = git.prozess.aufrufe.borrow().clone();
+            assert_eq!(aufrufe.first().map(|teile| teile[..3].join(" ")), Some("git clone --quiet".to_string()));
+            assert!(aufrufe.iter().any(|teile| teile.contains(&"fetch".to_string())));
+            assert_eq!(fs::read_to_string(demo.regelwerk()).expect("gesichert"), "# Aus dem Repo\n");
+            let lokal = projekt(&wurzel, "lokal", inhalt);
+            let leer = Git::mit(&lokal.ordner, None, Git::<Werkbank>::QUELLE, Werkbank { aufrufe: RefCell::new(Vec::new()), gruen: true });
+            assert!(!lokal.holen_mit(&leer).expect("nichts zu holen"));
+            assert!(leer.prozess.aufrufe.borrow().is_empty());
+            fs::create_dir_all(demo.ordner.join(".git")).expect(".git");
+            let wieder = Git::mit(&demo.ordner, None, Git::<Werkbank>::QUELLE, Werkbank { aufrufe: RefCell::new(Vec::new()), gruen: true });
+            assert!(demo.holen_mit(&wieder).expect("erneut geholt"));
+            let echt = Projekt::neu("werft-test-ohne-eintrag");
+            assert_eq!(echt.ordner, Path::new("/srv/pruef/projekte/werft-test-ohne-eintrag"));
+            assert_eq!(echt.regelwerk(), Path::new("/srv/pruef/strecke/regeln/werft-test-ohne-eintrag.md"));
+            assert!(!echt.holen().expect("ohne Repo nie ins Netz"));
+            assert_eq!(wieder.prozess.aufrufe.borrow().first().map(|teile| teile[3].clone()), Some("fetch".to_string()));
+        }
+
+        #[test]
+        fn projekt_findet_pakete_mit_workspace_mitgliedern() {
+            let wurzel = super::ordner("fach-pakete");
+            schreiben(&wurzel.join("Cargo.toml"), "[package]\nname = \"wurzel\"\n\n[workspace]\nmembers = [\"crates/*\", \"werkzeug\", \"fehlt\", \"crates/a\"]\n");
+            schreiben(&wurzel.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\n");
+            schreiben(&wurzel.join("crates/b/Cargo.toml"), "[package]\nname = \"b\"\npublish = false\n");
+            schreiben(&wurzel.join("crates/c/Cargo.toml"), "[package]\nname = \"c\"\npublish = [\"intern\"]\n");
+            schreiben(&wurzel.join("crates/leer/datei.txt"), "");
+            schreiben(&wurzel.join("werkzeug/Cargo.toml"), "[package]\nversion = \"1\"\n");
+            let (pakete, manifeste) = Projekt::pakete(&wurzel).expect("Pakete");
+            assert_eq!(pakete, ["wurzel", "a", "c"]);
+            assert_eq!(manifeste, ["Cargo.toml", "crates/a/Cargo.toml", "crates/b/Cargo.toml", "crates/c/Cargo.toml", "werkzeug/Cargo.toml"]);
+            schreiben(&wurzel.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/[ab]\"]\n");
+            assert_eq!(Projekt::pakete(&wurzel).expect("nur Workspace"), (vec!["a".to_string()], vec!["crates/a/Cargo.toml".to_string(), "crates/b/Cargo.toml".to_string()]));
+            let aussen = wurzel.join("innen");
+            schreiben(&aussen.join("Cargo.toml"), "[workspace]\nmembers = [\"..\"]\n");
+            assert!(Projekt::pakete(&aussen).expect_err("außerhalb").contains("außerhalb"));
+            schreiben(&wurzel.join("Cargo.toml"), "[package\n");
+            assert!(Projekt::pakete(&wurzel).expect_err("kaputt").contains("kein gültiges TOML"));
+            assert!(Projekt::pakete(&wurzel.join("gibt-es-nicht")).expect_err("fehlt").contains("nicht lesbar"));
+        }
+
+        #[test]
+        fn projekt_muster_passen_wie_fnmatch() {
+            for (name, muster, soll) in [
+                ("abc", "a*c", true),
+                ("ac", "a*c", true),
+                ("abd", "a*c", false),
+                (".hidden", "*", true),
+                ("x", "?", true),
+                ("xy", "?", false),
+                ("b", "[abc]", true),
+                ("d", "[!abc]", true),
+                ("a", "[!abc]", false),
+                ("m", "[a-z]", true),
+                ("]", "[]]", true),
+                ("[", "[", true),
+                ("a-b", "a[-]b", true),
+                ("crate-1", "crate-[0-9]", true),
+                ("aaaa", "*a*a*a*a*", true),
+                ("aaa", "*a*a*a*a*", false),
+            ] {
+                assert_eq!(Projekt::passt(name, muster), soll, "{name} {muster}");
+            }
+        }
+
+        #[test]
+        fn projekt_muster_ueberstehen_zufaellige_eingaben() {
+            let zeichen: Vec<char> = "ab*?[]!-^\\".chars().collect();
+            let mut dice = Dice::new(0x474C_4F42);
+            for _ in 0..Dice::rounds(20_000) {
+                let name: String = (0..dice.bis(8)).map(|_| zeichen[dice.bis(zeichen.len() as u64) as usize]).collect();
+                let muster: String = (0..dice.bis(8)).map(|_| zeichen[dice.bis(zeichen.len() as u64) as usize]).collect();
+                let treffer = Projekt::passt(&name, &muster);
+                if muster.chars().all(|zeichen| !"*?[".contains(zeichen)) {
+                    assert_eq!(treffer, name == muster, "{name:?} {muster:?}");
+                }
+                if muster == "*" {
+                    assert!(treffer);
+                }
+            }
+        }
+
+        #[test]
+        fn standard_schreibt_status_wie_python() {
+            let wurzel = super::ordner("fach-standard");
+            schreiben(&wurzel.join("Cargo.toml"), "[package]\nname = \"x\"\n");
+            schreiben(&wurzel.join("tests/ordnung.test.mjs"), "");
+            schreiben(&wurzel.join("target/strecke/status.json"), r#"{"checks": {"clippy": {"result": "ok", "success_iso": "2026-12-01T08:00"}, "tests": {"result": "fail"}}}"#);
+            let pruefung = werkbank(false);
+            let mut aus = Vec::new();
+            assert_eq!(pruefung.ausfuehren(&wurzel, &mut aus).expect("Lauf"), 1);
+            assert_eq!(fs::read(wurzel.join("target/strecke/status.json")).expect("Status"), STATUS);
+            let logs = wurzel.join("target/strecke/logs");
+            let erwartet = format!(
+                "- format: grün\n- clippy: rot → {}\n$ cargo clippy --workspace --all-targets -- -D warnings\nausgabe\nfehler\n- tests: rot → {}\n$ cargo test --workspace\nausgabe\nfehler\n- ordnung: grün\n",
+                logs.join("clippy.log").display(),
+                logs.join("tests.log").display()
+            );
+            assert_eq!(String::from_utf8(aus).expect("UTF-8"), erwartet);
+            assert_eq!(fs::read_to_string(logs.join("format.log")).expect("Log"), "$ cargo fmt --all -- --check\nausgabe\n");
+            assert_eq!(fs::read_to_string(logs.join("clippy.log")).expect("Log"), "$ cargo clippy --workspace --all-targets -- -D warnings\nausgabe\nfehler\n");
+            let aufrufe = pruefung.prozess.aufrufe.borrow().clone();
+            assert_eq!(aufrufe.len(), 4);
+            let mut aus = Vec::new();
+            assert_eq!(werkbank(true).ausfuehren(&wurzel, &mut aus).expect("grün"), 0);
+            let status = JsonLeser::lesen(&fs::read(wurzel.join("target/strecke/status.json")).expect("Status")).expect("JSON");
+            for name in ["format", "clippy", "tests", "ordnung"] {
+                let eintrag = status.feld("checks").and_then(|checks| checks.feld(name)).expect(name);
+                assert_eq!(sicht(eintrag), r#"{"result": "ok", "success_iso": "2026-12-09T10:15", "next_due": "jeder Lauf"}"#);
+            }
+            assert_eq!(String::from_utf8(aus).expect("UTF-8"), "- format: grün\n- clippy: grün\n- tests: grün\n- ordnung: grün\n");
+        }
+
+        #[test]
+        fn standard_ohne_bekannte_sprache_ist_rot() {
+            let wurzel = super::ordner("fach-leer");
+            let mut aus = Vec::new();
+            assert_eq!(werkbank(true).ausfuehren(&wurzel, &mut aus).expect("Lauf"), 2);
+            assert_eq!(String::from_utf8(aus).expect("UTF-8"), "- prüfung: rot (für diese Projektsprache kennt die Werft noch keine Prüfung)\n");
+            assert!(!wurzel.join("target").exists());
+        }
+
+        #[test]
+        fn standard_waehlt_schritte_je_sprache() {
+            let wurzel = super::ordner("fach-schritte");
+            schreiben(&wurzel.join("pyproject.toml"), "");
+            for datei in ["b.js", "a/x.js", "a.js", "node_modules/y.js", "target/z.js", "tief/.git/w.js", "tests/helfer.py"] {
+                schreiben(&wurzel.join(datei), "");
+            }
+            let anzeigen = |schritte: Vec<(&'static str, Vec<Vec<OsString>>)>| -> Vec<(String, Vec<String>)> {
+                schritte
+                    .into_iter()
+                    .map(|(name, befehle)| (name.to_string(), befehle.iter().map(|teile| teile.iter().map(|teil| teil.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")).collect()))
+                    .collect()
+            };
+            let schritte = anzeigen(Standardpruefung::<Werkbank>::schritte(&wurzel));
+            let erwartet: Vec<(String, Vec<String>)> = vec![
+                ("syntax".into(), vec![r"python3 -m compileall -q -x (^|/)(\.venv|node_modules|target|\.git)(/|$) .".into()]),
+                ("javascript".into(), vec!["node --check a/x.js".into(), "node --check a.js".into(), "node --check b.js".into()]),
+            ];
+            assert_eq!(schritte, erwartet);
+            schreiben(&wurzel.join("tests/test_kern.py"), "");
+            schreiben(&wurzel.join("Cargo.toml"), "");
+            let namen: Vec<String> = anzeigen(Standardpruefung::<Werkbank>::schritte(&wurzel)).into_iter().map(|(name, _)| name).collect();
+            assert_eq!(namen, ["format", "clippy", "tests", "syntax", "tests", "javascript"]);
+        }
+
+        #[test]
+        fn standard_meldet_zeitlimit_und_startfehler_wie_python() {
+            let pruefung = werkbank(true);
+            let ordner = Path::new("/tmp");
+            let befehl = |teile: &[&str]| teile.iter().map(OsString::from).collect::<Vec<_>>();
+            assert_eq!(pruefung.schritt(&[befehl(&["eins"]), befehl(&["langsam"])], ordner, &[]), (-1, "Zeitlimit von einer Stunde überschritten.".to_string()));
+            assert_eq!(pruefung.schritt(&[befehl(&["fehlt", "x"])], ordner, &[]), (-2, "fehlt ließ sich nicht starten: No such file or directory (os error 2)".to_string()));
+            assert_eq!(pruefung.schritt(&[befehl(&["a"]), befehl(&["b", "c"])], ordner, &[]), (0, "$ a\nausgabe\n\n$ b c\nausgabe\n".to_string()));
+            let umgebung: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+            let echt = Standardpruefung::mit(Prozesse, Uhr::jetzt);
+            let (code, text) = echt.schritt(&[befehl(&["sh", "-c", "echo hi; echo weh >&2; exit 3"])], ordner, &umgebung);
+            assert_eq!((code, text.as_str()), (3, "$ sh -c echo hi; echo weh >&2; exit 3\nhi\nweh\n"));
+            let (code, text) = echt.schritt(&[befehl(&["/gibt/es/nicht"])], ordner, &umgebung);
+            assert_eq!(code, -2);
+            assert!(text.starts_with("/gibt/es/nicht ließ sich nicht starten: "), "{text}");
+            let kurz = Standardpruefung { prozess: Prozesse, uhr: Uhr::jetzt, zeit: Duration::from_millis(50) };
+            assert_eq!(kurz.schritt(&[befehl(&["sleep", "5"])], ordner, &umgebung).0, -1);
+        }
+
+        #[test]
+        fn standard_zeigt_die_letzten_vierzig_zeilen_wie_python() {
+            let text: String = (1..=50).map(|zahl| format!("z{zahl}\r\n")).collect();
+            let ende = Standardpruefung::<Werkbank>::ende(&format!("\u{1f} {text}\u{2028}"));
+            assert_eq!(ende.lines().count(), 40);
+            assert!(ende.starts_with("z11\n") && ende.ends_with("z50"), "{ende}");
+            assert_eq!(Standardpruefung::<Werkbank>::ende(" \n "), "");
+        }
+
+        #[test]
+        fn status_rundreise_mit_python_beispiel() {
+            let wert = JsonLeser::lesen(STATUS).expect("Beispiel");
+            assert_eq!(JsonSchreiber::DATEI.text(&wert).as_bytes(), STATUS);
+            let tests = wert.feld("checks").and_then(|checks| checks.feld("tests")).expect("tests");
+            assert!(matches!(tests.feld("success_iso"), Some(JsonWert::Nichts)));
+        }
+
+        #[test]
+        fn status_eigenschaft_schreiben_und_lesen_bleibt_gleich() {
+            let zeichen: Vec<char> = "abc_-\"\\/ äöüß€\n\t\u{1}\u{7f}\u{2028}😀".chars().collect();
+            let mut dice = Dice::new(0x5354_4154);
+            let pruefung = werkbank(true);
+            for runde in 0..Dice::rounds(2_000) {
+                let mut checks = Vec::new();
+                for _ in 0..dice.bis(6) {
+                    let name: String = (0..dice.bis(10)).map(|_| zeichen[dice.bis(zeichen.len() as u64) as usize]).collect();
+                    let alt = if dice.bis(2) == 0 { None } else { Some(JsonWert::Tafel(vec![("success_iso".into(), text(&name))])) };
+                    if checks.iter().any(|(vorhanden, _): &(String, JsonWert)| *vorhanden == name) {
+                        continue;
+                    }
+                    checks.push((name, pruefung.eintrag(dice.bis(2) == 0, alt.as_ref())));
+                }
+                let status = JsonWert::Tafel(vec![("checks".into(), JsonWert::Tafel(checks))]);
+                let geschrieben = JsonSchreiber::DATEI.text(&status);
+                let gelesen = JsonLeser::lesen(geschrieben.as_bytes()).unwrap_or_else(|fehler| panic!("Runde {runde}: {fehler}"));
+                assert_eq!(JsonSchreiber::DATEI.text(&gelesen), geschrieben, "Runde {runde}");
+            }
+        }
+
+        #[test]
+        fn uhr_minute_wie_pythons_strftime() {
+            assert_eq!(Uhr::minute(JETZT), "2026-12-09T10:15");
+            assert_eq!(Uhr::minute(1_782_907_200.0), "2026-07-01T14:00");
+            assert_eq!(Uhr::minute(f64::NAN), "1970-01-01T01:00");
+            assert!(Uhr::minute(f64::MAX).starts_with("10000-01-01T00:59"), "{}", Uhr::minute(f64::MAX));
+            assert!(Uhr::minute(f64::MIN).starts_with("0001-01-01T01:00"), "{}", Uhr::minute(f64::MIN));
+        }
+
+        #[test]
+        fn werft_register_fuehrt_unterbefehle_aus() {
+            assert!(Werft.broken().is_empty());
+            assert!(Werft::REGISTER.iter().all(|(name, _)| Command::named(name) && name.starts_with("werft.")));
+            for verb in ["admin", "einstellungen", "briefe", "standard"] {
+                assert!(Werft::suchen(verb).is_some(), "{verb}");
+            }
+            assert!(Werft::suchen("server").is_none());
+            assert!(Werft::ausfuehren(&[], &mut Vec::new()).is_none());
+            assert!(Werft::ausfuehren(&["unbekannt".into()], &mut Vec::new()).is_none());
+            let mut aus = Vec::new();
+            assert_eq!(Werft::ausfuehren(&["einstellungen".into(), "/gibt/es/nicht.json".into()], &mut aus).expect("Befehl"), Ok(0));
+            assert!(String::from_utf8(aus).expect("UTF-8").starts_with("{\n"));
+            assert_eq!(Werft::ausfuehren(&["standard".into(), "x".into()], &mut Vec::new()).expect("Befehl"), Err(StandardBefehl::USAGE.to_string()));
+            let leer = super::ordner("fach-briefe");
+            let mut aus = Vec::new();
+            assert_eq!(Werft::ausfuehren(&["briefe".into(), leer.to_string_lossy().into_owned()], &mut aus).expect("Befehl"), Ok(0));
+            assert_eq!(String::from_utf8(aus).expect("UTF-8"), format!("Keine Briefe in {}\n", leer.display()));
         }
     }
 }

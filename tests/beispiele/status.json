@@ -1,0 +1,24 @@
+{
+ "checks": {
+  "format": {
+   "result": "ok",
+   "success_iso": "2026-12-09T10:15",
+   "next_due": "jeder Lauf"
+  },
+  "clippy": {
+   "result": "fail",
+   "success_iso": "2026-12-01T08:00",
+   "next_due": "jeder Lauf"
+  },
+  "tests": {
+   "result": "fail",
+   "success_iso": null,
+   "next_due": "jeder Lauf"
+  },
+  "ordnung": {
+   "result": "ok",
+   "success_iso": "2026-12-09T10:15",
+   "next_due": "jeder Lauf"
+  }
+ }
+}
