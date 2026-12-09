@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.8 (2026-12-09)
+
+- Die Projektliste ist jetzt auch in Rust verfügbar. Sie hat denselben Startwert und dieselben Schreibwege wie die Python-Version.
+- Neue Projekte werden vor dem Anlegen gegen alle acht Regeln geprüft. Verletzt eine Eingabe eine Regel, wird nichts gespeichert.
+- Die Projektdatei wird atomar geschrieben und erhält die Rechte 0644.
+- Rust lehnt einige Eingaben strenger ab als Python, etwa Repo-Namen mit Zeilenumbruch am Ende, Ideen ohne Text und Budgets mit arabischen Ziffern.
+
 ## 0.1.7 (2026-12-09)
 
 - Der Briefkasten läuft jetzt in Rust: Briefe werden vollständig geschrieben, bevor sie erscheinen, und ein bestehender Brief wird nie überschrieben.

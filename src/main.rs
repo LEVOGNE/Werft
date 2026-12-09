@@ -8,7 +8,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, IsTerminal, Write as _},
     net::SocketAddr,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -801,6 +801,33 @@ enum JsonWert {
     Tafel(Vec<(String, JsonWert)>),
 }
 
+impl JsonWert {
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn feld(&self, name: &str) -> Option<&JsonWert> {
+        match self {
+            Self::Tafel(paare) => paare.iter().find(|(vorhanden, _)| vorhanden == name).map(|(_, wert)| wert),
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn feld_mut(&mut self, name: &str) -> Option<&mut JsonWert> {
+        match self {
+            Self::Tafel(paare) => paare.iter_mut().find(|(vorhanden, _)| vorhanden == name).map(|(_, wert)| wert),
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn setzen(&mut self, name: &str, wert: JsonWert) {
+        let Self::Tafel(paare) = self else { return };
+        match paare.iter_mut().find(|(vorhanden, _)| vorhanden == name) {
+            Some(paar) => paar.1 = wert,
+            None => paare.push((name.to_owned(), wert)),
+        }
+    }
+}
+
 struct JsonLeser {
     text: String,
     stelle: usize,
@@ -810,6 +837,24 @@ struct JsonLeser {
 impl JsonLeser {
     const TIEFE: usize = 500;
     const STELLEN: usize = 4_300;
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn datei_tafel<P: Part>(datei: &Path) -> Option<Vec<(String, JsonWert)>> {
+        let grund = match fs::read(datei) {
+            Ok(roh) => match Self::lesen(&roh) {
+                Ok(JsonWert::Tafel(paare)) => return Some(paare),
+                Ok(_) => {
+                    P::log("keine_tafel", &[("datei", &datei.to_string_lossy())]);
+                    return None;
+                }
+                Err(fehler) => fehler,
+            },
+            Err(fehler) if fehler.kind() == io::ErrorKind::NotFound => return None,
+            Err(fehler) => fehler.to_string(),
+        };
+        P::log("unlesbar", &[("datei", &datei.to_string_lossy()), ("grund", &grund)]);
+        None
+    }
 
     fn lesen(roh: &[u8]) -> Result<JsonWert, String> {
         let text = String::from_utf8(roh.to_vec()).map_err(|fehler| format!("kein UTF-8 ab Byte {}", fehler.utf8_error().valid_up_to()))?;
@@ -1079,12 +1124,24 @@ impl JsonSchreiber {
     }
 
     fn ablegen(self, ziel: &Path, wert: &JsonWert) -> io::Result<()> {
+        self.ablegen_mit(ziel, wert, None)
+    }
+
+    fn ablegen_mit(self, ziel: &Path, wert: &JsonWert, recht: Option<u32>) -> io::Result<()> {
         let name = ziel.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Ziel ohne Dateinamen"))?;
         let mut zwischenname = OsString::from(".");
         zwischenname.push(name);
         zwischenname.push(".tmp");
         let zwischen = ziel.with_file_name(zwischenname);
-        let ergebnis = fs::File::create(&zwischen).and_then(|mut datei| datei.write_all(self.text(wert).as_bytes()).and_then(|()| datei.sync_all())).and_then(|()| fs::rename(&zwischen, ziel));
+        let ergebnis = fs::File::create(&zwischen)
+            .and_then(|mut datei| {
+                if let Some(recht) = recht {
+                    datei.set_permissions(fs::Permissions::from_mode(recht))?;
+                }
+                datei.write_all(self.text(wert).as_bytes())?;
+                datei.sync_all()
+            })
+            .and_then(|()| fs::rename(&zwischen, ziel));
         if ergebnis.is_err() {
             let _ = fs::remove_file(&zwischen);
         }
@@ -1576,25 +1633,7 @@ impl Zustand {
     }
 
     fn oeffnen(datei: &Path) -> Self {
-        let daten = match fs::read(datei) {
-            Ok(roh) => match JsonLeser::lesen(&roh) {
-                Ok(JsonWert::Tafel(paare)) => paare,
-                Ok(_) => {
-                    Self::log("keine_tafel", &[("datei", &datei.to_string_lossy())]);
-                    Vec::new()
-                }
-                Err(fehler) => {
-                    Self::log("unlesbar", &[("datei", &datei.to_string_lossy()), ("grund", &fehler)]);
-                    Vec::new()
-                }
-            },
-            Err(fehler) if fehler.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(fehler) => {
-                Self::log("unlesbar", &[("datei", &datei.to_string_lossy()), ("grund", &fehler.to_string())]);
-                Vec::new()
-            }
-        };
-        Self { datei: datei.to_path_buf(), daten }
+        Self { datei: datei.to_path_buf(), daten: JsonLeser::datei_tafel::<Self>(datei).unwrap_or_default() }
     }
 
     fn projekt(&self, kennung: &str) -> Vec<(String, JsonWert)> {
@@ -1708,10 +1747,7 @@ impl Tagebuch {
     }
 
     fn feld<'a>(eintrag: &'a JsonWert, name: &str) -> Option<&'a JsonWert> {
-        match eintrag {
-            JsonWert::Tafel(paare) => paare.iter().find(|(vorhanden, _)| vorhanden == name).map(|(_, wert)| wert),
-            _ => None,
-        }
+        eintrag.feld(name)
     }
 
     fn zeit(eintrag: &JsonWert) -> f64 {
@@ -1821,7 +1857,335 @@ impl Brief {
     }
 }
 
-parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief);
+#[cfg_attr(not(test), expect(dead_code))]
+struct Projektliste {
+    datei: PathBuf,
+    daten: JsonWert,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Projektliste {
+    const GRENZE: usize = 12;
+    const CHAT: &'static str = "chat";
+    const CHAT_BUDGET: f64 = 10.0;
+    const GESAMT: f64 = 200.0;
+    const GESAMT_GRENZE: f64 = 10_000.0;
+    const KNAPP: f64 = 1e-9;
+    const RECHT: u32 = 0o644;
+    const KENNUNG_LAENGE: usize = 40;
+    const NAME_LAENGE: usize = 40;
+    const NAME_ZEICHEN: &'static str = "ÄÖÜäöüß";
+    const TEILUNGEN: &'static [&'static str] = &["tag", "woche", "monat"];
+    const WEGE: &'static [(&'static str, &'static str)] = &[("rust", "Rust"), ("rust-wasm", "Rust + WebAssembly"), ("python", "Python"), ("javascript", "Vanilla JS")];
+    const UMLAUTE: &'static [(char, &'static str)] = &[('ä', "ae"), ('ö', "oe"), ('ü', "ue"), ('ß', "ss")];
+
+    fn start() -> Vec<(String, JsonWert)> {
+        vec![("projekte".to_owned(), JsonWert::Tafel(Vec::new())), ("chat_budget".to_owned(), JsonWert::Komma(Self::CHAT_BUDGET))]
+    }
+
+    fn laden() -> Self {
+        Self::oeffnen(Ort::fest(Ort::PROJEKTLISTE))
+    }
+
+    fn oeffnen(datei: &Path) -> Self {
+        Self { datei: datei.to_path_buf(), daten: JsonWert::Tafel(JsonLeser::datei_tafel::<Self>(datei).unwrap_or_else(Self::start)) }
+    }
+
+    fn projekte(&self) -> &[(String, JsonWert)] {
+        match self.daten.feld("projekte") {
+            Some(JsonWert::Tafel(paare)) => paare,
+            _ => &[],
+        }
+    }
+
+    fn eintrag(&self, kennung: &str) -> Option<&JsonWert> {
+        self.daten.feld("projekte").and_then(|projekte| projekte.feld(kennung))
+    }
+
+    fn eintrag_mut(&mut self, kennung: &str) -> io::Result<&mut JsonWert> {
+        self.daten
+            .feld_mut("projekte")
+            .and_then(|projekte| projekte.feld_mut(kennung))
+            .filter(|eintrag| matches!(eintrag, JsonWert::Tafel(_)))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Projekt fehlt: {kennung}")))
+    }
+
+    fn anmeldung(&self, neu: &JsonWert) -> Anmeldung {
+        Anmeldung { neu: neu.clone(), kennungen: self.projekte().iter().map(|(kennung, _)| kennung.clone()).collect() }
+    }
+
+    fn pruefen(&self, neu: &JsonWert) -> Vec<&'static str> {
+        self.anmeldung(neu).broken()
+    }
+
+    fn leer(zeichen: char) -> bool {
+        zeichen.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&zeichen)
+    }
+
+    fn wort(wert: Option<&JsonWert>) -> String {
+        match wert {
+            None => String::new(),
+            Some(JsonWert::Text(text)) => text.clone(),
+            Some(JsonWert::Nichts) => "None".to_owned(),
+            Some(JsonWert::Wahrheit(wahr)) => (if *wahr { "True" } else { "False" }).to_owned(),
+            Some(anders) => JsonSchreiber::ZEILE.text(anders),
+        }
+    }
+
+    fn zahl(wert: &JsonWert) -> Option<f64> {
+        match wert {
+            JsonWert::Wahrheit(wahr) => Some(f64::from(u8::from(*wahr))),
+            JsonWert::Ganz(ziffern) => ziffern.parse().ok(),
+            JsonWert::Komma(zahl) => Some(*zahl),
+            JsonWert::Text(text) => Self::zahl_aus_text(text),
+            JsonWert::Nichts | JsonWert::Liste(_) | JsonWert::Tafel(_) => None,
+        }
+    }
+
+    fn zahl_aus_text(text: &str) -> Option<f64> {
+        let text = text.trim_matches(char::is_whitespace);
+        let roh = text.as_bytes();
+        let mut klar = String::with_capacity(text.len());
+        for (stelle, zeichen) in text.char_indices() {
+            if zeichen != '_' {
+                klar.push(zeichen);
+                continue;
+            }
+            let vorher = stelle.checked_sub(1).and_then(|vorne| roh.get(vorne)).is_some_and(u8::is_ascii_digit);
+            let nachher = roh.get(stelle + 1).is_some_and(u8::is_ascii_digit);
+            if !(vorher && nachher) {
+                return None;
+            }
+        }
+        klar.parse().ok()
+    }
+
+    fn runden(zahl: f64) -> f64 {
+        if !zahl.is_finite() {
+            return zahl;
+        }
+        format!("{zahl:.2}").parse().unwrap_or(zahl)
+    }
+
+    fn betrag(wert: &JsonWert) -> Option<f64> {
+        Self::zahl(wert).map(Self::runden).filter(|zahl| (1.0..=Self::GESAMT_GRENZE).contains(zahl))
+    }
+
+    fn slug(titel: &str) -> String {
+        let mut uebersetzt = String::with_capacity(titel.len());
+        for zeichen in titel.to_lowercase().chars() {
+            match Self::UMLAUTE.iter().find(|(umlaut, _)| *umlaut == zeichen) {
+                Some((_, ersatz)) => uebersetzt.push_str(ersatz),
+                None => uebersetzt.push(zeichen),
+            }
+        }
+        Self::kennung(&uebersetzt)
+    }
+
+    fn kennung(repo: &str) -> String {
+        let name = repo.rsplit('/').next().unwrap_or(repo).to_lowercase();
+        let mut ersetzt = String::with_capacity(name.len());
+        let mut luecke = false;
+        for zeichen in name.chars() {
+            if Self::kennungszeichen(zeichen) {
+                ersetzt.push(zeichen);
+                luecke = false;
+            } else if !luecke {
+                ersetzt.push('-');
+                luecke = true;
+            }
+        }
+        ersetzt.trim_matches('-').chars().take(Self::KENNUNG_LAENGE).collect()
+    }
+
+    fn kennungszeichen(zeichen: char) -> bool {
+        zeichen.is_ascii_lowercase() || zeichen.is_ascii_digit() || zeichen == '-'
+    }
+
+    fn kennung_passt(kennung: &str) -> bool {
+        kennung.chars().next().is_some_and(|erstes| erstes != '-' && Self::kennungszeichen(erstes)) && kennung.len() <= Self::KENNUNG_LAENGE && kennung.chars().all(Self::kennungszeichen)
+    }
+
+    fn repo_passt(repo: &str) -> bool {
+        let Some((besitzer, name)) = repo.split_once('/') else { return false };
+        (1..=39).contains(&besitzer.len())
+            && besitzer.bytes().all(|zeichen| zeichen.is_ascii_alphanumeric() || zeichen == b'-')
+            && (1..=100).contains(&name.len())
+            && name.bytes().all(|zeichen| zeichen.is_ascii_alphanumeric() || matches!(zeichen, b'.' | b'_' | b'-'))
+    }
+
+    fn name_passt(name: &str) -> bool {
+        let buchstabe = |zeichen: char| zeichen.is_ascii_alphanumeric() || Self::NAME_ZEICHEN.contains(zeichen);
+        let mut zeichen = name.chars();
+        zeichen.next().is_some_and(buchstabe) && name.chars().count() <= Self::NAME_LAENGE && zeichen.all(|folgt| buchstabe(folgt) || matches!(folgt, ' ' | '.' | '_' | '-'))
+    }
+
+    fn budget(&self, konto: &str) -> f64 {
+        if konto == Self::CHAT {
+            return self.daten.feld("chat_budget").and_then(Self::zahl).unwrap_or(Self::CHAT_BUDGET);
+        }
+        self.eintrag(konto).and_then(|eintrag| eintrag.feld("budget")).and_then(Self::zahl).unwrap_or(0.0)
+    }
+
+    fn gesamt(&self) -> f64 {
+        self.daten.feld("gesamt_budget").and_then(Self::zahl).unwrap_or_else(|| Self::GESAMT.max(self.reserviert(None)))
+    }
+
+    fn reserviert(&self, ohne: Option<&str>) -> f64 {
+        Self::runden(self.projekte().iter().filter(|(kennung, _)| Some(kennung.as_str()) != ohne).map(|(_, eintrag)| eintrag.feld("budget").and_then(Self::zahl).unwrap_or(0.0)).sum())
+    }
+
+    fn frei(&self, ohne: Option<&str>) -> f64 {
+        Self::runden((self.gesamt() - self.reserviert(ohne)).max(0.0))
+    }
+
+    fn passt(&self, konto: Option<&str>, betrag: f64) -> Option<String> {
+        let frei = self.frei(konto);
+        (betrag > frei + Self::KNAPP).then(|| format!("Im Gesamtbudget sind nur noch {frei:.2} $ frei"))
+    }
+
+    fn teilung(&self, konto: &str) -> &'static str {
+        let gesetzt = match self.eintrag(konto).and_then(|eintrag| eintrag.feld("teilung")) {
+            Some(JsonWert::Text(teilung)) => Self::TEILUNGEN.iter().find(|bekannt| **bekannt == teilung.as_str()),
+            _ => None,
+        };
+        gesetzt.copied().unwrap_or(Self::TEILUNGEN[0])
+    }
+
+    fn speichern(&self) -> io::Result<()> {
+        JsonSchreiber::DATEI.ablegen_mit(&self.datei, &self.daten, Some(Self::RECHT))
+    }
+
+    fn anlegen(&mut self, neu: &JsonWert) -> Result<String, String> {
+        let gebrochen = self.pruefen(neu);
+        if !gebrochen.is_empty() {
+            return Err(gebrochen.join("; "));
+        }
+        let github = Self::wort(neu.feld("github"));
+        let kennung = Self::kennung(&github);
+        let mut eintrag = vec![
+            ("titel".to_owned(), JsonWert::Text(Self::wort(neu.feld("titel")).trim_matches(Self::leer).to_owned())),
+            ("github".to_owned(), JsonWert::Text(github)),
+            ("budget".to_owned(), neu.feld("budget").and_then(Self::betrag).map_or(JsonWert::Nichts, JsonWert::Komma)),
+        ];
+        if let Some(gruendung) = neu.feld("gruendung") {
+            eintrag.push(("gruendung".to_owned(), gruendung.clone()));
+        }
+        if !matches!(self.daten.feld("projekte"), Some(JsonWert::Tafel(_))) {
+            self.daten.setzen("projekte", JsonWert::Tafel(Vec::new()));
+        }
+        if let Some(projekte) = self.daten.feld_mut("projekte") {
+            projekte.setzen(&kennung, JsonWert::Tafel(eintrag));
+        }
+        self.speichern().map_err(|fehler| format!("Projektliste nicht gespeichert: {fehler}"))?;
+        Ok(kennung)
+    }
+
+    fn aendern(&mut self, kennung: &str, titel: &str, budget: f64) -> io::Result<()> {
+        let eintrag = self.eintrag_mut(kennung)?;
+        eintrag.setzen("titel", JsonWert::Text(titel.to_owned()));
+        eintrag.setzen("budget", JsonWert::Komma(budget));
+        self.speichern()
+    }
+
+    fn streichen(&mut self, kennung: &str) -> io::Result<()> {
+        if let Some(JsonWert::Tafel(projekte)) = self.daten.feld_mut("projekte") {
+            projekte.retain(|(vorhanden, _)| vorhanden != kennung);
+        }
+        self.speichern()
+    }
+
+    fn budget_setzen(&mut self, konto: &str, betrag: f64, teilung: Option<&str>) -> io::Result<()> {
+        if konto == Self::CHAT {
+            self.daten.setzen("chat_budget", JsonWert::Komma(betrag));
+        } else {
+            let eintrag = self.eintrag_mut(konto)?;
+            eintrag.setzen("budget", JsonWert::Komma(betrag));
+            if let Some(teilung) = teilung.filter(|teilung| Self::TEILUNGEN.contains(teilung)) {
+                eintrag.setzen("teilung", JsonWert::Text(teilung.to_owned()));
+            }
+        }
+        self.speichern()
+    }
+
+    fn gesamt_setzen(&mut self, betrag: f64) -> io::Result<bool> {
+        let alt = self.gesamt();
+        let gekuerzt = betrag < alt;
+        if gekuerzt && alt > 0.0 {
+            let faktor = betrag / alt;
+            if let Some(JsonWert::Tafel(projekte)) = self.daten.feld_mut("projekte") {
+                for (_, eintrag) in projekte {
+                    let vorher = eintrag.feld("budget").and_then(Self::zahl).unwrap_or(0.0);
+                    eintrag.setzen("budget", JsonWert::Komma(((vorher * faktor * 100.0).trunc() / 100.0).max(1.0)));
+                }
+            }
+        }
+        self.daten.setzen("gesamt_budget", JsonWert::Komma(betrag));
+        self.speichern()?;
+        Ok(gekuerzt)
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+struct Anmeldung {
+    neu: JsonWert,
+    kennungen: Vec<String>,
+}
+
+impl Part for Anmeldung {
+    type Level = Tier<2>;
+    const NAME: &'static str = "Anmeldung";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule {
+            text: "Für ein neues Projekt: Name aus Buchstaben, Ziffern, Leerzeichen, Punkt, Binde- und Unterstrich",
+            holds: |anmeldung| anmeldung.gruendung().is_none() || Projektliste::name_passt(&anmeldung.titel()),
+        },
+        Rule {
+            text: "Für ein neues Projekt: Weg ist Rust, Rust + WebAssembly, Python oder Vanilla JS",
+            holds: |anmeldung| anmeldung.gruendung().is_none_or(|gruendung| matches!(gruendung.feld("weg"), Some(JsonWert::Text(weg)) if Projektliste::WEGE.iter().any(|(bekannt, _)| bekannt == weg))),
+        },
+        Rule {
+            text: "Für ein neues Projekt: die Idee hat 10 bis 2000 Zeichen",
+            holds: |anmeldung| {
+                anmeldung
+                    .gruendung()
+                    .is_none_or(|gruendung| matches!(gruendung.feld("idee"), Some(JsonWert::Text(idee)) if (Anmeldung::IDEE_KURZ..=Anmeldung::IDEE_LANG).contains(&idee.chars().count())))
+            },
+        },
+        Rule { text: "Der Name ist 2 bis 40 Zeichen lang", holds: |anmeldung| (Anmeldung::NAME_KURZ..=Projektliste::NAME_LAENGE).contains(&anmeldung.titel().chars().count()) },
+        Rule { text: "Das GitHub-Repo sieht aus wie BESITZER/NAME", holds: |anmeldung| Projektliste::repo_passt(&anmeldung.github()) && Projektliste::kennung_passt(&anmeldung.kennung()) },
+        Rule { text: "Das Budget liegt zwischen 1 und 10000 $", holds: |anmeldung| anmeldung.neu.feld("budget").and_then(Projektliste::betrag).is_some() },
+        Rule { text: "Es gibt höchstens 12 Projekte", holds: |anmeldung| anmeldung.kennungen.len() < Projektliste::GRENZE },
+        Rule { text: "Dieses Repo ist schon angemeldet", holds: |anmeldung| !anmeldung.kennungen.contains(&anmeldung.kennung()) },
+    ];
+}
+
+impl Storage for Anmeldung {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Anmeldung {
+    const NAME_KURZ: usize = 2;
+    const IDEE_KURZ: usize = 10;
+    const IDEE_LANG: usize = 2000;
+
+    fn gruendung(&self) -> Option<&JsonWert> {
+        self.neu.feld("gruendung")
+    }
+
+    fn titel(&self) -> String {
+        Projektliste::wort(self.neu.feld("titel")).trim_matches(Projektliste::leer).to_owned()
+    }
+
+    fn github(&self) -> String {
+        Projektliste::wort(self.neu.feld("github"))
+    }
+
+    fn kennung(&self) -> String {
+        Projektliste::kennung(&self.github())
+    }
+}
+
+parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste);
 
 #[derive(Clone)]
 struct Account {
@@ -3647,13 +4011,14 @@ mod tests {
     mod speicher {
         use std::{
             env, fs,
+            os::unix::fs::PermissionsExt,
             path::Path,
             sync::atomic::{AtomicBool, Ordering},
             time::Duration,
         };
 
         use super::{BEISPIELE, TAGEBUCH, ordner};
-        use crate::{Brief, BriefeBefehl, Briefkasten, JsonLeser, JsonSchreiber, JsonWert, Ort, Tagebuch, Uhr, Zustand};
+        use crate::{Brief, BriefeBefehl, Briefkasten, JsonLeser, JsonSchreiber, JsonWert, Ort, Part, Projektliste, Tagebuch, Uhr, Zustand};
 
         fn tafel(paare: &[(&str, JsonWert)]) -> JsonWert {
             JsonWert::Tafel(paare.iter().map(|(name, wert)| ((*name).to_owned(), wert.clone())).collect())
@@ -4129,13 +4494,247 @@ mod tests {
             assert!(BriefeBefehl::run(&[datei]).is_err_and(|fehler| fehler.starts_with("Ordner nicht lesbar")));
             fs::remove_dir_all(&ordner).expect("aufräumen");
         }
+
+        const PROJEKTE: &[u8] = BEISPIELE[2].1;
+        const NEU: &str = "{\"titel\": \"  Neue Werft \", \"github\": \"Besitzer/Neue_Werft.rs\", \"budget\": \"20.555\", \"gruendung\": {\"weg\": \"python\", \"idee\": \"Eine Idee mit genug Zeichen\", \"zeit\": 1.5}}";
+        const NACH_ANLEGEN: &str = "{\n \"projekte\": {\n  \"beispiel\": {\n   \"titel\": \"Beispiel\",\n   \"github\": \"besitzer/beispiel\",\n   \"budget\": 25.0,\n   \"teilung\": \"woche\"\n  },\n  \"oelmuehle\": {\n   \"titel\": \"Ölmühle Süd\",\n   \"github\": \"besitzer/oelmuehle\",\n   \"budget\": 12.35,\n   \"gruendung\": {\n    \"weg\": \"rust\",\n    \"idee\": \"Eine kleine Mühle, die Öl presst – ganz ohne Lärm.\"\n   }\n  },\n  \"neue-werft-rs\": {\n   \"titel\": \"Neue Werft\",\n   \"github\": \"Besitzer/Neue_Werft.rs\",\n   \"budget\": 20.55,\n   \"gruendung\": {\n    \"weg\": \"python\",\n    \"idee\": \"Eine Idee mit genug Zeichen\",\n    \"zeit\": 1.5\n   }\n  }\n },\n \"chat_budget\": 10.0,\n \"gesamt_budget\": 200\n}";
+        const NACH_STREICHEN: &str = "{\n \"projekte\": {\n  \"beispiel\": {\n   \"titel\": \"Beispiel Zwei\",\n   \"github\": \"besitzer/beispiel\",\n   \"budget\": 6.5,\n   \"teilung\": \"woche\"\n  },\n  \"oelmuehle\": {\n   \"titel\": \"Ölmühle Süd\",\n   \"github\": \"besitzer/oelmuehle\",\n   \"budget\": 3.87,\n   \"gruendung\": {\n    \"weg\": \"rust\",\n    \"idee\": \"Eine kleine Mühle, die Öl presst – ganz ohne Lärm.\"\n   },\n   \"teilung\": \"monat\"\n  }\n },\n \"chat_budget\": 12.0,\n \"gesamt_budget\": 500.0\n}";
+
+        fn liste_aus(name: &str, roh: &[u8]) -> (std::path::PathBuf, Projektliste) {
+            let ordner = ordner(name);
+            let datei = ordner.join("projekte.json");
+            fs::write(&datei, roh).expect("schreiben");
+            let liste = Projektliste::oeffnen(&datei);
+            (ordner, liste)
+        }
+
+        fn neu(roh: &str) -> JsonWert {
+            JsonLeser::lesen(roh.as_bytes()).expect("Testeingabe")
+        }
+
+        fn recht(datei: &Path) -> u32 {
+            fs::metadata(datei).expect("Metadaten").permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn projektliste_beginnt_mit_startwert_wie_python() {
+            let ordner = ordner("projektliste-start");
+            let datei = ordner.join("projekte.json");
+            for roh in [None, Some(&b""[..]), Some(b"{"), Some(b"[1]"), Some(b"\xff"), Some(b"null")] {
+                if let Some(roh) = roh {
+                    fs::write(&datei, roh).expect("schreiben");
+                }
+                let liste = Projektliste::oeffnen(&datei);
+                assert_eq!(JsonSchreiber::ZEILE.text(&liste.daten), "{\"projekte\": {}, \"chat_budget\": 10.0}");
+                assert!(liste.projekte().is_empty());
+                assert_eq!((liste.budget("chat"), liste.budget("fehlt"), liste.gesamt(), liste.reserviert(None), liste.frei(None)), (10.0, 0.0, 200.0, 0.0, 200.0));
+                assert_eq!(liste.teilung("fehlt"), "tag");
+            }
+            assert_eq!(Projektliste::laden().datei, Path::new(Ort::PROJEKTLISTE));
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn projektliste_regeln_einzeln_erfuellt_und_gebrochen() {
+            let (ordner, leer) = liste_aus("projektliste-regeln", b"{\"projekte\": {}}");
+            let gruendung = "\"gruendung\": {\"weg\": \"rust\", \"idee\": \"Eine Idee mit genug Zeichen\"}";
+            let gut = format!("{{\"titel\": \"Ölmühle Süd\", \"github\": \"besitzer/oelmuehle\", \"budget\": 25, {gruendung}}}");
+            assert!(leer.pruefen(&neu(&gut)).is_empty(), "{:?}", leer.pruefen(&neu(&gut)));
+            assert!(leer.pruefen(&neu("{\"titel\": \"Öl!\", \"github\": \"a/b\", \"budget\": true}")).is_empty(), "ohne Gründung gelten Name, Weg und Idee nicht");
+            let regel = |stelle: usize| crate::Anmeldung::RULES[stelle].text;
+            let faelle: [(usize, String); 14] = [
+                (0, format!("{{\"titel\": \"Öl!\", \"github\": \"a/b\", \"budget\": 5, {gruendung}}}")),
+                (0, format!("{{\"titel\": \" .Werft\", \"github\": \"a/b\", \"budget\": 5, {gruendung}}}")),
+                (1, "{\"titel\": \"Werft\", \"github\": \"a/b\", \"budget\": 5, \"gruendung\": {\"weg\": \"go\", \"idee\": \"Eine Idee mit genug Zeichen\"}}".into()),
+                (1, "{\"titel\": \"Werft\", \"github\": \"a/b\", \"budget\": 5, \"gruendung\": {\"idee\": \"Eine Idee mit genug Zeichen\"}}".into()),
+                (2, "{\"titel\": \"Werft\", \"github\": \"a/b\", \"budget\": 5, \"gruendung\": {\"weg\": \"rust\", \"idee\": \"neun Zchn\"}}".into()),
+                (2, format!("{{\"titel\": \"Werft\", \"github\": \"a/b\", \"budget\": 5, \"gruendung\": {{\"weg\": \"rust\", \"idee\": \"{}\"}}}}", "ä".repeat(2001))),
+                (3, "{\"titel\": \" A \", \"github\": \"a/b\", \"budget\": 5}".into()),
+                (3, format!("{{\"titel\": \"{}\", \"github\": \"a/b\", \"budget\": 5}}", "x".repeat(41))),
+                (4, "{\"titel\": \"Werft\", \"github\": \"besitzer\", \"budget\": 5}".into()),
+                (4, "{\"titel\": \"Werft\", \"github\": \"a/...\", \"budget\": 5}".into()),
+                (4, "{\"titel\": \"Werft\", \"github\": \"a/b\\n\", \"budget\": 5}".into()),
+                (5, "{\"titel\": \"Werft\", \"github\": \"a/b\", \"budget\": 0.995}".into()),
+                (5, "{\"titel\": \"Werft\", \"github\": \"a/b\", \"budget\": \"12,5\"}".into()),
+                (5, "{\"titel\": \"Werft\", \"github\": \"a/b\"}".into()),
+            ];
+            for (stelle, fall) in &faelle {
+                assert_eq!(leer.pruefen(&neu(fall)), [regel(*stelle)], "{fall}");
+            }
+            for (fall, wert) in [("\"x\".repeat(10)", "x".repeat(10)), ("2000", "ä".repeat(2000))] {
+                let roh = format!("{{\"titel\": \"Werft\", \"github\": \"a/b\", \"budget\": 5, \"gruendung\": {{\"weg\": \"javascript\", \"idee\": \"{wert}\"}}}}");
+                assert!(leer.pruefen(&neu(&roh)).is_empty(), "{fall}");
+            }
+            assert!(leer.pruefen(&neu(&format!("{{\"titel\": \"{}\", \"github\": \"a/b\", \"budget\": 10000.004}}", "x".repeat(40)))).is_empty());
+            let (_, voll) = liste_aus(
+                "projektliste-regeln",
+                &JsonSchreiber::ZEILE.text(&neu(&format!("{{\"projekte\": {{{}}}}}", (0..12).map(|zahl| format!("\"p{zahl}\": {{}}")).collect::<Vec<_>>().join(", ")))).into_bytes(),
+            );
+            assert_eq!(voll.projekte().len(), 12);
+            assert_eq!(voll.pruefen(&neu(&gut)), [regel(6)]);
+            let (_, elf) = liste_aus("projektliste-regeln", b"{\"projekte\": {\"oelmuehle\": {}}}");
+            assert_eq!(elf.pruefen(&neu(&gut)), [regel(7)]);
+            assert!(elf.pruefen(&neu("{\"titel\": \"Werft\", \"github\": \"x/Oelmuehle2\", \"budget\": 5}")).is_empty());
+            assert_eq!(elf.pruefen(&neu("{\"titel\": \"Werft\", \"github\": \"x/OELMUEHLE\", \"budget\": 5}")), [regel(7)]);
+            assert_eq!(crate::Anmeldung::RULES.len(), 8);
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn projektliste_kennung_slug_und_betrag_wie_python() {
+            for (repo, kennung) in [
+                ("besitzer/Mein_Projekt.rs", "mein-projekt-rs"),
+                ("a/b/C--D", "c--d"),
+                ("LEVOGNE/Werft", "werft"),
+                ("x/...", ""),
+                ("", ""),
+                ("/", ""),
+                ("nur-name", "nur-name"),
+                ("a/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-yz", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-"),
+                ("a/İstanbul", "i-stanbul"),
+                ("a/  Grün  Weg  ", "gr-n-weg"),
+                ("a/-_-a-_-", "a"),
+                ("a/ÆØÅ", ""),
+            ] {
+                assert_eq!(Projektliste::kennung(repo), kennung, "{repo}");
+            }
+            for (titel, slug) in
+                [("Ölmühle Süd", "oelmuehle-sued"), ("Straße 7", "strasse-7"), ("ÄÖÜ äöü ß", "aeoeue-aeoeue-ss"), ("ẞig", "ssig"), ("  Hallo Welt!  ", "hallo-welt"), ("Café", "caf"), ("a/b", "b")]
+            {
+                assert_eq!(Projektliste::slug(titel), slug, "{titel}");
+            }
+            let betraege: [(&str, Option<f64>); 21] = [
+                ("null", None),
+                ("true", Some(1.0)),
+                ("false", None),
+                ("0.5", None),
+                ("1", Some(1.0)),
+                ("0.995", None),
+                ("1.005", Some(1.0)),
+                ("10000", Some(10000.0)),
+                ("10000.004", Some(10000.0)),
+                ("10000.005", Some(10000.0)),
+                ("10000.006", None),
+                ("\"12,5\"", None),
+                ("\" 7.125 \"", Some(7.12)),
+                ("\"1_0\"", Some(10.0)),
+                ("\"inf\"", None),
+                ("\"nan\"", None),
+                ("\"\"", None),
+                ("[]", None),
+                ("{}", None),
+                ("12345678901234567890", None),
+                ("37.345", Some(37.34)),
+            ];
+            for (roh, erwartet) in betraege {
+                assert_eq!(Projektliste::betrag(&neu(roh)), erwartet, "{roh}");
+            }
+            for (roh, erwartet) in [("1__0", None), ("_1", None), ("1_", None), ("1_.5", None), ("1e1_0", Some(1e10)), ("\u{a0}12.5\u{3000}", Some(12.5)), (" 12.5\u{1f}", None), ("0x10", None)] {
+                assert_eq!(Projektliste::zahl_aus_text(roh), erwartet, "{roh:?}");
+            }
+            for (zahl, gerundet) in [(0.125, 0.12), (0.375, 0.38), (2.675, 2.67), (1.005, 1.0), (0.005, 0.01), (0.045, 0.04), (162.645, 162.65), (25.0 + 12.35, 37.35)] {
+                assert_eq!(Projektliste::runden(zahl), gerundet, "{zahl}");
+            }
+            assert!(Projektliste::runden(f64::NAN).is_nan());
+            assert_eq!(Projektliste::runden(f64::INFINITY), f64::INFINITY);
+        }
+
+        #[test]
+        fn projektliste_rechnet_budgets_wie_python() {
+            let (ordner, liste) = liste_aus("projektliste-rechnen", PROJEKTE);
+            assert_eq!((liste.budget("beispiel"), liste.budget("chat"), liste.budget("fehlt")), (25.0, 10.0, 0.0));
+            assert_eq!((liste.gesamt(), liste.reserviert(None), liste.reserviert(Some("beispiel"))), (200.0, 37.35, 12.35));
+            assert_eq!((liste.frei(None), liste.frei(Some("beispiel"))), (162.65, 187.65));
+            assert_eq!(liste.passt(None, 162.65), None);
+            assert_eq!(liste.passt(None, 162.66).as_deref(), Some("Im Gesamtbudget sind nur noch 162.65 $ frei"));
+            assert_eq!(liste.passt(Some("beispiel"), 187.65), None);
+            assert_eq!((liste.teilung("beispiel"), liste.teilung("oelmuehle")), ("woche", "tag"));
+            let (_, ohne) = liste_aus("projektliste-rechnen", b"{\"projekte\": {\"a\": {\"budget\": 150, \"teilung\": \"jahr\"}, \"b\": {\"budget\": 100.5}, \"c\": {\"budget\": \"x\"}, \"d\": 5}}");
+            assert_eq!((ohne.gesamt(), ohne.reserviert(None), ohne.frei(None)), (250.5, 250.5, 0.0));
+            assert_eq!(ohne.teilung("a"), "tag", "unbekannte Teilung");
+            assert_eq!(ohne.passt(None, 0.0), None);
+            assert!(ohne.passt(None, 0.01).is_some());
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn projektliste_schreibwege_schreiben_wie_python() {
+            let (ordner, mut liste) = liste_aus("projektliste-schreiben", PROJEKTE);
+            let datei = ordner.join("projekte.json");
+            assert!(liste.anlegen(&neu("{\"titel\": \"A\", \"github\": \"a/b\", \"budget\": 5}")).is_err_and(|fehler| fehler == "Der Name ist 2 bis 40 Zeichen lang"));
+            assert_eq!(fs::read(&datei).expect("lesen"), PROJEKTE, "gebrochene Regel schreibt nichts");
+            assert_eq!(liste.anlegen(&neu(NEU)).as_deref(), Ok("neue-werft-rs"));
+            assert_eq!(inhalt(&datei), NACH_ANLEGEN);
+            assert_eq!(liste.anlegen(&neu(NEU)).err().as_deref(), Some("Dieses Repo ist schon angemeldet"));
+            liste.aendern("beispiel", "Beispiel Zwei", 30.0).expect("ändern");
+            assert_eq!((liste.budget("beispiel"), Projektliste::oeffnen(&datei).budget("beispiel")), (30.0, 30.0));
+            assert!(liste.aendern("fehlt", "x", 1.0).is_err_and(|fehler| fehler.kind() == std::io::ErrorKind::NotFound));
+            liste.budget_setzen("oelmuehle", 15.5, Some("monat")).expect("Budget");
+            liste.budget_setzen("beispiel", 26.0, Some("jahr")).expect("Budget");
+            liste.budget_setzen("chat", 12.0, None).expect("Budget");
+            assert!(liste.budget_setzen("fehlt", 1.0, None).is_err());
+            let gelesen = Projektliste::oeffnen(&datei);
+            assert_eq!(
+                (gelesen.budget("oelmuehle"), gelesen.teilung("oelmuehle"), gelesen.budget("beispiel"), gelesen.teilung("beispiel"), gelesen.budget("chat")),
+                (15.5, "monat", 26.0, "woche", 12.0)
+            );
+            assert_eq!(liste.gesamt_setzen(50.0).ok(), Some(true));
+            assert_eq!((liste.budget("beispiel"), liste.budget("oelmuehle"), liste.budget("neue-werft-rs"), liste.gesamt()), (6.5, 3.87, 5.13, 50.0));
+            assert_eq!(liste.gesamt_setzen(500.0).ok(), Some(false));
+            assert_eq!(liste.budget("beispiel"), 6.5, "Erhöhen kürzt nichts");
+            liste.streichen("neue-werft-rs").expect("streichen");
+            liste.streichen("fehlt").expect("streichen");
+            assert_eq!(inhalt(&datei), NACH_STREICHEN);
+            assert_eq!(eintraege(&ordner), ["projekte.json"], "keine Zwischendatei bleibt liegen");
+            let (_, mut ohne) = liste_aus("projektliste-schreiben", b"{\"projekte\": {\"a\": {\"budget\": 150}, \"b\": {\"budget\": 100.5}}}");
+            assert_eq!(ohne.gesamt_setzen(100.0).ok(), Some(true));
+            assert_eq!(inhalt(&datei), "{\n \"projekte\": {\n  \"a\": {\n   \"budget\": 59.88\n  },\n  \"b\": {\n   \"budget\": 40.11\n  }\n },\n \"gesamt_budget\": 100.0\n}");
+            let (_, mut klein) = liste_aus("projektliste-schreiben", b"{\"projekte\": {\"a\": {\"budget\": 25}}, \"gesamt_budget\": 200}");
+            klein.gesamt_setzen(2.0).expect("Gesamt");
+            assert_eq!(klein.budget("a"), 1.0, "nie unter 1 $");
+            let (_, mut kaputt) = liste_aus("projektliste-schreiben", b"{\"projekte\": [1]}");
+            assert_eq!(kaputt.anlegen(&neu("{\"titel\": \"Werft\", \"github\": \"a/b\", \"budget\": 5}")).as_deref(), Ok("b"));
+            assert_eq!(inhalt(&datei), "{\n \"projekte\": {\n  \"b\": {\n   \"titel\": \"Werft\",\n   \"github\": \"a/b\",\n   \"budget\": 5.0\n  }\n }\n}");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn projektliste_speichert_atomar_mit_recht_0644() {
+            let (ordner, mut liste) = liste_aus("projektliste-recht", PROJEKTE);
+            let datei = ordner.join("projekte.json");
+            fs::set_permissions(&datei, fs::Permissions::from_mode(0o600)).expect("Recht");
+            let zwischen = ordner.join(".projekte.json.tmp");
+            fs::write(&zwischen, "alt").expect("Zwischendatei");
+            fs::set_permissions(&zwischen, fs::Permissions::from_mode(0o600)).expect("Recht");
+            liste.streichen("fehlt").expect("speichern");
+            assert_eq!(recht(&datei), 0o644, "auch wenn eine alte Zwischendatei mit 0600 lag");
+            assert_eq!(eintraege(&ordner), ["projekte.json"]);
+            let mut gesperrt = Projektliste::oeffnen(&ordner);
+            assert!(gesperrt.streichen("fehlt").is_err(), "Schreibfehler wird gemeldet");
+            assert!(gesperrt.anlegen(&neu("{\"titel\": \"Werft\", \"github\": \"a/b\", \"budget\": 5}")).is_err_and(|fehler| fehler.starts_with("Projektliste nicht gespeichert")));
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn projektliste_rundreise_mit_projekte_json_byte_fuer_byte() {
+            let (ordner, mut liste) = liste_aus("projektliste-rundreise", PROJEKTE);
+            let datei = ordner.join("projekte.json");
+            assert_eq!(liste.projekte().iter().map(|(kennung, _)| kennung.as_str()).collect::<Vec<_>>(), ["beispiel", "oelmuehle"]);
+            liste.streichen("fehlt").expect("speichern");
+            assert_eq!(fs::read(&datei).expect("lesen"), PROJEKTE);
+            liste.anlegen(&neu(NEU)).expect("anlegen");
+            liste.streichen("neue-werft-rs").expect("streichen");
+            assert_eq!(fs::read(&datei).expect("lesen"), PROJEKTE, "anlegen und streichen kehren zum Ausgang zurück");
+            assert_eq!(JsonSchreiber::DATEI.text(&Projektliste::oeffnen(&datei).daten).as_bytes(), PROJEKTE);
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
     }
 
     mod leser {
         use std::{collections::BTreeMap, ffi::OsStr, fs, io::Write as _, os::unix::ffi::OsStrExt};
 
         use super::{BEISPIELE, TAGEBUCH};
-        use crate::{Briefkasten, Dice, Einstellungen, JsonLeser, JsonSchreiber, JsonWert, Netz, Part, Tagebuch};
+        use crate::{Briefkasten, Dice, Einstellungen, JsonLeser, JsonSchreiber, JsonWert, Netz, Part, Projektliste, Tagebuch};
 
         const FORMEN: [JsonSchreiber; 3] = [JsonSchreiber::DATEI, JsonSchreiber::ZEILE, JsonSchreiber::KASSE];
         const BAUSTEINE: &[&[u8]] = &[
@@ -4576,6 +5175,55 @@ mod tests {
             }
             fs::remove_dir_all(&ordner).expect("aufräumen");
             assert!(lesbar > 0 && unlesbar > 0, "{lesbar} lesbar, {unlesbar} unlesbar");
+        }
+
+        fn kennung_ist_sauber(kennung: &str, eingabe: &str) {
+            assert!(kennung.chars().count() <= 40, "{eingabe:?} → {kennung:?}");
+            assert!(kennung.chars().all(|zeichen| zeichen.is_ascii_lowercase() || zeichen.is_ascii_digit() || zeichen == '-'), "{eingabe:?} → {kennung:?}");
+            assert!(!kennung.starts_with('-'), "{eingabe:?} → {kennung:?}");
+            assert!(kennung.is_empty() || Projektliste::kennung_passt(kennung), "{eingabe:?} → {kennung:?}");
+            if !kennung.ends_with('-') {
+                assert_eq!(Projektliste::kennung(kennung), kennung, "kennung ist auf sich selbst stabil: {eingabe:?}");
+            }
+        }
+
+        #[test]
+        fn projektliste_kennung_und_betrag_halten_auf_beliebigen_eingaben() {
+            let mut dice = Dice::new(0x5052_4F4A);
+            let vorrat = ['/', '-', '_', '.', ' ', 'A', 'z', '0', '9', 'Ä', 'ö', 'ß', 'ẞ', 'İ', '\u{212a}', '!', '\n'];
+            let mut gefunden = 0usize;
+            for runde in 0..Dice::rounds(3_000) {
+                let mut eingabe = text(&mut dice);
+                for _ in 0..dice.bis(60) {
+                    eingabe.push(vorrat[dice.bis(vorrat.len() as u64) as usize]);
+                }
+                kennung_ist_sauber(&Projektliste::kennung(&eingabe), &eingabe);
+                kennung_ist_sauber(&Projektliste::slug(&eingabe), &eingabe);
+                let wert = match runde % 4 {
+                    0 => wert(&mut dice, 0),
+                    1 => JsonWert::Komma(1.0 + (dice.bis(1_000_000_000) as f64) / 100_000.0),
+                    2 => JsonWert::Text(format!("{}{}.{}{}", [" ", "", "\t", "+", "-"][dice.bis(5) as usize], dice.bis(20_000), dice.bis(1000), ["", "_5", "e0", "e-1", " "][dice.bis(5) as usize])),
+                    _ => JsonWert::Text(eingabe.clone()),
+                };
+                let Some(betrag) = Projektliste::betrag(&wert) else {
+                    if let JsonWert::Komma(zahl) = wert {
+                        assert!(!(1.005..=9_999.995).contains(&zahl), "{zahl} liegt im Bereich");
+                    }
+                    continue;
+                };
+                gefunden += 1;
+                assert!(betrag.is_finite() && (1.0..=10_000.0).contains(&betrag), "{betrag}");
+                assert_eq!(Projektliste::runden(betrag), betrag, "zwei Nachkommastellen");
+                assert_eq!(format!("{betrag:.2}").parse::<f64>().ok(), Some(betrag));
+                if let JsonWert::Komma(zahl) = wert {
+                    assert!((betrag - zahl).abs() <= 0.005 + 1e-9, "{zahl} → {betrag}");
+                }
+                let mut liste = Projektliste { datei: std::path::PathBuf::new(), daten: JsonWert::Tafel(Projektliste::start()) };
+                liste.daten.setzen("projekte", JsonWert::Tafel(vec![(Projektliste::kennung(&eingabe), JsonWert::Tafel(vec![("budget".into(), JsonWert::Komma(betrag))]))]));
+                assert!(liste.frei(None) >= 0.0 && liste.reserviert(None) == betrag);
+                assert!(liste.passt(None, liste.frei(None)).is_none());
+            }
+            assert!(gefunden > 0, "kein gültiger Betrag erzeugt");
         }
     }
 }
