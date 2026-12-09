@@ -267,8 +267,9 @@ class Modelltafel(Foundation):
     AUFGABEN = {"sichten": "haiku", "regelhelfer": "haiku", "chronik": "haiku", "meldung": "haiku",
                 "gespraech": "sonnet", "einschaetzung": "sonnet", "moment": "sonnet", "roadmap": "sonnet",
                 "regeln": "sonnet", "reparatur": "sonnet", "reparatur_schwer": "opus", "planen": "opus",
-                "bauen": "sonnet", "bauen_schwer": "opus", "nacharbeit": "opus"}
-    HILFE_AB = 2
+                "nacharbeit": "opus"}
+    LEITER = ("haiku", "sonnet", "opus", "fable")
+    START = {"klein": 0, "mittel": 1, "groß": 1}
     rules = (("Jede Aufgabe hat ein festes Modell", lambda aufgabe: aufgabe in Modelltafel.AUFGABEN),)
 
     @classmethod
@@ -276,8 +277,8 @@ class Modelltafel(Foundation):
         return cls.AUFGABEN[aufgabe]
 
     @classmethod
-    def bauer(cls, versuche):
-        return cls.AUFGABEN["bauen_schwer" if versuche >= cls.HILFE_AB else "bauen"]
+    def bauer(cls, versuche, aufwand=""):
+        return cls.LEITER[min(cls.START.get(aufwand, 1) + versuche, len(cls.LEITER) - 1)]
 
 
 class Sprache(Foundation):
@@ -2052,7 +2053,7 @@ class KiHilfe(Domain):
         self.log(f"vorigen Versuch {vorher_bericht} eingespielt, es geht dort weiter")
         return True
 
-    def bauen(self, projekt, auftrag, teil, versuche=0, grund="", vorher_bericht=""):
+    def bauen(self, projekt, auftrag, teil, versuche=0, grund="", vorher_bericht="", aufwand=""):
         schluessel = self.schluessel(projekt.kennung)
         if not schluessel:
             return None
@@ -2068,7 +2069,7 @@ class KiHilfe(Domain):
         weiter = bool(versuche) and self.fortsetzen(kopie, vorher_bericht)
         if weiter:
             self.notieren(verlauf, "tower", "tut", f"spielt den vorigen Versuch {vorher_bericht} ein und macht dort weiter")
-        modell = Modelltafel.bauer(versuche)
+        modell = Modelltafel.bauer(versuche, aufwand)
         antwort, kosten = self.fragen(modell, self.BAURUNDEN, self.BAUEN.format(
             auftrag=auftrag, teil=teil, anweisungen=self.mitgeben(projekt.kennung),
             vorher=self.NOCHMAL.format(versuche=versuche, grund=grund[-3000:],
@@ -3488,12 +3489,13 @@ class Lauf(Domain):
             auftrag.update(status="baut", grund="")
             self.sichern(projekt.kennung, auftrag)
             self.aktiv = projekt.kennung
-            self.tagebuch.schreiben("auftrag", f"{Modelltafel.bauer(teil.get('versuche', 0)).capitalize()} baut Teil "
+            aufwand = (auftrag.get("einschaetzung") or {}).get("aufwand", "")
+            self.tagebuch.schreiben("auftrag", f"{Modelltafel.bauer(teil.get('versuche', 0), aufwand).capitalize()} baut Teil "
                                                f"{auftrag['aktuell'] + 1} von {len(auftrag['teile'])}"
                                                f" (Versuch {teil.get('versuche', 0) + 1})", projekt.kennung)
             try:
                 ergebnis = self.ki.bauen(projekt, auftrag["text"], teil["text"], teil.get("versuche", 0),
-                                         teil.get("grund", ""), teil.get("bericht", ""))
+                                         teil.get("grund", ""), teil.get("bericht", ""), aufwand)
             except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
                 self.log(f"Bau gescheitert: {fehler!r}")
                 ergebnis = {"status": "fertig", "name": "", "patch": False, "gruen": False, "grund": str(fehler)}
