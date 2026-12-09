@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.30 (2026-12-09)
+
+- Behoben: Beispieldaten für die Lage (Statusdatei, Projektregeln und Berichte) fehlten im Repository, weil `.gitignore` sie ausschloss. Sie werden jetzt mitgeführt.
+- Die Statusausgabe liefert die Lage mit Köpfen; ohne Lage bleibt die bisherige 404-Antwort.
+
 ## 0.1.29 (2026-12-09)
 
 - Neu: Die Rust-Version des Servers beantwortet `GET /api/status` mit der Lage. Aufbau und Zahlenformate entsprechen der Python-Version.

@@ -7,6 +7,9 @@ berichte/
 archiv/
 tasks/
 target/
+!tests/beispiele/lage/wurzel/**/target/
+!tests/beispiele/lage/wurzel/**/CLAUDE.md
+!tests/beispiele/lage/wurzel/**/berichte/
 pruefstand/
 pruefstand/laufstatus.json
 pruefstand/sperre
