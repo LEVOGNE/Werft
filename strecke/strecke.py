@@ -1696,10 +1696,33 @@ class KiHilfe(Domain):
                "Grep": "sucht", "Glob": "sucht Dateien", "TodoWrite": "plant"}
 
     def mitlesen(self, prozess, ergebnis, verlauf, modell):
+        roh = None
+        if verlauf:
+            try:
+                roh = verlauf.with_name("strom.jsonl").open("a", buffering=1)
+            except OSError as fehler:
+                self.log(f"Rohprotokoll nicht anlegbar: {fehler}")
+        try:
+            self.mitschreiben(prozess, ergebnis, verlauf, modell, roh)
+        finally:
+            if roh:
+                roh.close()
+
+    def mitschreiben(self, prozess, ergebnis, verlauf, modell, roh):
         for zeile in prozess.stdout:
             try:
                 ereignis = json.loads(zeile)
             except ValueError:
+                ereignis = None
+            if roh:
+                try:
+                    roh.write(json.dumps({"zeit": time.time(), "modell": modell,
+                                          "ereignis": ereignis if ereignis is not None else {"roh": zeile.rstrip("\n")}},
+                                         ensure_ascii=False) + "\n")
+                except OSError as fehler:
+                    self.log(f"Rohprotokoll unterbrochen: {fehler}")
+                    roh = None
+            if ereignis is None:
                 continue
             if not isinstance(ereignis, dict):
                 continue
