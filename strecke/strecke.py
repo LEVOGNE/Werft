@@ -3864,6 +3864,10 @@ class Freigabe(Domain):
             self.melder.senden(f"Tower: Problem bei {projekt or 'der Freigabe'}", text, "high", "warning")
             if projekt and Stand().projekt(projekt):
                 Stand().setzen(projekt, dict(Stand().projekt(projekt), meldung=str(fehler)[:600]))
+            if (brief or {}).get("art") in ("neu", "nacharbeit") and brief.get("auftrag") and Projekt.bekannt(projekt):
+                self.zurueckmelden(Projekt(projekt), {"auftrag": brief["auftrag"], "version": ""}, False,
+                                   f"Der Vorschlag ließ sich nicht auf den aktuellen Stand von GitHub anwenden, "
+                                   f"baue auf dem neuen Stand weiter: {str(fehler)[:1200]}")
         finally:
             pfad.unlink(missing_ok=True)
 
