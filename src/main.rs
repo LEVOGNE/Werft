@@ -712,6 +712,10 @@ impl Uhr {
     const REGEL_SEIT: i64 = 1981;
     const EU_REGEL_SEIT: i64 = 1996;
 
+    fn jetzt() -> f64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |zeit| zeit.as_secs_f64())
+    }
+
     fn text(sekunden: f64) -> String {
         if sekunden == 0.0 || !sekunden.is_finite() {
             return Self::LEER.into();
@@ -1549,7 +1553,168 @@ impl Database {
     }
 }
 
-parts!(Storage = 2: Database);
+#[cfg_attr(not(test), expect(dead_code))]
+struct Zustand {
+    datei: PathBuf,
+    daten: Vec<(String, JsonWert)>,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Zustand {
+    fn laden() -> Self {
+        Self::oeffnen(Ort::fest(Ort::ZUSTAND))
+    }
+
+    fn oeffnen(datei: &Path) -> Self {
+        let daten = match fs::read(datei) {
+            Ok(roh) => match JsonLeser::lesen(&roh) {
+                Ok(JsonWert::Tafel(paare)) => paare,
+                Ok(_) => {
+                    Self::log("keine_tafel", &[("datei", &datei.to_string_lossy())]);
+                    Vec::new()
+                }
+                Err(fehler) => {
+                    Self::log("unlesbar", &[("datei", &datei.to_string_lossy()), ("grund", &fehler)]);
+                    Vec::new()
+                }
+            },
+            Err(fehler) if fehler.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(fehler) => {
+                Self::log("unlesbar", &[("datei", &datei.to_string_lossy()), ("grund", &fehler.to_string())]);
+                Vec::new()
+            }
+        };
+        Self { datei: datei.to_path_buf(), daten }
+    }
+
+    fn projekt(&self, kennung: &str) -> Vec<(String, JsonWert)> {
+        match self.daten.iter().find(|(name, _)| name == kennung) {
+            Some((_, JsonWert::Tafel(paare))) => paare.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn setzen(&mut self, kennung: &str, eintrag: JsonWert) -> io::Result<()> {
+        match self.daten.iter_mut().find(|(name, _)| name == kennung) {
+            Some(paar) => paar.1 = eintrag,
+            None => self.daten.push((kennung.to_owned(), eintrag)),
+        }
+        self.sichern()
+    }
+
+    fn streichen(&mut self, kennung: &str) -> io::Result<()> {
+        let Some(stelle) = self.daten.iter().position(|(name, _)| name == kennung) else {
+            return Ok(());
+        };
+        self.daten.remove(stelle);
+        self.sichern()
+    }
+
+    fn sichern(&mut self) -> io::Result<()> {
+        let wert = JsonWert::Tafel(std::mem::take(&mut self.daten));
+        let ergebnis = JsonSchreiber::DATEI.ablegen(&self.datei, &wert);
+        if let JsonWert::Tafel(paare) = wert {
+            self.daten = paare;
+        }
+        ergebnis
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+struct Tagebuch {
+    ziel: Option<PathBuf>,
+    quellen: Vec<PathBuf>,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Tagebuch {
+    const LESEN: usize = 400;
+    const KUERZE: usize = 4_000;
+
+    fn fuer(ort: &Ort) -> Self {
+        Self { ziel: ort.tagebuch().map(Path::to_path_buf), quellen: Ort::TAGEBUECHER.iter().map(|(_, datei)| PathBuf::from(datei)).collect() }
+    }
+
+    fn schreiben(&self, art: &str, text: &str, projekt: &str) -> io::Result<()> {
+        self.eintragen(Uhr::jetzt(), art, text, projekt)
+    }
+
+    fn eintragen(&self, zeit: f64, art: &str, text: &str, projekt: &str) -> io::Result<()> {
+        let Some(ziel) = &self.ziel else {
+            Self::log("ohne_tagebuch", &[("art", art), ("text", text)]);
+            return Ok(());
+        };
+        JsonSchreiber::anhaengen(ziel, &Self::zeile(zeit, art, text, projekt))
+    }
+
+    fn zeile(zeit: f64, art: &str, text: &str, projekt: &str) -> JsonWert {
+        let paare =
+            [("zeit", JsonWert::Komma(zeit)), ("art", JsonWert::Text(art.to_owned())), ("projekt", JsonWert::Text(projekt.to_owned())), ("text", JsonWert::Text(Self::kuerzen(text).to_owned()))];
+        JsonWert::Tafel(paare.into_iter().map(|(name, wert)| (name.to_owned(), wert)).collect())
+    }
+
+    fn kuerzen(text: &str) -> &str {
+        text.char_indices().nth(Self::KUERZE).map_or(text, |(stelle, _)| &text[..stelle])
+    }
+
+    fn lesen(&self, anzahl: usize, arten: Option<&[&str]>) -> Vec<JsonWert> {
+        let mut eintraege = Vec::new();
+        for datei in &self.quellen {
+            let Ok(roh) = fs::read(datei) else { continue };
+            let text = String::from_utf8_lossy(&roh);
+            let zeilen = Self::zeilen(&text);
+            for zeile in &zeilen[zeilen.len().saturating_sub(Self::LESEN)..] {
+                let Ok(eintrag @ JsonWert::Tafel(_)) = JsonLeser::lesen(zeile.as_bytes()) else { continue };
+                if arten.is_none_or(|arten| matches!(Self::feld(&eintrag, "art"), Some(JsonWert::Text(art)) if arten.contains(&art.as_str()))) {
+                    eintraege.push(eintrag);
+                }
+            }
+        }
+        eintraege.sort_by(|links, rechts| Self::zeit(links).total_cmp(&Self::zeit(rechts)));
+        if anzahl > 0 {
+            eintraege.drain(..eintraege.len().saturating_sub(anzahl));
+        }
+        eintraege
+    }
+
+    fn zeilen(text: &str) -> Vec<&str> {
+        let mut zeilen = Vec::new();
+        let mut anfang = 0;
+        let mut zeichen = text.char_indices().peekable();
+        while let Some((stelle, wert)) = zeichen.next() {
+            if !matches!(wert, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+                continue;
+            }
+            zeilen.push(&text[anfang..stelle]);
+            anfang = stelle + wert.len_utf8();
+            if wert == '\r' && zeichen.next_if(|&(_, folgt)| folgt == '\n').is_some() {
+                anfang += 1;
+            }
+        }
+        if anfang < text.len() {
+            zeilen.push(&text[anfang..]);
+        }
+        zeilen
+    }
+
+    fn feld<'a>(eintrag: &'a JsonWert, name: &str) -> Option<&'a JsonWert> {
+        match eintrag {
+            JsonWert::Tafel(paare) => paare.iter().find(|(vorhanden, _)| vorhanden == name).map(|(_, wert)| wert),
+            _ => None,
+        }
+    }
+
+    fn zeit(eintrag: &JsonWert) -> f64 {
+        match Self::feld(eintrag, "zeit") {
+            Some(JsonWert::Komma(zeit)) => *zeit,
+            Some(JsonWert::Ganz(ziffern)) => ziffern.parse().unwrap_or(0.0),
+            Some(JsonWert::Wahrheit(wahr)) => f64::from(u8::from(*wahr)),
+            _ => 0.0,
+        }
+    }
+}
+
+parts!(Storage = 2: Database, Zustand, Tagebuch);
 
 #[derive(Clone)]
 struct Account {
@@ -3349,11 +3514,255 @@ mod tests {
 
     const TAGEBUCH: &[u8] = include_bytes!("../tests/beispiele/tagebuch.jsonl");
 
-    mod speicher {
-        use std::{env, fs};
+    fn ordner(name: &str) -> std::path::PathBuf {
+        let ordner = std::env::temp_dir().join(format!("werft-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ordner);
+        std::fs::create_dir_all(&ordner).expect("Ordner");
+        ordner
+    }
 
-        use super::{BEISPIELE, TAGEBUCH};
-        use crate::{JsonLeser, JsonSchreiber};
+    mod speicher {
+        use std::{env, fs, path::Path};
+
+        use super::{BEISPIELE, TAGEBUCH, ordner};
+        use crate::{JsonLeser, JsonSchreiber, JsonWert, Ort, Tagebuch, Uhr, Zustand};
+
+        fn tafel(paare: &[(&str, JsonWert)]) -> JsonWert {
+            JsonWert::Tafel(paare.iter().map(|(name, wert)| ((*name).to_owned(), wert.clone())).collect())
+        }
+
+        fn text(wert: &str) -> JsonWert {
+            JsonWert::Text(wert.to_owned())
+        }
+
+        fn json(wert: Option<&JsonWert>) -> String {
+            wert.map_or_else(String::new, |wert| JsonSchreiber::ZEILE.text(wert))
+        }
+
+        fn inhalt(datei: &Path) -> String {
+            fs::read_to_string(datei).expect("lesen")
+        }
+
+        fn eintraege(ordner: &Path) -> Vec<String> {
+            let mut namen: Vec<String> = fs::read_dir(ordner).expect("Ordner").map(|eintrag| eintrag.expect("Eintrag").file_name().to_string_lossy().into_owned()).collect();
+            namen.sort();
+            namen
+        }
+
+        #[test]
+        fn zustand_setzt_und_streicht_im_python_format() {
+            let ordner = ordner("zustand-setzen");
+            let datei = ordner.join("zustand.json");
+            let mut zustand = Zustand::oeffnen(&datei);
+            assert!(zustand.daten.is_empty());
+            zustand.streichen("fehlt").expect("streichen");
+            assert!(!datei.exists(), "Streichen ohne Eintrag schreibt nichts");
+            zustand.setzen("a", tafel(&[("status", text("läuft")), ("zahl", JsonWert::Ganz("3".into()))])).expect("setzen");
+            assert_eq!(inhalt(&datei), "{\n \"a\": {\n  \"status\": \"läuft\",\n  \"zahl\": 3\n }\n}");
+            zustand.setzen("b", JsonWert::Liste(vec![JsonWert::Komma(1.5), JsonWert::Nichts])).expect("setzen");
+            zustand.setzen("a", tafel(&[("status", text("fertig"))])).expect("setzen");
+            assert_eq!(inhalt(&datei), "{\n \"a\": {\n  \"status\": \"fertig\"\n },\n \"b\": [\n  1.5,\n  null\n ]\n}");
+            assert_eq!(eintraege(&ordner), ["zustand.json"], "keine Zwischendatei bleibt liegen");
+            assert_eq!(JsonSchreiber::ZEILE.text(&JsonWert::Tafel(zustand.projekt("a"))), "{\"status\": \"fertig\"}");
+            assert!(zustand.projekt("b").is_empty(), "kein Projekt ohne Tafel");
+            assert!(zustand.projekt("fehlt").is_empty());
+            let mut kopie = zustand.projekt("a");
+            kopie.clear();
+            assert_eq!(zustand.projekt("a").len(), 1, "projekt liefert eine Kopie");
+            zustand.streichen("a").expect("streichen");
+            assert_eq!(inhalt(&datei), "{\n \"b\": [\n  1.5,\n  null\n ]\n}");
+            assert_eq!(JsonSchreiber::DATEI.text(&JsonWert::Tafel(Zustand::oeffnen(&datei).daten)), inhalt(&datei));
+            zustand.streichen("b").expect("streichen");
+            assert_eq!(inhalt(&datei), "{}");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn zustand_beginnt_bei_kaputter_datei_leer_und_meldet_schreibfehler() {
+            let ordner = ordner("zustand-kaputt");
+            let datei = ordner.join("zustand.json");
+            for roh in [&b""[..], b"{", b"[1, 2]", b"5", b"\xff\xfe{}", b"\xef\xbb\xbf{}", b"{\"a\": 1} x"] {
+                fs::write(&datei, roh).expect("schreiben");
+                assert!(Zustand::oeffnen(&datei).daten.is_empty(), "{}", String::from_utf8_lossy(roh));
+            }
+            fs::write(&datei, "{\"a\": {\"x\": 1}, \"a\": {\"y\": 2}}").expect("schreiben");
+            assert_eq!(JsonSchreiber::ZEILE.text(&JsonWert::Tafel(Zustand::oeffnen(&datei).projekt("a"))), "{\"y\": 2}", "doppelter Schlüssel: letzter Wert wie Python");
+            let mut verzeichnis = Zustand::oeffnen(&ordner);
+            assert!(verzeichnis.daten.is_empty());
+            assert!(verzeichnis.setzen("a", JsonWert::Nichts).is_err());
+            assert_eq!(verzeichnis.daten.len(), 1, "der Zustand im Speicher bleibt wie in Python gesetzt");
+            let mut ohne_ordner = Zustand::oeffnen(&ordner.join("fehlt").join("zustand.json"));
+            assert!(ohne_ordner.setzen("a", JsonWert::Nichts).is_err());
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn zustand_rundreise_der_beispieldatei_byte_fuer_byte() {
+            let ordner = ordner("zustand-beispiel");
+            let datei = ordner.join("zustand.json");
+            let roh = BEISPIELE[0].1;
+            fs::write(&datei, roh).expect("schreiben");
+            let mut zustand = Zustand::oeffnen(&datei);
+            let namen: Vec<&str> = zustand.daten.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(namen, ["beispiel", "zweites-projekt"]);
+            assert_eq!(zustand.projekt("beispiel").first().map(|(name, _)| name.as_str()), Some("laeuft_seit"));
+            for kennung in ["beispiel", "zweites-projekt"] {
+                let wert = JsonWert::Tafel(zustand.projekt(kennung));
+                zustand.setzen(kennung, wert).expect("setzen");
+                assert_eq!(fs::read(&datei).expect("lesen"), roh, "{kennung}");
+            }
+            let zweites = JsonWert::Tafel(zustand.projekt("zweites-projekt"));
+            zustand.streichen("zweites-projekt").expect("streichen");
+            assert_ne!(fs::read(&datei).expect("lesen"), roh);
+            zustand.setzen("zweites-projekt", zweites).expect("setzen");
+            assert_eq!(fs::read(&datei).expect("lesen"), roh);
+            assert_eq!(eintraege(&ordner), ["zustand.json"]);
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn zustand_liest_ohne_datei_leer() {
+            assert_eq!(Zustand::laden().datei, Path::new("/srv/pruef/strecke/zustand.json"));
+            let ordner = ordner("zustand-fehlt");
+            assert!(Zustand::oeffnen(&ordner.join("zustand.json")).daten.is_empty());
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn tagebuch_findet_seine_datei_nach_heim() {
+            let code = std::path::PathBuf::from("/opt/strecke");
+            for (heim, datei) in [("/srv/pruef", "/srv/pruef/strecke/tagebuch.jsonl"), ("/srv/seite", "/srv/seite/tagebuch.jsonl"), ("/srv/freigabe", "/srv/auftrag/tagebuch.jsonl")] {
+                let ort = Ort::aus(Some(heim.into()), None, code.clone()).expect("Ort");
+                assert_eq!(Tagebuch::fuer(&ort).ziel.as_deref(), Some(Path::new(datei)), "{heim}");
+            }
+            let fremd = Tagebuch::fuer(&Ort::aus(Some("/home/jemand".into()), None, code).expect("Ort"));
+            assert_eq!(fremd.ziel, None);
+            let quellen: Vec<&str> = fremd.quellen.iter().filter_map(|quelle| quelle.to_str()).collect();
+            assert_eq!(quellen, ["/srv/pruef/strecke/tagebuch.jsonl", "/srv/seite/tagebuch.jsonl", "/srv/auftrag/tagebuch.jsonl"]);
+        }
+
+        #[test]
+        fn tagebuch_schreibt_zeilen_wie_python() {
+            let ordner = ordner("tagebuch-schreiben");
+            let datei = ordner.join("tagebuch.jsonl");
+            let tagebuch = Tagebuch { ziel: Some(datei.clone()), quellen: vec![datei.clone()] };
+            tagebuch.eintragen(1_765_262_165.418_3, "auftrag", "Teil 1 veröffentlicht als 0.1.3", "beispiel").expect("eintragen");
+            let erste = TAGEBUCH.split_inclusive(|&byte| byte == b'\n').next().expect("Zeile");
+            assert_eq!(fs::read(&datei).expect("lesen"), erste);
+            let vorher = Uhr::jetzt();
+            tagebuch.schreiben("ki", "jetzt", "").expect("schreiben");
+            let nachher = Uhr::jetzt();
+            let gelesen = tagebuch.lesen(1, None);
+            let zeit = Tagebuch::zeit(&gelesen[0]);
+            assert!(vorher <= zeit && zeit <= nachher && vorher > 1.7e9, "{vorher} {zeit} {nachher}");
+            assert_eq!(json(Tagebuch::feld(&gelesen[0], "projekt")), "\"\"");
+            let ohne = Tagebuch { ziel: None, quellen: Vec::new() };
+            ohne.schreiben("ki", "nirgends", "").expect("ohne Tagebuch kein Fehler");
+            let kaputt = Tagebuch { ziel: Some(ordner.join("fehlt").join("tagebuch.jsonl")), quellen: Vec::new() };
+            assert!(kaputt.schreiben("ki", "x", "").is_err());
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn tagebuch_kuerzt_auf_4000_zeichen_utf8_sicher() {
+            assert_eq!(Tagebuch::kuerzen(""), "");
+            let genau = "ö".repeat(4_000);
+            assert_eq!(Tagebuch::kuerzen(&genau), genau);
+            let lang = format!("{}🚢ä{}", "a".repeat(3_999), "ß".repeat(10));
+            let kurz = Tagebuch::kuerzen(&lang);
+            assert_eq!(kurz.chars().count(), 4_000);
+            assert!(kurz.ends_with("a🚢"));
+            assert_eq!(kurz.len(), 3_999 + 4);
+            let zeichen = "🚢".repeat(4_001);
+            assert_eq!(Tagebuch::kuerzen(&zeichen).len(), 4 * 4_000);
+            let wert = Tagebuch::zeile(1.0, "ki", &lang, "p");
+            assert_eq!(json(Tagebuch::feld(&wert, "text")), JsonSchreiber::ZEILE.text(&text(kurz)));
+        }
+
+        #[test]
+        fn tagebuch_liest_wie_python() {
+            let ordner = ordner("tagebuch-lesen");
+            let [erste, zweite, fehlt] = ["eins.jsonl", "zwei.jsonl", "fehlt.jsonl"].map(|name| ordner.join(name));
+            let zeile = |zeit: &str, art: &str, text: &str| format!("{{\"zeit\": {zeit}, \"art\": \"{art}\", \"projekt\": \"\", \"text\": \"{text}\"}}");
+            let mut eins = vec![
+                zeile("5", "ki", "e5"),
+                "kaputt".into(),
+                String::new(),
+                "[1, 2]".into(),
+                "7".into(),
+                zeile("1.5", "lauf", "e1"),
+                "{\"art\": \"ki\", \"text\": \"ohne zeit\"}".into(),
+                zeile("\"spaet\"", "ki", "zeit als text"),
+            ];
+            eins.push(zeile("3", "ki", "e3"));
+            let mut roh = eins.join("\r\n").into_bytes();
+            roh.extend_from_slice(b"\n\xff\xfe\n");
+            roh.extend_from_slice(zeile("4", "du", "ung\u{fc}ltig").as_bytes());
+            fs::write(&erste, roh).expect("schreiben");
+            fs::write(&zweite, format!("{}\n{}\n", zeile("2", "ki", "z2"), zeile("5", "ki", "z5"))).expect("schreiben");
+            fs::create_dir_all(ordner.join("verzeichnis.jsonl")).expect("Ordner");
+            let tagebuch = Tagebuch { ziel: None, quellen: vec![erste.clone(), fehlt, ordner.join("verzeichnis.jsonl"), zweite.clone()] };
+            let texte = |eintraege: Vec<JsonWert>| {
+                eintraege
+                    .iter()
+                    .map(|eintrag| Tagebuch::feld(eintrag, "text").and_then(|text| if let JsonWert::Text(text) = text { Some(text.clone()) } else { None }).unwrap_or_default())
+                    .collect::<Vec<String>>()
+            };
+            assert_eq!(texte(tagebuch.lesen(100, None)), ["ohne zeit", "zeit als text", "e1", "z2", "e3", "ungültig", "e5", "z5"]);
+            assert_eq!(texte(tagebuch.lesen(3, None)), ["ungültig", "e5", "z5"]);
+            assert_eq!(texte(tagebuch.lesen(0, None)).len(), 8, "anzahl 0 liefert wie Pythons [-0:] alles");
+            assert_eq!(texte(tagebuch.lesen(100, Some(&["lauf", "du"]))), ["e1", "ungültig"]);
+            assert!(tagebuch.lesen(100, Some(&[])).is_empty());
+            let viele: String = (0..450).map(|nummer| format!("{}\n", zeile(&nummer.to_string(), "ki", &nummer.to_string()))).collect();
+            fs::write(&zweite, viele).expect("schreiben");
+            let nur_zwei = Tagebuch { ziel: None, quellen: vec![zweite] };
+            let gelesen = texte(nur_zwei.lesen(1_000, None));
+            assert_eq!(gelesen.len(), 400);
+            assert_eq!(gelesen.first().map(String::as_str), Some("50"));
+            assert_eq!(gelesen.last().map(String::as_str), Some("449"));
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn tagebuch_trennt_zeilen_wie_pythons_splitlines() {
+            assert_eq!(Tagebuch::zeilen("a\r\nb\rc\u{2028}d\u{85}e\n\nf\u{b}g\u{c}h\u{1c}i\u{1d}j\u{1e}k\u{2029}l\n"), ["a", "b", "c", "d", "e", "", "f", "g", "h", "i", "j", "k", "l"]);
+            assert_eq!(Tagebuch::zeilen(""), Vec::<&str>::new());
+            assert_eq!(Tagebuch::zeilen("\n"), [""]);
+            assert_eq!(Tagebuch::zeilen("a\r"), ["a"]);
+            assert_eq!(Tagebuch::zeilen("a\r\r\nb"), ["a", "", "b"]);
+            assert_eq!(Tagebuch::zeilen("ohne Ende"), ["ohne Ende"]);
+            let ordner = ordner("tagebuch-trenner");
+            let datei = ordner.join("tagebuch.jsonl");
+            let tagebuch = Tagebuch { ziel: Some(datei.clone()), quellen: vec![datei] };
+            tagebuch.eintragen(1.0, "ki", "mit\u{2028}Trenner", "").expect("eintragen");
+            tagebuch.eintragen(2.0, "ki", "heil", "").expect("eintragen");
+            let gelesen = tagebuch.lesen(10, None);
+            assert_eq!(gelesen.len(), 1, "Python verliert diese Zeile ebenso");
+            assert_eq!(json(Tagebuch::feld(&gelesen[0], "text")), "\"heil\"");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn tagebuch_rundreise_der_beispieldatei_byte_fuer_byte() {
+            let ordner = ordner("tagebuch-beispiel");
+            let alt = ordner.join("alt.jsonl");
+            let neu = ordner.join("neu.jsonl");
+            fs::write(&alt, TAGEBUCH).expect("schreiben");
+            let gelesen = Tagebuch { ziel: None, quellen: vec![alt] }.lesen(400, None);
+            assert_eq!(gelesen.len(), 3);
+            let schreiber = Tagebuch { ziel: Some(neu.clone()), quellen: Vec::new() };
+            for eintrag in &gelesen {
+                let feld = |name: &str| match Tagebuch::feld(eintrag, name) {
+                    Some(JsonWert::Text(text)) => text.clone(),
+                    anders => panic!("{name}: {anders:?}"),
+                };
+                schreiber.eintragen(Tagebuch::zeit(eintrag), &feld("art"), &feld("text"), &feld("projekt")).expect("eintragen");
+            }
+            assert_eq!(fs::read(&neu).expect("lesen"), TAGEBUCH);
+            let arten = Tagebuch { ziel: None, quellen: vec![neu] }.lesen(400, Some(&["ki", "regeln"]));
+            assert_eq!(arten.iter().map(|eintrag| JsonSchreiber::ZEILE.text(eintrag)).collect::<Vec<_>>(), gelesen[1..].iter().map(|eintrag| JsonSchreiber::ZEILE.text(eintrag)).collect::<Vec<_>>());
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
 
         fn form(name: &str) -> JsonSchreiber {
             match name {
@@ -3413,8 +3822,10 @@ mod tests {
     }
 
     mod leser {
+        use std::{fs, io::Write as _};
+
         use super::{BEISPIELE, TAGEBUCH};
-        use crate::{Dice, Einstellungen, JsonLeser, JsonSchreiber, JsonWert, Netz, Part};
+        use crate::{Dice, Einstellungen, JsonLeser, JsonSchreiber, JsonWert, Netz, Part, Tagebuch};
 
         const FORMEN: [JsonSchreiber; 3] = [JsonSchreiber::DATEI, JsonSchreiber::ZEILE, JsonSchreiber::KASSE];
         const BAUSTEINE: &[&[u8]] = &[
@@ -3696,6 +4107,77 @@ mod tests {
             }
             std::fs::remove_file(&ziel).expect("aufräumen");
             assert!(angenommen > 0 && zurueck > 0, "{angenommen} angenommen, {zurueck} zurückgefallen");
+        }
+
+        fn tagebuchtext(dice: &mut Dice) -> String {
+            let vorrat = ['a', ' ', '"', '\\', '/', '\t', '\0', '\u{1f}', '\u{7f}', 'ä', '\u{feff}', '🚢', '}', '{'];
+            let laenge = if dice.bis(8) == 0 { 3_990 + dice.bis(20) } else { dice.bis(12) };
+            (0..laenge)
+                .map(|_| match dice.bis(4) {
+                    0 => char::from_u32(dice.bis(0x11_0000) as u32).filter(|zeichen| !matches!(zeichen, '\u{85}' | '\u{2028}' | '\u{2029}')).unwrap_or('?'),
+                    _ => vorrat[dice.bis(vorrat.len() as u64) as usize],
+                })
+                .collect()
+        }
+
+        #[test]
+        fn zufaellige_tagebuecher_lesen_sich_wie_python() {
+            const ARTEN: [&str; 5] = ["lauf", "ki", "du", "antwort", "neu"];
+            let mut dice = Dice::new(0x5EED_0107);
+            let ordner = super::ordner("tagebuch-zufall");
+            let mut gekuerzt = 0_u64;
+            for runde in 0..Dice::rounds(24) {
+                let quellen: Vec<std::path::PathBuf> = (0..=dice.bis(3)).map(|nummer| ordner.join(format!("{runde}-{nummer}.jsonl"))).collect();
+                let mut modell: Vec<(f64, String, String)> = Vec::new();
+                for quelle in &quellen {
+                    if dice.bis(6) == 0 {
+                        continue;
+                    }
+                    let tagebuch = Tagebuch { ziel: Some(quelle.clone()), quellen: Vec::new() };
+                    let zeilen = if dice.bis(3) == 0 { 380 + dice.bis(60) } else { dice.bis(30) };
+                    let mut erwartet: Vec<Option<(f64, String, String)>> = Vec::new();
+                    for _ in 0..zeilen {
+                        let zeit = dice.bis(400) as f64 / 8.0;
+                        let art = ARTEN[dice.bis(ARTEN.len() as u64) as usize];
+                        let (text, projekt) = (tagebuchtext(&mut dice), tagebuchtext(&mut dice));
+                        let kurz: String = text.chars().take(4_000).collect();
+                        gekuerzt += u64::from(kurz.len() < text.len());
+                        let soll = format!(
+                            "{{\"zeit\": {}, \"art\": \"{art}\", \"projekt\": {}, \"text\": {}}}",
+                            JsonSchreiber::ZEILE.text(&JsonWert::Komma(zeit)),
+                            JsonSchreiber::ZEILE.text(&JsonWert::Text(projekt.clone())),
+                            JsonSchreiber::ZEILE.text(&JsonWert::Text(kurz))
+                        );
+                        let roh: Option<Vec<u8>> = match dice.bis(8) {
+                            0 => Some(soll.as_bytes()[..soll.char_indices().nth(dice.bis(soll.chars().count() as u64) as usize).map_or(0, |(stelle, _)| stelle)].to_vec()),
+                            1 => Some([&b"\xff"[..], b"\xc3", b"", b"[1, 2]", b"7", b"null", b"\"text\"", b"{\"art\": \"ki\""][dice.bis(8) as usize].to_vec()),
+                            _ => None,
+                        };
+                        match roh {
+                            Some(mut roh) => {
+                                roh.push(b'\n');
+                                fs::OpenOptions::new().create(true).append(true).open(quelle).and_then(|mut datei| datei.write_all(&roh)).expect("anhängen");
+                                erwartet.push(None);
+                            }
+                            None => {
+                                tagebuch.eintragen(zeit, art, &text, &projekt).expect("eintragen");
+                                erwartet.push(Some((zeit, art.to_owned(), soll)));
+                            }
+                        }
+                    }
+                    modell.extend(erwartet.into_iter().skip(zeilen.saturating_sub(400) as usize).flatten());
+                }
+                let arten: Option<Vec<&str>> = (dice.bis(2) == 0).then(|| ARTEN.iter().copied().filter(|_| dice.bis(2) == 0).collect());
+                modell.retain(|(_, art, _)| arten.as_ref().is_none_or(|arten| arten.contains(&art.as_str())));
+                modell.sort_by(|links, rechts| links.0.total_cmp(&rechts.0));
+                let anzahl = dice.bis(80) as usize;
+                let soll: Vec<String> = modell.iter().skip(if anzahl == 0 { 0 } else { modell.len().saturating_sub(anzahl) }).map(|(_, _, zeile)| zeile.clone()).collect();
+                let gelesen = Tagebuch { ziel: None, quellen }.lesen(anzahl, arten.as_deref());
+                let ist: Vec<String> = gelesen.iter().map(|eintrag| JsonSchreiber::ZEILE.text(eintrag)).collect();
+                assert_eq!(ist, soll, "Runde {runde}");
+            }
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+            assert!(gekuerzt > 0, "kein Text war lang genug zum Kürzen");
         }
 
         #[test]

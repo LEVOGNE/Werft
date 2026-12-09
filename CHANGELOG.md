@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6 (2026-12-09)
+
+- Neu in Rust: Der Zustand merkt sich Projekte (lesen, setzen, streichen) in `zustand.json`. Ist die Datei kaputt oder fehlt sie, startet er leer.
+- Neu in Rust: Das Tagebuch schreibt Einträge mit Zeit, Art, Projekt und Text. Lange Texte werden auf 4000 Zeichen gekürzt, ohne Zeichen zu zerschneiden.
+- Kaputte oder fehlende Zeilen im Tagebuch werden beim Lesen übersprungen. Die Ausgabe ist nach Zeit sortiert und lässt sich nach Art filtern.
+
 ## 0.1.5 (2026-12-09)
 
 - Neu: Die Einstellungen werden aus `/etc/werft/einstellungen.json` gelesen. Fehlende Schlüssel werden mit Standardwerten ergänzt, und bei doppelten Schlüsseln gilt der letzte Wert.
@@ -39,6 +45,9 @@
 - Umbau nach Rust, Teil 4 (Einstellungen): `Einstellungen` im Fundament liest `/etc/werft/einstellungen.json` (Pfad für Tests einstellbar), mischt wie Python über dieselben Standardwerte (Reihenfolge der Schlüssel wie `{**STANDARD, **gelesen}`) und prüft zwei `RULES`: Die Adresse ist eine IP-Adresse, die Netze sind eine nicht leere Liste gültiger Netze. Bei Verstoß, Lesefehler, kaputtem UTF-8 oder JSON, BOM oder Nicht-Tafel gilt vollständig der Standard; das zentrale Protokoll meldet den Grund. `im_netz` und die neue Klasse `Netz` rechnen IPv4 und IPv6 mit CIDR selbst, ohne neues Paket, genau wie Pythons `ipaddress` (Netzmaske und Hostmaske als Präfix, `strict=False`, Bereichs-ID `%…`, IPv4-Schwanz, `::`, keine führenden Nullen, IPv4 nie in IPv6). Abgleich mit 400 000 Zufallseingaben gegen Python 3.14 ohne Abweichung.
 - Neuer Unterbefehl `werft einstellungen [Datei]`: gibt die gelesenen Einstellungen als JSON im Dateiformat der Werft aus.
 - Tests: feste Tabelle mit Python-Werten für Adressen und Netze, Netzgrenzen (erste und letzte Adresse, Nachbarn), Mischen und vollständiges Zurückfallen, Befehl gegen die Beispieldatei Byte für Byte; Eigenschaftstests über `Dice` mit erzeugten Adressen und Netzen sowie zufälligen und verstümmelten Einstellungsdateien.
+- Umbau nach Rust, Teil 5 (Zustand und Tagebuch): erste Speicher-Typen unter `Storage`. `Zustand` liest `/srv/pruef/strecke/zustand.json` (Pfad für Tests einstellbar), kaputte, fehlende oder Nicht-Tafel-Dateien ergeben einen leeren Zustand; `projekt` liefert eine Kopie, `setzen` ersetzt an alter Stelle oder hängt an, `streichen` schreibt nur, wenn es etwas gab. Geschrieben wird atomar über `JsonSchreiber::DATEI.ablegen` (`indent=1`, `ensure_ascii=False`). `Tagebuch` schreibt JSONL-Zeilen `zeit`, `art`, `projekt`, `text` (Text UTF-8-sicher auf 4000 Zeichen gekürzt) in die Datei des Heims nach `Ort.TAGEBUECHER`, ohne zugeordnete Datei nur ins Protokoll. `lesen` nimmt je Tagebuch die letzten 400 Zeilen (Zeilen getrennt wie Pythons `splitlines`, kaputtes UTF-8 ersetzt), überspringt fehlende Dateien und kaputte Zeilen, filtert nach `art`, sortiert stabil nach `zeit` und liefert die letzten `anzahl` (0 liefert wie Pythons `[-0:]` alles). Neu `Uhr::jetzt` (wie `time.time()`).
+- Bewusste Abweichung von Python, wo Python abstürzen würde: Tagebuchzeilen, die kein JSON-Objekt sind, werden übersprungen, und ein `zeit`, das keine Zahl ist, zählt beim Sortieren als 0.
+- Tests: Unit-Tests in temporären Ordnern (Python-Format, keine liegende Zwischendatei, kaputte Dateien, Schreibfehler, Kürzen an Mehrbyte-Grenzen, `splitlines`-Trenner, 400-Zeilen-Grenze, Filter, Sortierung), Rundreisen gegen `tests/beispiele/zustand.json` und `tagebuch.jsonl` Byte für Byte, Eigenschaftstest über `Dice` mit zufälligen Tagebüchern aus gültigen, abgeschnittenen und kaputten Zeilen gegen ein Modell der Python-Logik.
 
 ## 0.1.1 (2026-12-09)
 
