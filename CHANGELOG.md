@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.10 (2026-12-09)
+
+- Das Protokoll schreibt jetzt über journald, ohne journald nach stderr. Meldungen von `werft einstellungen` und `werft briefe` erscheinen dort statt in der Konsole.
+- Schlüssel, Tokens und Passwörter werden im Protokoll automatisch als `***` geschwärzt.
+- Befehle und Git-Abrufe haben eine Zeitgrenze (Standard 600 Sekunden) und melden Fehler mit den letzten Ausgabezeilen. Das Git-Token wird nur über die Umgebung übergeben, nie in Argumenten oder im Protokoll.
+- Umlaute und Leerzeichen bleiben im Protokoll erhalten. Prozesse ohne Eingabe erhalten keine Standardeingabe mehr und können deshalb nicht hängen bleiben.
+
 ## 0.1.9 (2026-12-09)
 
 - Die Kasse ist jetzt auch in Rust umgesetzt und nutzt dieselben Dateien wie die Python-Fassung.
