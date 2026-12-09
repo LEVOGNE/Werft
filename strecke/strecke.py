@@ -2020,11 +2020,11 @@ class KiHilfe(Domain):
                 f"Versuch {Uhr().text(bis)}.")
 
     @staticmethod
-    def hindernis(projekt, kasse):
+    def hindernis(projekt, kasse, reparatur=True):
         if not projekt.regeln_sichern():
             return (f"Für {projekt.titel} gibt es kein Regelwerk (CLAUDE.md auf dem Tower). Ohne Regeln arbeitet die "
                     f"KI nicht. Lege es in der Karte Regeln an, danach geht es von selbst weiter.")
-        return KiHilfe.anthropic_gesperrt() or kasse.sperre()
+        return KiHilfe.anthropic_gesperrt() or kasse.sperre(reparatur)
 
     def helfen(self, projekt, bericht):
         schluessel = self.schluessel(projekt.kennung)
@@ -2066,7 +2066,7 @@ class KiHilfe(Domain):
         if not schluessel:
             return None
         kasse = KiKasse(projekt.kennung)
-        grund = self.hindernis(projekt, kasse)
+        grund = self.hindernis(projekt, kasse, reparatur=False)
         if grund:
             return {"status": "aufgeschoben", "grund": grund}
         antwort, kosten = self.fragen(Modelltafel.fuer("planen"), "30", self.PLANEN.format(
@@ -2133,7 +2133,7 @@ class KiHilfe(Domain):
         if not schluessel:
             return None
         kasse = KiKasse(projekt.kennung)
-        sperre = self.hindernis(projekt, kasse)
+        sperre = self.hindernis(projekt, kasse, reparatur=False)
         if sperre:
             return {"status": "aufgeschoben", "grund": sperre}
         stempel = time.strftime("%Y%m%d-%H%M%S")
@@ -2149,7 +2149,7 @@ class KiHilfe(Domain):
             vorher=self.NOCHMAL.format(versuche=versuche, grund=grund[-3000:],
                                        weiter=self.WEITERMACHEN if weiter else self.NEU_ANFANGEN) if versuche else ""),
             kopie, schluessel, self.WERKZEUGE, verlauf=verlauf)
-        kasse.buchen(kosten, reparatur=True, modell=modell, aufgabe="KiHilfe.bauen", bau=True)
+        kasse.buchen(kosten, modell=modell, aufgabe="KiHilfe.bauen", bau=True)
         stufen = [f"### {modell.capitalize()} baut ({kosten:.2f} $)\n\n{antwort}"]
         treffer = re.search(r"^TITEL:\s*(.+)$", antwort, re.M)
         titel = treffer.group(1).strip() if treffer else teil.strip().splitlines()[0][:80]
