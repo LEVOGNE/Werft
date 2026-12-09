@@ -740,6 +740,35 @@ impl Uhr {
         (jahr, monat, tag, lokal.rem_euclid(Self::TAG))
     }
 
+    fn ortstag(utc: i64) -> i64 {
+        let utc = utc.clamp(Self::ERSTE, Self::LETZTE);
+        (utc + Self::versatz(utc)).div_euclid(Self::TAG)
+    }
+
+    fn tagtext(tage: i64) -> String {
+        let (jahr, monat, tag) = Self::datum(tage);
+        format!("{jahr:04}-{monat:02}-{tag:02}")
+    }
+
+    fn monattext(tage: i64) -> String {
+        let (jahr, monat, _) = Self::datum(tage);
+        format!("{jahr:04}-{monat:02}")
+    }
+
+    fn monatsanfang(tage: i64) -> i64 {
+        let (jahr, monat, _) = Self::datum(tage);
+        Self::tage(jahr, monat, 1)
+    }
+
+    fn naechster_monat(tage: i64) -> i64 {
+        let (jahr, monat, _) = Self::datum(tage);
+        Self::tage(jahr, monat + 1, 1)
+    }
+
+    fn wochentag(tage: i64) -> i64 {
+        (tage + 3).rem_euclid(7)
+    }
+
     fn dauer(sekunden: i64) -> String {
         match sekunden {
             ..120 => format!("{sekunden} s"),
@@ -1961,10 +1990,14 @@ impl Projektliste {
     }
 
     fn runden(zahl: f64) -> f64 {
+        Self::runden_auf(zahl, 2)
+    }
+
+    fn runden_auf(zahl: f64, stellen: usize) -> f64 {
         if !zahl.is_finite() {
             return zahl;
         }
-        format!("{zahl:.2}").parse().unwrap_or(zahl)
+        format!("{zahl:.stellen$}").parse().unwrap_or(zahl)
     }
 
     fn betrag(wert: &JsonWert) -> Option<f64> {
@@ -2185,7 +2218,299 @@ impl Anmeldung {
     }
 }
 
-parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste);
+#[cfg_attr(not(test), expect(dead_code))]
+struct KiKasse {
+    konto: String,
+    datei: PathBuf,
+    zeit: i64,
+    daten: JsonWert,
+    andere: Vec<JsonWert>,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl KiKasse {
+    const REPARATUREN_JE_TAG: u32 = 30;
+    const STELLEN: usize = 4;
+    const WOCHE: i64 = 7;
+    const TAG: &'static str = "tag";
+    const WOCHENTEILUNG: &'static str = "woche";
+
+    fn fuer(ort: &Ort, konto: &str) -> Self {
+        let datei = ort.kasse();
+        let andere: Vec<PathBuf> = Ort::KASSEN.iter().map(|(_, kasse)| Ort::fest(kasse)).filter(|kasse| *kasse != datei).map(Path::to_path_buf).collect();
+        Self::oeffnen(datei, &andere, konto, Uhr::jetzt() as i64)
+    }
+
+    fn oeffnen(datei: &Path, andere: &[PathBuf], konto: &str, zeit: i64) -> Self {
+        let monat = Uhr::monattext(Uhr::ortstag(zeit));
+        Self { konto: konto.to_owned(), datei: datei.to_path_buf(), zeit, daten: Self::laden(datei, &monat), andere: andere.iter().map(|quelle| Self::laden(quelle, &monat)).collect() }
+    }
+
+    fn laden(datei: &Path, monat: &str) -> JsonWert {
+        let daten = JsonWert::Tafel(JsonLeser::datei_tafel::<Self>(datei).unwrap_or_default());
+        let passt = matches!(daten.feld("monat"), Some(JsonWert::Text(gelesen)) if gelesen == monat) && matches!(daten.feld("konten"), Some(JsonWert::Tafel(_)));
+        if passt { daten } else { Self::leere_kasse(monat) }
+    }
+
+    fn leere_kasse(monat: &str) -> JsonWert {
+        JsonWert::Tafel(vec![("monat".to_owned(), JsonWert::Text(monat.to_owned())), ("konten".to_owned(), JsonWert::Tafel(Vec::new()))])
+    }
+
+    fn leer() -> JsonWert {
+        JsonWert::Tafel(vec![("kosten".to_owned(), JsonWert::Komma(0.0)), ("tage".to_owned(), JsonWert::Tafel(Vec::new())), ("reparaturen".to_owned(), JsonWert::Tafel(Vec::new()))])
+    }
+
+    fn heute(&self) -> i64 {
+        Uhr::ortstag(self.zeit)
+    }
+
+    fn monat(&self) -> String {
+        Uhr::monattext(self.heute())
+    }
+
+    fn tag(&self) -> String {
+        Uhr::tagtext(self.heute())
+    }
+
+    fn monatsende(&self) -> i64 {
+        Uhr::naechster_monat(self.heute())
+    }
+
+    fn wochenstart(&self) -> i64 {
+        let heute = self.heute();
+        (heute - Uhr::wochentag(heute)).max(Uhr::monatsanfang(heute))
+    }
+
+    fn wochenende(&self) -> i64 {
+        let start = self.wochenstart();
+        (start + Self::WOCHE - Uhr::wochentag(start)).min(self.monatsende())
+    }
+
+    fn sperren(&self) -> io::Result<fs::File> {
+        let sperre = fs::OpenOptions::new().write(true).create(true).truncate(true).open(self.datei.with_extension("lock"))?;
+        sperre.lock()?;
+        Ok(sperre)
+    }
+
+    fn speichern(&self) -> io::Result<()> {
+        JsonSchreiber::KASSE.ablegen(&self.datei, &self.daten)
+    }
+
+    fn buchen(&mut self, betrag: f64, reparatur: bool) -> io::Result<()> {
+        self.buchen_um(Uhr::jetzt() as i64, betrag, reparatur)
+    }
+
+    fn buchen_um(&mut self, zeit: i64, betrag: f64, reparatur: bool) -> io::Result<()> {
+        self.zeit = zeit;
+        let _sperre = self.sperren()?;
+        self.daten = Self::laden(&self.datei, &self.monat());
+        let heute = self.tag();
+        let Some(konten) = self.daten.feld_mut("konten") else {
+            return Err(io::Error::other("Kasse ohne Konten"));
+        };
+        if !matches!(konten.feld(&self.konto), Some(JsonWert::Tafel(_))) {
+            konten.setzen(&self.konto, Self::leer());
+        }
+        let Some(konto) = konten.feld_mut(&self.konto) else {
+            return Err(io::Error::other("Konto fehlt"));
+        };
+        konto.setzen("kosten", JsonWert::Komma(Projektliste::runden_auf(Self::zahl(konto.feld("kosten")) + betrag, Self::STELLEN)));
+        let tage = Self::tafel(konto, "tage")?;
+        tage.setzen(&heute, JsonWert::Komma(Projektliste::runden_auf(Self::zahl(tage.feld(&heute)) + betrag, Self::STELLEN)));
+        if reparatur {
+            let reparaturen = Self::tafel(konto, "reparaturen")?;
+            let zaehler = Self::plus_eins(reparaturen.feld(&heute));
+            reparaturen.setzen(&heute, zaehler);
+        }
+        self.speichern()
+    }
+
+    fn tafel<'a>(konto: &'a mut JsonWert, name: &str) -> io::Result<&'a mut JsonWert> {
+        if !matches!(konto.feld(name), Some(JsonWert::Tafel(_))) {
+            konto.setzen(name, JsonWert::Tafel(Vec::new()));
+        }
+        konto.feld_mut(name).ok_or_else(|| io::Error::other(format!("Konto ohne {name}")))
+    }
+
+    fn plus_eins(wert: Option<&JsonWert>) -> JsonWert {
+        match wert {
+            Some(JsonWert::Komma(zahl)) => JsonWert::Komma(zahl + 1.0),
+            Some(JsonWert::Ganz(ziffern)) => {
+                let zahl = ziffern.parse::<i64>().unwrap_or(if ziffern.starts_with('-') { i64::MIN } else { i64::MAX });
+                JsonWert::Ganz(zahl.saturating_add(1).to_string())
+            }
+            Some(JsonWert::Wahrheit(wahr)) => JsonWert::Ganz((u8::from(*wahr) + 1).to_string()),
+            _ => JsonWert::Ganz("1".to_owned()),
+        }
+    }
+
+    fn streichen(&mut self) -> io::Result<()> {
+        let _sperre = self.sperren()?;
+        self.daten = Self::laden(&self.datei, &self.monat());
+        let Some(JsonWert::Tafel(konten)) = self.daten.feld_mut("konten") else { return Ok(()) };
+        let Some(stelle) = konten.iter().position(|(name, _)| *name == self.konto) else { return Ok(()) };
+        if matches!(konten.remove(stelle).1, JsonWert::Nichts) {
+            return Ok(());
+        }
+        self.speichern()
+    }
+
+    fn kassen(&self) -> impl Iterator<Item = &JsonWert> {
+        std::iter::once(&self.daten).chain(&self.andere)
+    }
+
+    fn konten<'a>(&'a self, konto: &'a str) -> impl Iterator<Item = &'a JsonWert> {
+        self.kassen().filter_map(move |kasse| kasse.feld("konten")?.feld(konto))
+    }
+
+    fn zahl(wert: Option<&JsonWert>) -> f64 {
+        match wert {
+            Some(JsonWert::Wahrheit(wahr)) => f64::from(u8::from(*wahr)),
+            Some(JsonWert::Ganz(ziffern)) => ziffern.parse().unwrap_or(0.0),
+            Some(JsonWert::Komma(zahl)) => *zahl,
+            _ => 0.0,
+        }
+    }
+
+    fn wahr(wert: &JsonWert) -> bool {
+        match wert {
+            JsonWert::Nichts => false,
+            JsonWert::Wahrheit(wahr) => *wahr,
+            JsonWert::Ganz(ziffern) => ziffern != "0",
+            JsonWert::Komma(zahl) => *zahl != 0.0,
+            JsonWert::Text(text) => !text.is_empty(),
+            JsonWert::Liste(werte) => !werte.is_empty(),
+            JsonWert::Tafel(paare) => !paare.is_empty(),
+        }
+    }
+
+    fn summe(werte: impl Iterator<Item = f64>) -> f64 {
+        let (mut summe, mut ausgleich) = (0.0_f64, 0.0_f64);
+        for wert in werte {
+            let neu = summe + wert;
+            ausgleich += if summe.abs() >= wert.abs() { (summe - neu) + wert } else { (wert - neu) + summe };
+            summe = neu;
+        }
+        if ausgleich != 0.0 && ausgleich.is_finite() { summe + ausgleich } else { summe }
+    }
+
+    fn positiv(zahl: f64) -> f64 {
+        if zahl > 0.0 { zahl } else { 0.0 }
+    }
+
+    fn budget(&self, liste: &Projektliste) -> f64 {
+        liste.budget(&self.konto)
+    }
+
+    fn monat_kosten(&self, konto: Option<&str>) -> f64 {
+        Self::summe(self.konten(konto.unwrap_or(&self.konto)).map(|eintrag| Self::zahl(eintrag.feld("kosten"))))
+    }
+
+    fn am_tag(&self, art: &str, tag: &str) -> f64 {
+        Self::summe(self.konten(&self.konto).map(|eintrag| Self::zahl(eintrag.feld(art).and_then(|tage| tage.feld(tag)))))
+    }
+
+    fn heute_kosten(&self) -> f64 {
+        self.am_tag("tage", &self.tag())
+    }
+
+    fn heute_reparaturen(&self) -> f64 {
+        self.am_tag("reparaturen", &self.tag())
+    }
+
+    fn gesamt(&self) -> f64 {
+        Self::summe(
+            self.kassen()
+                .filter_map(|kasse| match kasse.feld("konten") {
+                    Some(JsonWert::Tafel(konten)) => Some(konten.iter().map(|(_, eintrag)| Self::zahl(eintrag.feld("kosten")))),
+                    _ => None,
+                })
+                .flatten(),
+        )
+    }
+
+    fn echt(&self, console: &JsonWert) -> f64 {
+        let gesamt = self.gesamt();
+        let gilt =
+            !console.feld("fehler").is_some_and(Self::wahr) && matches!(console.feld("monat"), Some(JsonWert::Text(monat)) if *monat == self.monat()) && console.feld("tower").is_some_and(Self::wahr);
+        let tower = Self::zahl(console.feld("tower").and_then(|tower| tower.feld("kosten")));
+        if gilt && tower > gesamt { tower } else { gesamt }
+    }
+
+    fn tagesgeld(&self, liste: &Projektliste) -> f64 {
+        let resttage = (self.monatsende() - self.heute()).max(1);
+        let frueher = self.monat_kosten(None) - self.heute_kosten();
+        Self::positiv((self.budget(liste) - frueher) / resttage as f64)
+    }
+
+    fn woche_kosten(&self) -> f64 {
+        let tage: Vec<String> = (self.wochenstart()..=self.heute()).map(Uhr::tagtext).collect();
+        Self::summe(
+            self.konten(&self.konto)
+                .filter_map(|eintrag| match eintrag.feld("tage") {
+                    Some(JsonWert::Tafel(paare)) => Some(paare.iter().filter(|(tag, _)| tage.contains(tag)).map(|(_, betrag)| Self::zahl(Some(betrag)))),
+                    _ => None,
+                })
+                .flatten(),
+        )
+    }
+
+    fn wochengeld(&self, liste: &Projektliste) -> f64 {
+        let start = self.wochenstart();
+        let rest = (self.monatsende() - start).max(1);
+        let woche = self.wochenende() - start;
+        let frueher = self.monat_kosten(None) - self.woche_kosten();
+        Self::positiv((self.budget(liste) - frueher) * woche as f64 / rest as f64)
+    }
+
+    fn teilung(&self, liste: &Projektliste) -> &'static str {
+        if self.konto == Projektliste::CHAT { Self::TAG } else { liste.teilung(&self.konto) }
+    }
+
+    fn lage(&self, liste: &Projektliste) -> JsonWert {
+        let komma = |zahl: f64| JsonWert::Komma(Projektliste::runden(zahl));
+        let ganz = |zahl: i64| JsonWert::Ganz(zahl.to_string());
+        let (heute, ende, start) = (self.heute(), self.monatsende(), self.wochenstart());
+        let paare = [
+            ("teilung", JsonWert::Text(self.teilung(liste).to_owned())),
+            ("budget", komma(self.budget(liste))),
+            ("monat", komma(self.monat_kosten(None))),
+            ("heute", komma(self.heute_kosten())),
+            ("tagesgeld", komma(self.tagesgeld(liste))),
+            ("woche", komma(self.woche_kosten())),
+            ("wochengeld", komma(self.wochengeld(liste))),
+            ("rest", komma(Self::positiv(self.budget(liste) - self.monat_kosten(None)))),
+            ("resttage", ganz((ende - heute).max(1))),
+            ("datum", JsonWert::Text(self.tag())),
+            ("monatstage", ganz(ende - Uhr::monatsanfang(heute))),
+            ("wochentage", ganz(self.wochenende() - start)),
+            ("wochenrest", ganz((ende - start).max(1))),
+        ];
+        JsonWert::Tafel(paare.into_iter().map(|(name, wert)| (name.to_owned(), wert)).collect())
+    }
+
+    fn sperre(&self, liste: &Projektliste, console: &JsonWert, reparatur: bool) -> Option<String> {
+        if self.echt(console) >= liste.gesamt() {
+            return Some(format!("Gesamtbudget von {:.0} $ für diesen Monat verbraucht", liste.gesamt()));
+        }
+        if self.monat_kosten(None) >= self.budget(liste) {
+            return Some(format!("Monatsbudget von {:.0} $ verbraucht", self.budget(liste)));
+        }
+        let teilung = self.teilung(liste);
+        if teilung == Self::TAG && self.heute_kosten() >= self.tagesgeld(liste) {
+            return Some(format!("Tagesgeld von {:.2} $ verbraucht, morgen geht es weiter", self.tagesgeld(liste)));
+        }
+        if teilung == Self::WOCHENTEILUNG && self.woche_kosten() >= self.wochengeld(liste) {
+            return Some(format!("Wochengeld von {:.2} $ verbraucht, Montag geht es weiter", self.wochengeld(liste)));
+        }
+        if reparatur && self.heute_reparaturen() >= f64::from(Self::REPARATUREN_JE_TAG) {
+            return Some(format!("heute schon {} Reparaturen, morgen geht es weiter", Self::REPARATUREN_JE_TAG));
+        }
+        None
+    }
+}
+
+parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse);
 
 #[derive(Clone)]
 struct Account {
@@ -4018,7 +4343,7 @@ mod tests {
         };
 
         use super::{BEISPIELE, TAGEBUCH, ordner};
-        use crate::{Brief, BriefeBefehl, Briefkasten, JsonLeser, JsonSchreiber, JsonWert, Ort, Part, Projektliste, Tagebuch, Uhr, Zustand};
+        use crate::{Brief, BriefeBefehl, Briefkasten, JsonLeser, JsonSchreiber, JsonWert, KiKasse, Ort, Part, Projektliste, Tagebuch, Uhr, Zustand};
 
         fn tafel(paare: &[(&str, JsonWert)]) -> JsonWert {
             JsonWert::Tafel(paare.iter().map(|(name, wert)| ((*name).to_owned(), wert.clone())).collect())
@@ -4728,13 +5053,283 @@ mod tests {
             assert_eq!(JsonSchreiber::DATEI.text(&Projektliste::oeffnen(&datei).daten).as_bytes(), PROJEKTE);
             fs::remove_dir_all(&ordner).expect("aufräumen");
         }
+
+        const KASSE: &[u8] = BEISPIELE[3].1;
+        const ANDERE: &str = r#"{"monat": "2026-12", "konten": {"beispiel": {"kosten": 2.0, "tage": {"2026-12-07": 0.5, "2026-12-09": 0.75}, "reparaturen": {"2026-12-09": 4}}, "chat": {"kosten": 9.5, "tage": {"2026-12-09": 9.5}, "reparaturen": {}}}}"#;
+        const MITTWOCH: i64 = 1_796_817_600;
+        const GEBUCHT: &str = "{\n \"monat\": \"2026-12\",\n \"konten\": {\n  \"beispiel\": {\n   \"kosten\": 3.3916,\n   \"tage\": {\n    \"2026-12-08\": 1.2,\n    \"2026-12-09\": 2.1916\n   },\n   \"reparaturen\": {\n    \"2026-12-09\": 4\n   }\n  },\n  \"chat\": {\n   \"kosten\": 0.0,\n   \"tage\": {},\n   \"reparaturen\": {}\n  },\n  \"\\u00f6lm\\u00fchle\": {\n   \"kosten\": 0.0001,\n   \"tage\": {\n    \"2026-12-09\": 0.0001\n   },\n   \"reparaturen\": {}\n  }\n }\n}";
+
+        fn kassen(name: &str, andere: &str) -> (std::path::PathBuf, std::path::PathBuf, Vec<std::path::PathBuf>) {
+            let ordner = ordner(name);
+            let eigen = ordner.join("ki-kasse.json");
+            fs::write(&eigen, KASSE).expect("Kasse");
+            let fremd = ordner.join("andere.json");
+            fs::write(&fremd, andere).expect("andere Kasse");
+            (ordner, eigen, vec![fremd])
+        }
+
+        fn projekte() -> Projektliste {
+            Projektliste { datei: std::path::PathBuf::new(), daten: JsonLeser::lesen(PROJEKTE).expect("Projektliste") }
+        }
+
+        fn konten(kasse: &JsonWert) -> Vec<String> {
+            match kasse.feld("konten") {
+                Some(JsonWert::Tafel(paare)) => paare.iter().map(|(name, _)| name.clone()).collect(),
+                anders => panic!("Konten fehlen: {anders:?}"),
+            }
+        }
+
+        #[test]
+        fn kikasse_wechselt_den_monat_nach_berliner_zeit() {
+            let (ordner, eigen, andere) = kassen("kasse-monat", ANDERE);
+            let silvester = Uhr::tage(2027, 1, 1) * 86_400 - 3_600;
+            let faelle = [
+                (silvester - 1, "2026-12", "2026-12-31", 3),
+                (silvester, "2027-01", "2027-01-01", 0),
+                (1_774_994_399, "2026-03", "2026-03-31", 0),
+                (1_774_994_400, "2026-04", "2026-04-01", 0),
+                (1_764_543_599, "2025-11", "2025-11-30", 0),
+                (1_764_543_600, "2025-12", "2025-12-01", 0),
+                (MITTWOCH, "2026-12", "2026-12-09", 3),
+            ];
+            for (zeit, monat, tag, anzahl) in faelle {
+                let kasse = KiKasse::oeffnen(&eigen, &andere, "beispiel", zeit);
+                assert_eq!((kasse.monat().as_str(), kasse.tag().as_str()), (monat, tag), "{zeit}");
+                assert_eq!(konten(&kasse.daten).len(), anzahl, "{zeit}");
+                if anzahl == 0 {
+                    let leer = format!("{{\"monat\": \"{monat}\", \"konten\": {{}}}}");
+                    assert_eq!(JsonSchreiber::ZEILE.text(&kasse.daten), leer, "fremder Monat ergibt eine leere Kasse");
+                    assert_eq!(JsonSchreiber::ZEILE.text(&kasse.andere[0]), leer, "auch die anderen Kassen");
+                    assert_eq!((kasse.monat_kosten(None), kasse.gesamt()), (0.0, 0.0));
+                }
+            }
+            let kaputt: [&[u8]; 9] = [
+                b"{\"monat\": \"2026-12\", \"konten\": []}",
+                b"{\"monat\": \"2026-12\", \"konten\": null}",
+                b"{\"monat\": \"2026-12\", \"konten\": \"x\"}",
+                b"{\"monat\": \"2026-12\"}",
+                b"{\"monat\": 202612, \"konten\": {\"beispiel\": {\"kosten\": 5}}}",
+                b"[1]",
+                b"{\"monat\": \"2026-12\", \"konten\": {\"beispiel\"",
+                b"",
+                b"\xff",
+            ];
+            for roh in kaputt {
+                fs::write(&eigen, roh).expect("schreiben");
+                let kasse = KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH);
+                assert_eq!(JsonSchreiber::ZEILE.text(&kasse.daten), "{\"monat\": \"2026-12\", \"konten\": {}}", "{}", String::from_utf8_lossy(roh));
+                assert_eq!((kasse.monat_kosten(None), kasse.gesamt()), (2.0, 11.5), "die andere Kasse zählt weiter");
+            }
+            fs::remove_file(&eigen).expect("löschen");
+            assert!(konten(&KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH).daten).is_empty(), "fehlende Datei ist eine leere Kasse");
+            fs::write(&eigen, "{\"monat\": \"2026-12\", \"konten\": {\"beispiel\": {\"kosten\": 1}}, \"extra\": true}").expect("schreiben");
+            let kasse = KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH);
+            assert_eq!(JsonSchreiber::ZEILE.text(&kasse.daten), "{\"monat\": \"2026-12\", \"konten\": {\"beispiel\": {\"kosten\": 1}}, \"extra\": true}", "Gegenprobe: passender Monat bleibt");
+            assert_eq!((kasse.monat_kosten(None), kasse.gesamt()), (3.0, 12.5));
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn kikasse_rechnet_summen_und_lage_wie_python() {
+            let (ordner, eigen, andere) = kassen("kasse-lage", ANDERE);
+            let liste = projekte();
+            let beispiel = KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH);
+            assert_eq!((beispiel.monat_kosten(None), beispiel.heute_kosten(), beispiel.heute_reparaturen(), beispiel.gesamt(), beispiel.woche_kosten()), (5.1416, 2.6916, 7.0, 14.6417, 4.3916));
+            assert_eq!((beispiel.monat_kosten(Some("chat")), beispiel.monat_kosten(Some("fehlt"))), (9.5, 0.0));
+            let python = [
+                (
+                    "beispiel",
+                    MITTWOCH,
+                    r#"{"teilung": "woche", "budget": 25.0, "monat": 5.14, "heute": 2.69, "tagesgeld": 0.98, "woche": 4.39, "wochengeld": 6.79, "rest": 19.86, "resttage": 23, "datum": "2026-12-09", "monatstage": 31, "wochentage": 7, "wochenrest": 25}"#,
+                ),
+                (
+                    "chat",
+                    MITTWOCH,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 9.5, "tagesgeld": 0.43, "woche": 9.5, "wochengeld": 2.8, "rest": 0.5, "resttage": 23, "datum": "2026-12-09", "monatstage": 31, "wochentage": 7, "wochenrest": 25}"#,
+                ),
+                (
+                    "ölmühle",
+                    MITTWOCH,
+                    r#"{"teilung": "tag", "budget": 0.0, "monat": 0.0, "heute": 0.0, "tagesgeld": 0.0, "woche": 0.0, "wochengeld": 0.0, "rest": 0.0, "resttage": 23, "datum": "2026-12-09", "monatstage": 31, "wochentage": 7, "wochenrest": 25}"#,
+                ),
+                (
+                    "chat",
+                    1_764_633_600,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 0.0, "heute": 0.0, "tagesgeld": 0.33, "woche": 0, "wochengeld": 2.26, "rest": 10.0, "resttage": 30, "datum": "2025-12-02", "monatstage": 31, "wochentage": 7, "wochenrest": 31}"#,
+                ),
+                (
+                    "chat",
+                    1_796_122_800,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 0.0, "tagesgeld": 0.02, "woche": 0, "wochengeld": 0.1, "rest": 0.5, "resttage": 31, "datum": "2026-12-01", "monatstage": 31, "wochentage": 6, "wochenrest": 31}"#,
+                ),
+                (
+                    "chat",
+                    1_798_455_600,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 0.0, "tagesgeld": 0.12, "woche": 0, "wochengeld": 0.5, "rest": 0.5, "resttage": 4, "datum": "2026-12-28", "monatstage": 31, "wochentage": 4, "wochenrest": 4}"#,
+                ),
+                (
+                    "chat",
+                    1_798_714_800,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 0.0, "tagesgeld": 0.5, "woche": 0, "wochengeld": 0.5, "rest": 0.5, "resttage": 1, "datum": "2026-12-31", "monatstage": 31, "wochentage": 4, "wochenrest": 4}"#,
+                ),
+                (
+                    "chat",
+                    1_803_812_400,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 0.0, "heute": 0.0, "tagesgeld": 10.0, "woche": 0, "wochengeld": 10.0, "rest": 10.0, "resttage": 1, "datum": "2027-02-28", "monatstage": 28, "wochentage": 7, "wochenrest": 7}"#,
+                ),
+            ];
+            for (konto, zeit, erwartet) in python {
+                let lage = KiKasse::oeffnen(&eigen, &andere, konto, zeit).lage(&liste);
+                assert_eq!(JsonSchreiber::ZEILE.text(&lage), erwartet.replace("\"woche\": 0,", "\"woche\": 0.0,"), "{konto} {zeit}");
+            }
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn kikasse_rundet_und_summiert_wie_python() {
+            for (zahl, stellen, python) in [(0.125, 2, 0.12), (0.375, 2, 0.38), (2.675, 2, 2.67), (0.000_05, 4, 0.0001), (1.000_15, 4, 1.0002), (1.234_56, 4, 1.2346)] {
+                assert_eq!(Projektliste::runden_auf(zahl, stellen), python, "round({zahl}, {stellen})");
+            }
+            assert_eq!((format!("{:.0}", 2.5), format!("{:.0}", 0.5), format!("{:.2}", 0.425)), ("2".to_owned(), "0".to_owned(), "0.42".to_owned()));
+            assert_eq!(KiKasse::summe([0.1; 10].into_iter()), 1.0, "sum([0.1] * 10) ist in Python 1.0");
+            assert_eq!(KiKasse::summe([1e100, 1.0, -1e100].into_iter()), 1.0);
+            assert_eq!(KiKasse::summe([f64::INFINITY, 1.0].into_iter()), f64::INFINITY);
+            assert_eq!(KiKasse::summe(std::iter::empty()), 0.0);
+            let eins = |wert: Option<&JsonWert>| JsonSchreiber::ZEILE.text(&KiKasse::plus_eins(wert));
+            assert_eq!(
+                [eins(None), eins(Some(&JsonWert::Ganz("29".into()))), eins(Some(&JsonWert::Komma(2.0))), eins(Some(&JsonWert::Wahrheit(true))), eins(Some(&text("x")))],
+                ["1", "30", "3.0", "2", "1"]
+            );
+            assert_eq!(eins(Some(&JsonWert::Ganz("99999999999999999999".into()))), i64::MAX.to_string(), "Überlauf bleibt am Rand");
+        }
+
+        #[test]
+        fn kikasse_sperrt_nach_denselben_grenzen_wie_python() {
+            let (ordner, eigen, andere) = kassen("kasse-grenzen", ANDERE);
+            let liste = projekte();
+            let ruhig = text("keine Abfrage");
+            let console = |monat: &str, kosten: f64| tafel(&[("monat", text(monat)), ("tower", tafel(&[("kosten", JsonWert::Komma(kosten))]))]);
+            let mut beispiel = KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH);
+            assert_eq!((beispiel.sperre(&liste, &ruhig, true), beispiel.sperre(&liste, &ruhig, false)), (None, None));
+            let chat = KiKasse::oeffnen(&eigen, &andere, "chat", MITTWOCH);
+            assert_eq!(chat.sperre(&liste, &ruhig, false).as_deref(), Some("Tagesgeld von 0.43 $ verbraucht, morgen geht es weiter"));
+            let oelmuehle = KiKasse::oeffnen(&eigen, &andere, "ölmühle", MITTWOCH);
+            assert_eq!(oelmuehle.sperre(&liste, &ruhig, false).as_deref(), Some("Monatsbudget von 0 $ verbraucht"));
+            assert_eq!(beispiel.echt(&console("2026-12", 500.0)), 500.0);
+            assert_eq!(beispiel.sperre(&liste, &console("2026-12", 500.0), false).as_deref(), Some("Gesamtbudget von 200 $ für diesen Monat verbraucht"));
+            assert_eq!(beispiel.sperre(&liste, &console("2026-12", 200.0), false).as_deref(), Some("Gesamtbudget von 200 $ für diesen Monat verbraucht"), "Grenze gilt ab Gleichstand");
+            assert_eq!(beispiel.sperre(&liste, &console("2026-12", 199.99), false), None);
+            let mit_fehler = tafel(&[("fehler", text("x")), ("monat", text("2026-12")), ("tower", tafel(&[("kosten", JsonWert::Komma(500.0))]))]);
+            for anders in [
+                mit_fehler,
+                console("2026-11", 500.0),
+                console("2026-12", 1.0),
+                tafel(&[("monat", text("2026-12")), ("tower", tafel(&[]))]),
+                tafel(&[("monat", text("2026-12")), ("tower", JsonWert::Liste(vec![JsonWert::Nichts]))]),
+            ] {
+                assert_eq!(beispiel.echt(&anders), 14.6417, "{}", JsonSchreiber::ZEILE.text(&anders));
+            }
+            for _ in 0..22 {
+                beispiel.buchen_um(MITTWOCH, 0.0, true).expect("buchen");
+            }
+            assert_eq!(beispiel.heute_reparaturen(), 29.0);
+            assert_eq!(beispiel.sperre(&liste, &ruhig, true), None, "29 Reparaturen sind erlaubt");
+            beispiel.buchen_um(MITTWOCH, 0.0, true).expect("buchen");
+            assert_eq!(beispiel.sperre(&liste, &ruhig, true).as_deref(), Some("heute schon 30 Reparaturen, morgen geht es weiter"));
+            assert_eq!(beispiel.sperre(&liste, &ruhig, false), None, "ohne Reparatur keine Reparaturgrenze");
+            beispiel.buchen_um(MITTWOCH, 2.39, false).expect("buchen");
+            assert_eq!((beispiel.woche_kosten(), beispiel.wochengeld(&liste)), (6.7816, 6.79));
+            assert_eq!(beispiel.sperre(&liste, &ruhig, false), None);
+            beispiel.buchen_um(MITTWOCH, 0.01, false).expect("buchen");
+            assert_eq!(beispiel.sperre(&liste, &ruhig, false).as_deref(), Some("Wochengeld von 6.79 $ verbraucht, Montag geht es weiter"));
+            beispiel.buchen_um(MITTWOCH, 18.0, false).expect("buchen");
+            assert_eq!(beispiel.sperre(&liste, &ruhig, true).as_deref(), Some("Monatsbudget von 25 $ verbraucht"));
+            let mut zweite = KiKasse::oeffnen(&eigen, &andere, "oelmuehle", MITTWOCH);
+            zweite.buchen_um(MITTWOCH, 0.5, false).expect("buchen");
+            assert_eq!((zweite.teilung(&liste), zweite.tagesgeld(&liste)), ("tag", 0.5369565217391304));
+            assert_eq!(zweite.sperre(&liste, &ruhig, false), None);
+            zweite.buchen_um(MITTWOCH, 0.04, false).expect("buchen");
+            assert_eq!(zweite.sperre(&liste, &ruhig, false).as_deref(), Some("Tagesgeld von 0.54 $ verbraucht, morgen geht es weiter"));
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn kikasse_bucht_und_streicht_wie_python() {
+            let (ordner, eigen, andere) = kassen("kasse-buchen", ANDERE);
+            KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH).buchen_um(MITTWOCH, 0.25, true).expect("buchen");
+            KiKasse::oeffnen(&eigen, &andere, "neu", MITTWOCH).buchen_um(MITTWOCH, 1.234_56, false).expect("buchen");
+            KiKasse::oeffnen(&eigen, &andere, "neu", MITTWOCH).buchen_um(MITTWOCH, 0.000_04, true).expect("buchen");
+            let neu = ",\n  \"neu\": {\n   \"kosten\": 1.2346,\n   \"tage\": {\n    \"2026-12-09\": 1.2346\n   },\n   \"reparaturen\": {\n    \"2026-12-09\": 1\n   }\n  }\n }\n}";
+            assert_eq!(inhalt(&eigen), format!("{}{neu}", GEBUCHT.strip_suffix("\n }\n}").expect("Ende")));
+            KiKasse::oeffnen(&eigen, &andere, "neu", MITTWOCH).streichen().expect("streichen");
+            assert_eq!(inhalt(&eigen), GEBUCHT);
+            assert_eq!(inhalt(&andere[0]), ANDERE, "nur die eigene Kasse wird beschrieben");
+            assert_eq!(eintraege(&ordner), ["andere.json", "ki-kasse.json", "ki-kasse.lock"], "Sperrdatei wie Python, keine Zwischendatei");
+            let unberuehrt = "{\"monat\": \"2026-12\", \"konten\": {\"x\": null, \"y\": 1}}";
+            fs::write(&eigen, unberuehrt).expect("schreiben");
+            for konto in ["fehlt", "x"] {
+                KiKasse::oeffnen(&eigen, &andere, konto, MITTWOCH).streichen().expect("streichen");
+                assert_eq!(inhalt(&eigen), unberuehrt, "{konto}: nichts gestrichen, nichts geschrieben");
+            }
+            KiKasse::oeffnen(&eigen, &andere, "y", MITTWOCH).streichen().expect("streichen");
+            assert_eq!(inhalt(&eigen), "{\n \"monat\": \"2026-12\",\n \"konten\": {\n  \"x\": null\n }\n}", "x bleibt, weil Python ein null-Konto nie gespeichert streicht");
+            fs::write(&eigen, "{\"monat\": \"2026-12\", \"konten\": {\"beispiel\": 5, \"chat\": {\"kosten\": \"x\", \"tage\": [], \"reparaturen\": {\"2026-12-09\": 2.0}}}}").expect("schreiben");
+            KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH).buchen_um(MITTWOCH, 1.0, false).expect("buchen");
+            KiKasse::oeffnen(&eigen, &andere, "chat", MITTWOCH).buchen_um(MITTWOCH, 0.5, true).expect("buchen");
+            let leser = JsonLeser::lesen(inhalt(&eigen).as_bytes()).expect("lesbar");
+            assert_eq!(
+                JsonSchreiber::ZEILE.text(&leser),
+                "{\"monat\": \"2026-12\", \"konten\": {\"beispiel\": {\"kosten\": 1.0, \"tage\": {\"2026-12-09\": 1.0}, \"reparaturen\": {}}, \"chat\": {\"kosten\": 0.5, \"tage\": {\"2026-12-09\": 0.5}, \"reparaturen\": {\"2026-12-09\": 3.0}}}}",
+                "kaputte Konten werden beim Buchen geheilt"
+            );
+            fs::write(&eigen, "{\"monat\": \"2026-11\", \"konten\": {\"beispiel\": {\"kosten\": 7.0, \"tage\": {}, \"reparaturen\": {}}}}").expect("schreiben");
+            let mut kasse = KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH - 31 * 86_400);
+            assert_eq!(kasse.monat_kosten(None), 7.0, "im November gilt die Novemberkasse");
+            kasse.buchen_um(MITTWOCH, 0.5, false).expect("buchen");
+            assert_eq!(
+                JsonSchreiber::ZEILE.text(&kasse.daten),
+                "{\"monat\": \"2026-12\", \"konten\": {\"beispiel\": {\"kosten\": 0.5, \"tage\": {\"2026-12-09\": 0.5}, \"reparaturen\": {}}}}",
+                "Buchen im neuen Monat beginnt leer"
+            );
+            assert_eq!(kasse.monat_kosten(None), 0.5, "die anderen Kassen gelten wie in Python ab dem Öffnen");
+            assert_eq!(KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH).monat_kosten(None), 2.5);
+            let mut ohne = KiKasse::oeffnen(&ordner.join("fehlt").join("ki-kasse.json"), &[], "beispiel", MITTWOCH);
+            assert!(ohne.buchen_um(MITTWOCH, 1.0, false).is_err() && ohne.streichen().is_err(), "Schreibfehler wird gemeldet, keine Panik");
+            fs::remove_file(&eigen).expect("löschen");
+            let vorher = Uhr::jetzt() as i64;
+            let mut jetzt = KiKasse::oeffnen(&eigen, &[], "beispiel", MITTWOCH);
+            jetzt.buchen(0.5, true).expect("buchen");
+            assert!(jetzt.zeit >= vorher, "buchen rechnet mit der Uhr, nicht mit der Öffnungszeit");
+            let gelesen = KiKasse::oeffnen(&eigen, &[], "beispiel", jetzt.zeit);
+            assert_eq!((gelesen.monat_kosten(None), gelesen.heute_kosten(), gelesen.heute_reparaturen()), (0.5, 0.5, 1.0));
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn kikasse_rundreise_mit_ki_kasse_json_byte_fuer_byte() {
+            let (ordner, eigen, andere) = kassen("kasse-rundreise", ANDERE);
+            let mut kasse = KiKasse::oeffnen(&eigen, &andere, "beispiel", MITTWOCH);
+            assert_eq!(JsonSchreiber::KASSE.text(&kasse.daten).as_bytes(), KASSE);
+            assert_eq!(konten(&kasse.daten), ["beispiel", "chat", "ölmühle"]);
+            kasse.buchen_um(MITTWOCH, 0.0, false).expect("buchen");
+            assert_eq!(fs::read(&eigen).expect("lesen"), KASSE, "Buchen von 0 am selben Tag ändert kein Byte");
+            let mut neu = KiKasse::oeffnen(&eigen, &andere, "neu", MITTWOCH);
+            neu.buchen_um(MITTWOCH, 1.0, true).expect("buchen");
+            neu.streichen().expect("streichen");
+            assert_eq!(fs::read(&eigen).expect("lesen"), KASSE, "buchen und streichen kehren zum Ausgang zurück");
+            for (heim, datei) in [("/srv/seite", "/srv/seite/ki-kasse.json"), ("/srv/pruef", "/srv/pruef/strecke/ki-kasse.json"), ("/home/fremd", "/srv/pruef/strecke/ki-kasse.json")] {
+                let ort = Ort::aus(Some(heim.into()), None, ordner.clone()).expect("Ort");
+                assert_eq!(KiKasse::fuer(&ort, "beispiel").datei, Path::new(datei), "{heim}");
+            }
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
     }
 
     mod leser {
         use std::{collections::BTreeMap, ffi::OsStr, fs, io::Write as _, os::unix::ffi::OsStrExt};
 
         use super::{BEISPIELE, TAGEBUCH};
-        use crate::{Briefkasten, Dice, Einstellungen, JsonLeser, JsonSchreiber, JsonWert, Netz, Part, Projektliste, Tagebuch};
+        use crate::{Briefkasten, Dice, Einstellungen, JsonLeser, JsonSchreiber, JsonWert, KiKasse, Netz, Part, Projektliste, Tagebuch};
 
         const FORMEN: [JsonSchreiber; 3] = [JsonSchreiber::DATEI, JsonSchreiber::ZEILE, JsonSchreiber::KASSE];
         const BAUSTEINE: &[&[u8]] = &[
@@ -5224,6 +5819,145 @@ mod tests {
                 assert!(liste.passt(None, liste.frei(None)).is_none());
             }
             assert!(gefunden > 0, "kein gültiger Betrag erzeugt");
+        }
+
+        const MITTWOCH: i64 = 1_796_817_600;
+        const KONTEN: [&str; 4] = ["beispiel", "chat", "ölmühle", "neu"];
+
+        fn betragswert(dice: &mut Dice) -> (JsonWert, f64) {
+            match dice.bis(6) {
+                0 => {
+                    let zahl = dice.bis(1_000_000) as f64 / 10_000.0;
+                    (JsonWert::Komma(zahl), zahl)
+                }
+                1 => {
+                    let zahl = dice.bis(1_000);
+                    (JsonWert::Ganz(zahl.to_string()), zahl as f64)
+                }
+                2 => {
+                    let wahr = dice.bis(2) == 0;
+                    (JsonWert::Wahrheit(wahr), f64::from(u8::from(wahr)))
+                }
+                3 => (JsonWert::Text(text(dice)), 0.0),
+                4 => (JsonWert::Liste(vec![wert(dice, 2)]), 0.0),
+                _ => (JsonWert::Nichts, 0.0),
+            }
+        }
+
+        fn betragstafel(dice: &mut Dice) -> JsonWert {
+            let tage = ["2026-12-07", "2026-12-08", "2026-12-09", "2026-11-30", "x"];
+            JsonWert::Tafel((0..dice.bis(4)).map(|_| (tage[dice.bis(tage.len() as u64) as usize].to_owned(), betragswert(dice).0)).collect())
+        }
+
+        fn zufallskasse(dice: &mut Dice) -> (Vec<u8>, Option<BTreeMap<String, f64>>, bool) {
+            let mut paare: Vec<(String, JsonWert)> = Vec::new();
+            let monat = match dice.bis(5) {
+                0 => None,
+                1 => Some(JsonWert::Text("2026-11".into())),
+                2 => Some(wert(dice, 1)),
+                _ => Some(JsonWert::Text("2026-12".into())),
+            };
+            let passt = matches!(&monat, Some(JsonWert::Text(text)) if text == "2026-12");
+            if let Some(monat) = monat {
+                paare.push(("monat".into(), monat));
+            }
+            let mut kosten = BTreeMap::new();
+            let konten = if dice.bis(5) == 0 {
+                wert(dice, 0)
+            } else {
+                let mut konten: Vec<(String, JsonWert)> = Vec::new();
+                for _ in 0..dice.bis(6) {
+                    let name = if dice.bis(4) == 0 { text(dice) } else { KONTEN[dice.bis(KONTEN.len() as u64) as usize].to_owned() };
+                    let (eintrag, betrag) = if dice.bis(6) == 0 {
+                        (wert(dice, 1), 0.0)
+                    } else {
+                        let (wert, betrag) = betragswert(dice);
+                        let mut felder = vec![("kosten".to_owned(), wert), ("tage".to_owned(), betragstafel(dice)), ("reparaturen".to_owned(), betragstafel(dice))];
+                        felder.truncate(3 - dice.bis(2) as usize);
+                        (JsonWert::Tafel(felder), betrag)
+                    };
+                    match konten.iter_mut().find(|(vorhanden, _)| *vorhanden == name) {
+                        Some(paar) => paar.1 = eintrag,
+                        None => konten.push((name.clone(), eintrag)),
+                    }
+                    kosten.insert(name, betrag);
+                }
+                JsonWert::Tafel(konten)
+            };
+            let gueltig = passt && matches!(konten, JsonWert::Tafel(_));
+            paare.push(("konten".into(), konten));
+            if dice.bis(4) == 0 {
+                paare.push((text(dice), wert(dice, 1)));
+            }
+            let erzeugt = JsonWert::Tafel(paare);
+            let roh = FORMEN[dice.bis(3) as usize].text(&erzeugt).into_bytes();
+            let roh = if dice.bis(4) == 0 { verderben(dice, roh) } else { roh };
+            let gelesen = JsonLeser::lesen(&roh).ok();
+            let gleich = gelesen.as_ref().is_some_and(|gelesen| JsonSchreiber::ZEILE.text(gelesen) == JsonSchreiber::ZEILE.text(&erzeugt));
+            let wirklich =
+                gelesen.is_some_and(|gelesen| matches!(gelesen.feld("monat"), Some(JsonWert::Text(monat)) if monat == "2026-12") && matches!(gelesen.feld("konten"), Some(JsonWert::Tafel(_))));
+            let modell = match (gleich, wirklich) {
+                (true, _) if gueltig => Some(kosten),
+                (_, false) => Some(BTreeMap::new()),
+                _ => None,
+            };
+            (roh, modell, wirklich)
+        }
+
+        #[test]
+        fn zufaellige_kassendateien_ergeben_immer_eine_gueltige_kasse() {
+            let mut dice = Dice::new(0x4B41_5353);
+            let ordner = super::ordner("kasse-zufall");
+            let (eigen, fremd) = (ordner.join("ki-kasse.json"), ordner.join("andere.json"));
+            let liste = Projektliste { datei: std::path::PathBuf::new(), daten: JsonLeser::lesen(BEISPIELE[2].1).expect("Projektliste") };
+            let (mut behalten, mut geleert, mut gerechnet) = (0_u64, 0_u64, 0_u64);
+            for runde in 0..Dice::rounds(1_500) {
+                let (roh, kosten, gueltig) = zufallskasse(&mut dice);
+                fs::write(&eigen, &roh).expect("schreiben");
+                let (andere_roh, andere_kosten, _) = zufallskasse(&mut dice);
+                fs::write(&fremd, &andere_roh).expect("schreiben");
+                let konto = KONTEN[dice.bis(KONTEN.len() as u64) as usize];
+                let mut kasse = KiKasse::oeffnen(&eigen, std::slice::from_ref(&fremd), konto, MITTWOCH);
+                for daten in kasse.kassen() {
+                    assert!(matches!(daten.feld("monat"), Some(JsonWert::Text(monat)) if monat == "2026-12"), "Runde {runde}");
+                    assert!(matches!(daten.feld("konten"), Some(JsonWert::Tafel(_))), "Runde {runde}");
+                }
+                if gueltig {
+                    behalten += 1;
+                    assert_eq!(JsonSchreiber::KASSE.text(&kasse.daten), JsonSchreiber::KASSE.text(&JsonLeser::lesen(&roh).expect("lesbar")), "Runde {runde}");
+                } else {
+                    geleert += 1;
+                    assert!(matches!(kasse.daten.feld("konten"), Some(JsonWert::Tafel(konten)) if konten.is_empty()), "Runde {runde}: {}", String::from_utf8_lossy(&roh));
+                }
+                let vorher = kasse.monat_kosten(None);
+                if let (Some(kosten), Some(andere_kosten)) = (kosten, andere_kosten) {
+                    gerechnet += 1;
+                    let soll = kosten.get(konto).copied().unwrap_or(0.0) + andere_kosten.get(konto).copied().unwrap_or(0.0);
+                    assert!((vorher - soll).abs() < 1e-9, "Runde {runde}: {vorher} statt {soll}");
+                    let alle: f64 = kosten.values().chain(andere_kosten.values()).sum();
+                    assert!((kasse.gesamt() - alle).abs() < 1e-6, "Runde {runde}");
+                }
+                for wert in [kasse.heute_kosten(), kasse.heute_reparaturen(), kasse.woche_kosten(), kasse.tagesgeld(&liste), kasse.wochengeld(&liste)] {
+                    assert!(wert.is_finite() && wert >= 0.0, "Runde {runde}: {wert}");
+                }
+                assert!(kasse.echt(&wert(&mut dice, 0)) >= kasse.gesamt(), "Runde {runde}");
+                assert!(matches!(kasse.lage(&liste), JsonWert::Tafel(paare) if paare.len() == 13));
+                let _ = kasse.sperre(&liste, &wert(&mut dice, 0), dice.bis(2) == 0);
+                let betrag = dice.bis(100_000) as f64 / 10_000.0;
+                let reparatur = dice.bis(2) == 0;
+                kasse.buchen_um(MITTWOCH, betrag, reparatur).expect("buchen");
+                let geschrieben = fs::read(&eigen).expect("lesen");
+                let gelesen = JsonLeser::lesen(&geschrieben).expect("eigene Kasse ist lesbar");
+                assert_eq!(JsonSchreiber::KASSE.text(&gelesen).as_bytes(), geschrieben, "Runde {runde}");
+                let nachher = KiKasse::oeffnen(&eigen, std::slice::from_ref(&fremd), konto, MITTWOCH);
+                assert!((nachher.monat_kosten(None) - vorher - betrag).abs() < 1e-3, "Runde {runde}: {vorher} + {betrag} ergibt {}", nachher.monat_kosten(None));
+                assert!(nachher.heute_kosten() >= betrag - 1e-3, "Runde {runde}");
+                if reparatur {
+                    assert!(nachher.heute_reparaturen() >= 1.0, "Runde {runde}");
+                }
+            }
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+            assert!(behalten > 0 && geleert > 0 && gerechnet > 0, "{behalten} behalten, {geleert} geleert, {gerechnet} gerechnet");
         }
     }
 }
