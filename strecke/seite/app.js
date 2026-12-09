@@ -2156,6 +2156,7 @@ class TowerView extends View {
     this.orders = new Map();
     this.budgets = new Map();
     this.waiting = new Map();
+    this.rulesSent = new Map();
     this.current = null;
     this.rulesNode = null;
     this.shown = null;
@@ -2987,6 +2988,9 @@ class TowerView extends View {
   proposal(project, ordered) {
     const vorschlag = project.regeln.vorschlag;
     const chip = (action, text, primary = false) => Dom.el('button', { class: `setup__chip${primary ? ' setup__chip--primary' : ''}`, type: 'button', dataset: { action }, text });
+    const sent = this.rulesSent.get(project.kennung);
+    if (sent && sent.mark !== TowerView.rulesMark(project)) this.rulesSent.delete(project.kennung);
+    else if (sent) return [Dom.el('div', { class: 'rules__note' }, [Dom.el('strong', { text: 'Wartet auf den Tower …' }), Dom.el('span', { class: 'setup__meta', text: TowerView.RULES_WAIT[sent.art] })])];
     if (vorschlag && vorschlag.status === 'läuft') return [Dom.el('div', { class: 'rules__note' }, [Dom.el('strong', { text: 'Opus sortiert die Regeln gerade ein …' }), Dom.el('span', { class: 'setup__meta', text: 'Das dauert ein paar Minuten. Du siehst das Ergebnis hier, bevor es gilt.' })])];
     if (vorschlag && vorschlag.status === 'vorschlag') {
       return [Dom.el('div', { class: 'rules__note rules__note--ready' }, [
@@ -3167,13 +3171,26 @@ class TowerView extends View {
     }
   }
 
+  static RULES_WAIT = {
+    ordnen: 'Dein Auftrag ist angekommen. Opus beginnt mit dem Einsortieren, sobald der Tower frei ist.',
+    uebernehmen: 'Wird übernommen, sobald der Tower frei ist.',
+    verwerfen: 'Wird verworfen, sobald der Tower frei ist.'
+  };
+
+  static rulesMark(project) {
+    const vorschlag = project.regeln && project.regeln.vorschlag;
+    return vorschlag ? `${vorschlag.status}|${(vorschlag.aenderungen || []).join('|')}|${vorschlag.grund || ''}` : '';
+  }
+
   async rulesRequest(target, art, message) {
     const project = this.current;
-    if (!project || target.hasAttribute('aria-busy')) return;
+    if (!project || target.hasAttribute('aria-busy') || this.rulesSent.has(project.kennung)) return;
     target.setAttribute('aria-busy', 'true');
     try {
       await this.app.api.post(`/regeln/${art}`, { projekt: project.kennung, art: `regeln-${art}` }, { key: `regeln-${art}` });
+      this.rulesSent.set(project.kennung, { art, mark: TowerView.rulesMark(project) });
       this.app.ui.toast.show(message, 'success');
+      this.redraw();
     } finally {
       target.removeAttribute('aria-busy');
     }
