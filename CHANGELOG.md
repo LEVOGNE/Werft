@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.24 (2026-12-09)
+
+- Neu: `werft lauf` führt Prüfen, Reparatur, Bauen und Nacharbeit in einem Durchgang aus, und `werft nacharbeit` startet die Nacharbeit gesondert.
+- Ein laufender Durchgang sperrt das Projekt, ein zweiter Start endet sofort ohne Fehler. Je Projekt gilt ein Takt von 110 Minuten, nur ein ausdrücklicher Prüfwunsch umgeht ihn.
+- Reparaturen sind nicht mehr auf 30 pro Tag begrenzt, sie werden nur noch gezählt.
+- Vor einem geplanten Server-Neustart pausiert der laufende Auftrag 45 Minuten vorher, und ein Abbruch per SIGTERM hinterlässt ihn ebenfalls sauber pausiert.
+
 ## 0.1.23 (2026-12-09)
 
 - Neu: Aufträge laufen jetzt über eine Warteschlange, die bis zu 20 Aufträge annimmt. Aufträge lassen sich freigeben, verwerfen und abbrechen.
