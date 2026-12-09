@@ -1195,11 +1195,21 @@ class Tresor(Domain):
     def anfrage(self, url, kopf):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=kopf), timeout=20) as antwort:
-                return antwort.status, json.loads(antwort.read() or b"{}")
+                status, inhalt = antwort.status, antwort.read()
         except urllib.error.HTTPError as fehler:
             return fehler.code, {}
-        except (OSError, ValueError) as fehler:
+        except OSError as fehler:
             return 0, {"fehler": str(fehler)}
+        try:
+            return status, json.loads(inhalt or b"{}")
+        except ValueError:
+            return status, {}
+
+    def schreibt(self, wert, repo):
+        anmeldung = base64.b64encode(f"x-access-token:{wert}".encode()).decode()
+        code, _ = self.anfrage(f"https://github.com/{repo}.git/info/refs?service=git-receive-pack",
+                               {"Authorization": f"Basic {anmeldung}", "User-Agent": "git/werft-tresor"})
+        return code == 200
 
     def konto(self, wert):
         code, daten = self.anfrage(f"{GitHub.API}/user", {"Authorization": f"Bearer {wert}", "User-Agent": "tower-tresor",
@@ -1211,13 +1221,12 @@ class Tresor(Domain):
             konto = self.konto(wert)
             return (True, f"funktioniert für {konto}") if konto else (False, "GitHub lehnt ab")
         if art == "github-token":
-            code, daten = self.anfrage(f"{GitHub.API}/repos/{repo or Projekt(projekt).repo}",
-                                       {"Authorization": f"Bearer {wert}", "User-Agent": "tower-tresor",
-                                        "Accept": "application/vnd.github+json"})
-            if code != 200:
-                return False, f"GitHub lehnt ab (Code {code})"
-            if not daten.get("permissions", {}).get("push"):
-                return False, "liest, darf aber nicht schreiben (Contents: Read and write fehlt)"
+            ziel = repo or Projekt(projekt).repo
+            if not self.konto(wert):
+                return False, "GitHub lehnt den Token ab"
+            if not self.schreibt(wert, ziel):
+                return False, (f"angemeldet, darf aber nicht in {ziel} schreiben: im Token das Repo freigeben "
+                               "und Contents auf Read and write stellen")
             return True, "funktioniert, darf schreiben"
         if art == "crates-token":
             return None, "liegt drin, crates.io prüft ihn erst beim Veröffentlichen"
