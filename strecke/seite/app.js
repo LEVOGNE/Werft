@@ -2324,7 +2324,7 @@ class TowerView extends View {
     this.drawn = stamp;
     Dom.morph(this.rail, [
       Dom.el('button', { class: 'rail__total', type: 'button', dataset: { action: 'console.zeigen' }, 'aria-label': 'Kosten aus der Claude Console' }, [
-        Dom.el('span', { class: 'rail__money' }, [Dom.el('strong', { text: Format.number(gesamt.rest, 2) }), Dom.el('span', { class: 'setup__meta', text: ` / ${Format.number(gesamt.budget, 0)} $` })]),
+        Dom.el('span', { class: 'rail__money' }, [Dom.el('strong', { class: `rail__rest rail__rest--${gesamt.rest <= 0 ? 'danger' : gesamt.rest < gesamt.budget * 0.1 ? 'warning' : 'success'}`, text: Format.number(gesamt.rest, 2) }),Dom.el('span', { class: 'setup__meta', text: ` / ${Format.number(gesamt.budget, 0)} $` })]),
         Dom.el('span', { class: 'rail__source' }, [
           this.dot(gesamt.console.ok ? 'verbunden' : 'Fehler'),
           gesamt.console.ok ? 'verbunden' : 'nicht verbunden'

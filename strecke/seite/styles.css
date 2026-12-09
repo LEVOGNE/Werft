@@ -1423,6 +1423,18 @@ html[data-form="tv"] :focus-visible {
   white-space: nowrap;
 }
 
+.rail__rest--success {
+  color: var(--color-success);
+}
+
+.rail__rest--warning {
+  color: var(--color-warning);
+}
+
+.rail__rest--danger {
+  color: var(--color-danger);
+}
+
 .rail__source {
   display: inline-flex;
   align-items: center;
