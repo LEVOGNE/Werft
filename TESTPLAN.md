@@ -22,7 +22,7 @@ Rückgabe 0 nur ohne Befund (rot, abgebrochen, unsicher, nicht möglich, beschä
 | Crates | eine: `werft` (`src/main.rs`, Binärprogramm), keine Features, keine `build.rs`, kein `rust-toolchain.toml` |
 | Plattform | Linux x86_64 (Tower), Toolchain stable über rustup |
 | Modulabhängigkeiten | eine Datei, Kette `Foundation` → `Storage` → `Domain` → `Interface` → `Control`, der Compiler prüft die Schicht-Traits |
-| Vorhandene Tests | Rust: `tests::fundament` (Befehlsnamen, Regeln von `Command`). JavaScript: `tests/ordnung.test.mjs` (Wächter), `tests/vertrag.test.mjs` (Vertrag gegen laufenden Server) |
+| Vorhandene Tests | Rust: `tests::fundament` (Befehlsnamen, Regeln von `Command`, `Ort`, `Uhr`, `Dice`). JavaScript: `tests/ordnung.test.mjs` (Wächter), `tests/vertrag.test.mjs` (Vertrag gegen laufenden Server) |
 | Kritische Bereiche | Leser von JSON, Briefen und Einstellungen (entstehen mit Teil 2), Persistenz (atomares Schreiben von Briefen, Zustand, Tagebuch), Sitzungen und CSRF im Server |
 | `unsafe`, FFI | keines. Mit dem ersten `unsafe` entsteht der Bereich `miri` (`cargo +nightly miri test -- <bereich>::`, nur über diesen Bereich, mit Zeitgrenze) |
 | Eigene Synchronisation | keine eigene; `Throttle` nutzt `Mutex` aus der Standardbibliothek |
@@ -34,7 +34,7 @@ Rust-Tests liegen in `src/main.rs` unter `mod tests` mit je einem Untermodul je 
 | Bereich | Prüft | Befehle | Eingaben (Abdruck) | Hängt ab von | Höchstalter |
 | --- | --- | --- | --- | --- | --- |
 | `form` | Format und Lint der ganzen Crate | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` | Rust-Eingaben | Toolchain | 7 Tage |
-| `fundament` | `Foundation`: `Command`, `Rule`, ab Teil 2 `Ort`, `Einstellungen`, `Uhr` | `cargo test -- tests::fundament::` | Rust-Eingaben | Toolchain | 7 Tage |
+| `fundament` | `Foundation`: `Command`, `Rule`, `Ort`, `Uhr`, `Dice`, ab Teil 2 `Einstellungen` | `cargo test -- tests::fundament::` | Rust-Eingaben | Toolchain | 7 Tage |
 | `speicher` | `Storage`: ab Teil 2 `Tagebuch`, `Zustand`, `Briefkasten`, `Projektliste`, `KiKasse`, Rundreise schreiben/lesen | `cargo test -- tests::speicher::` | Rust-Eingaben | `fundament` | 7 Tage |
 | `leser` | Leser von JSON, Briefen und Einstellungen: Eigenschafts- und Fuzz-Tests über `Dice`, Beispieldateien gemeinsam mit Python | `cargo test -- tests::leser::` | Rust-Eingaben | `fundament`, `speicher` | **7 Tage** |
 | `server` | Schnittstelle: Sicherheitskopf, CSRF, Fehlerformat, Routen als Befehle | `cargo test -- tests::server::` | Rust-Eingaben | alle darunter | 7 Tage |
@@ -69,7 +69,7 @@ Ein Bereich ohne Test (Ergebnis `leer`) gilt nie als grün, bleibt fällig und w
 
 - Alle Läufe bauen in `pruefstand/target`, nie in den `target/` der Entwicklung.
 - Nur ein rechenintensiver Schwerpunkt gleichzeitig: Die Bereiche laufen nacheinander, die Sperre verhindert parallele Läufe.
-- Zufall: Der Bereich `leser` bekommt `WERFT_FUZZ_ROUNDS` (quick 1, nightly 16, full 4). In `nightly` und `full` kommt `WERFT_FUZZ_SEED` dazu; das Skript zählt den Startwert nach jedem grünen Lauf fort, so wird auch unveränderter Code weiter untersucht. `Dice` liest beide Werte (entsteht mit den ersten Eigenschaftstests).
+- Zufall: Der Bereich `leser` bekommt `WERFT_FUZZ_ROUNDS` (quick 1, nightly 16, full 4). In `nightly` und `full` kommt `WERFT_FUZZ_SEED` dazu; das Skript zählt den Startwert nach jedem grünen Lauf fort, so wird auch unveränderter Code weiter untersucht. `Dice` (nur im Testbau, `#[cfg(test)]`) liest beide Werte: `Dice::new(basis)` startet ohne `WERFT_FUZZ_SEED` bitgleich bei `basis`, `Dice::rounds(basis)` multipliziert mit `WERFT_FUZZ_ROUNDS` (Standard 1). Ungültige Werte oder 0 Runden lassen den Test scheitern, nie still überspringen.
 - Benches gibt es noch nicht. Sie laufen getrennt, nie in diesen Profilen.
 
 ## Laufstatus
