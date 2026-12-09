@@ -1033,6 +1033,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1242,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "werft"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "axum",
  "getrandom 0.4.3",
@@ -1253,6 +1263,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "tracing",

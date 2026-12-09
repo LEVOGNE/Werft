@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use axum::serve::{Listener, ListenerExt};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -33,6 +34,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::Semaphore,
 };
+use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tower_http::{
     catch_panic::CatchPanicLayer,
@@ -757,6 +759,7 @@ struct Ort {
     heim: PathBuf,
     port: u16,
     code: PathBuf,
+    tls: PathBuf,
 }
 
 #[cfg_attr(not(test), expect(dead_code))]
@@ -807,7 +810,18 @@ impl Ort {
 
     fn umgebung() -> Result<Self, String> {
         let code = env::current_exe().and_then(fs::canonicalize).ok().and_then(|programm| programm.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from(Self::PROGRAMM));
-        Self::aus(env::var_os("HOME"), env::var_os("WERFT_PORT"), code)
+        Self::aus(env::var_os("HOME"), env::var_os("WERFT_PORT"), code).map(|ort| ort.mit_tls(env::var_os("WERFT_TLS")))
+    }
+
+    fn mit_tls(mut self, tls: Option<OsString>) -> Self {
+        if let Some(tls) = tls.filter(|tls| !tls.is_empty()) {
+            self.tls = PathBuf::from(tls);
+        }
+        self
+    }
+
+    fn tls(&self) -> &Path {
+        &self.tls
     }
 
     fn aus(heim: Option<OsString>, port: Option<OsString>, code: PathBuf) -> Result<Self, String> {
@@ -820,7 +834,7 @@ impl Ort {
             None => Self::STANDARDPORT,
             Some(roh) => roh.to_str().and_then(|text| text.trim().parse().ok()).ok_or_else(|| format!("WERFT_PORT ist keine gültige Portnummer: {}", roh.to_string_lossy()))?,
         };
-        Ok(Self { heim, port, code })
+        Ok(Self { heim, port, code, tls: PathBuf::from(Self::TLS) })
     }
 
     fn fest(pfad: &'static str) -> &'static Path {
@@ -2552,6 +2566,180 @@ impl<P: Prozess> Git<P> {
         self.aufruf(&["reset", "--quiet", "--hard", &ziel], None)?;
         self.aufruf(&["clean", "-fdq"], None)?;
         Ok(())
+    }
+}
+
+struct Zertifikat<P: Prozess = Prozesse> {
+    ordner: PathBuf,
+    adresse: String,
+    prozess: P,
+}
+
+impl<P: Prozess> Part for Zertifikat<P> {
+    type Level = Tier<1>;
+    const NAME: &'static str = "Zertifikat";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Der Ordner der Zertifikate ist angegeben", holds: |zertifikat| !zertifikat.ordner.as_os_str().is_empty() },
+        Rule { text: "Die Adresse des Zertifikats ist eine IP-Adresse", holds: |zertifikat| Netz::adresse(&zertifikat.adresse).is_some() },
+    ];
+}
+
+impl<P: Prozess> Foundation for Zertifikat<P> {}
+
+impl Zertifikat {
+    fn fuer(ort: &Ort) -> Self {
+        let einstellungen = Einstellungen::laden();
+        let adresse = match einstellungen.wert("adresse") {
+            Some(JsonWert::Text(text)) => text.clone(),
+            _ => Einstellungen::ADRESSE.to_string(),
+        };
+        Self::mit(ort.tls(), adresse, Prozesse)
+    }
+}
+
+impl<P: Prozess> Zertifikat<P> {
+    const TAGE: u32 = 397;
+    const CA_TAGE: u32 = 3650;
+    const ERNEUERN: u64 = 30 * 86_400;
+    const ZEIT: Duration = Duration::from_secs(60);
+    const PROTOKOLL: &'static [u8] = b"http/1.1";
+
+    fn mit(ordner: impl Into<PathBuf>, adresse: impl Into<String>, prozess: P) -> Self {
+        Self { ordner: ordner.into(), adresse: adresse.into(), prozess }
+    }
+
+    fn pfad(&self, name: &str) -> PathBuf {
+        self.ordner.join(name)
+    }
+
+    fn text(&self, name: &str) -> String {
+        self.pfad(name).to_string_lossy().into_owned()
+    }
+
+    fn openssl(&self, argumente: &[&str]) -> Result<Ausgabe, Fehlschlag> {
+        Befehl::neu(std::iter::once("openssl").chain(argumente.iter().copied())).mit_zeit(Self::ZEIT).roh(&self.prozess)
+    }
+
+    fn openssl_gelingt(&self, argumente: &[&str]) -> Result<(), Fehlschlag> {
+        let befehl = Befehl::neu(std::iter::once("openssl").chain(argumente.iter().copied())).mit_zeit(Self::ZEIT);
+        befehl.ausfuehren(&self.prozess).map(|_| ())
+    }
+
+    fn datei(wo: &Path, grund: impl ToString) -> Fehlschlag {
+        Fehlschlag::Ordner { wo: wo.to_string_lossy().into_owned(), grund: grund.to_string() }
+    }
+
+    fn gueltig(&self) -> Result<bool, Fehlschlag> {
+        if !self.pfad("server.crt").is_file() {
+            return Ok(false);
+        }
+        let frist = Self::ERNEUERN.to_string();
+        Ok(self.openssl(&["x509", "-checkend", &frist, "-noout", "-in", &self.text("server.crt")])?.code == 0)
+    }
+
+    fn ordner_anlegen(&self) -> Result<(), Fehlschlag> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.ordner).map_err(|grund| Self::datei(&self.ordner, grund))
+    }
+
+    fn zertifizierungsstelle(&self) -> Result<(), Fehlschlag> {
+        let schluessel = self.text("ca.key");
+        self.openssl_gelingt(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", &schluessel])?;
+        let tage = Self::CA_TAGE.to_string();
+        self.openssl_gelingt(&[
+            "req",
+            "-x509",
+            "-new",
+            "-key",
+            &schluessel,
+            "-sha256",
+            "-days",
+            &tage,
+            "-subj",
+            "/CN=Werft CA/O=Werft",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-out",
+            &self.text("ca.crt"),
+        ])?;
+        Self::log("zertifizierungsstelle", &[("wo", &self.ordner.to_string_lossy()), ("ergebnis", "eigene Zertifizierungsstelle angelegt")]);
+        Ok(())
+    }
+
+    fn sicherstellen(&self) -> Result<bool, Fehlschlag> {
+        let gebrochen = self.broken();
+        if !gebrochen.is_empty() {
+            return Err(Fehlschlag::Start { kopf: "openssl".into(), grund: gebrochen.join("; ") });
+        }
+        self.ordner_anlegen()?;
+        if !self.pfad("ca.key").is_file() {
+            self.zertifizierungsstelle()?;
+        }
+        if self.gueltig()? {
+            return Ok(false);
+        }
+        let erweiterung = self.pfad("server.ext");
+        let inhalt = format!("basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:{}\n", self.adresse);
+        fs::write(&erweiterung, inhalt).map_err(|grund| Self::datei(&erweiterung, grund))?;
+        let (schluessel, anfrage, zertifikat) = (self.text("server.key.neu"), self.text("server.csr"), self.text("server.crt.neu"));
+        self.openssl_gelingt(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", &schluessel])?;
+        self.openssl_gelingt(&["req", "-new", "-key", &schluessel, "-subj", &format!("/CN={}", self.adresse), "-out", &anfrage])?;
+        let tage = Self::TAGE.to_string();
+        self.openssl_gelingt(&[
+            "x509",
+            "-req",
+            "-in",
+            &anfrage,
+            "-CA",
+            &self.text("ca.crt"),
+            "-CAkey",
+            &self.text("ca.key"),
+            "-CAcreateserial",
+            "-days",
+            &tage,
+            "-sha256",
+            "-extfile",
+            &self.text("server.ext"),
+            "-out",
+            &zertifikat,
+        ])?;
+        for name in ["server.key", "server.crt"] {
+            let neu = self.pfad(&format!("{name}.neu"));
+            fs::set_permissions(&neu, fs::Permissions::from_mode(0o600)).map_err(|grund| Self::datei(&neu, grund))?;
+            fs::rename(&neu, self.pfad(name)).map_err(|grund| Self::datei(&neu, grund))?;
+        }
+        Self::log("serverzertifikat", &[("wo", &self.text("server.crt")), ("ergebnis", "Serverzertifikat erneuert")]);
+        Ok(true)
+    }
+
+    fn stempel(&self) -> io::Result<SystemTime> {
+        fs::metadata(self.pfad("server.crt")).and_then(|daten| daten.modified())
+    }
+
+    fn konfiguration(&self) -> Result<tokio_rustls::rustls::ServerConfig, String> {
+        use tokio_rustls::rustls::{
+            ServerConfig,
+            crypto::aws_lc_rs,
+            pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+            version,
+        };
+        let (crt, key) = (self.pfad("server.crt"), self.pfad("server.key"));
+        let kette =
+            CertificateDer::pem_file_iter(&crt).map_err(|fehler| format!("{}: {fehler}", crt.display()))?.collect::<Result<Vec<_>, _>>().map_err(|fehler| format!("{}: {fehler}", crt.display()))?;
+        if kette.is_empty() {
+            return Err(format!("{}: kein Zertifikat enthalten", crt.display()));
+        }
+        let schluessel = PrivateKeyDer::from_pem_file(&key).map_err(|fehler| format!("{}: {fehler}", key.display()))?;
+        let mut konfiguration = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_protocol_versions(&[&version::TLS13, &version::TLS12])
+            .map_err(|fehler| fehler.to_string())?
+            .with_no_client_auth()
+            .with_single_cert(kette, schluessel)
+            .map_err(|fehler| fehler.to_string())?;
+        konfiguration.alpn_protocols = vec![Self::PROTOKOLL.to_vec()];
+        Ok(konfiguration)
     }
 }
 
@@ -14534,18 +14722,28 @@ impl Bedienung {
         Seitenanfrage::senden(request.method(), teile)
     }
 
-    async fn starten(adresse: &str, seite: Seite) -> Result<(), String> {
+    async fn starten<P: Prozess + Send + Sync>(adresse: &str, seite: Seite, zertifikat: Zertifikat<P>) -> Result<(), String> {
         let gebrochen = seite.broken();
         if !gebrochen.is_empty() {
             return Err(format!("Seite ungültig: {}.", gebrochen.join("; ")));
         }
-        let listener = tokio::net::TcpListener::bind(adresse).await.map_err(|fehler| format!("Adresse nicht verfügbar ({adresse}): {fehler}"))?;
-        Self::log("start", &[("wo", adresse), ("ergebnis", "Seite lauscht")]);
+        let gebrochen = zertifikat.broken();
+        if !gebrochen.is_empty() {
+            return Err(format!("Zertifikat ungültig: {}.", gebrochen.join("; ")));
+        }
+        let tcp = tokio::net::TcpListener::bind(adresse).await.map_err(|fehler| format!("Adresse nicht verfügbar ({adresse}): {fehler}"))?;
+        let kontext = Arc::new(TlsKontext::neu(zertifikat));
+        kontext.annehmer().await.map_err(|fehler| format!("Zertifikat nicht ladbar: {fehler}"))?;
+        let listener = TlsListener::starten(tcp, kontext).map_err(|fehler| format!("Adresse nicht verfügbar ({adresse}): {fehler}"))?;
+        Self::log("start", &[("wo", adresse), ("ergebnis", "Seite lauscht über TLS")]);
         Self::dienen(listener, Self::router(seite), Self::abschalten()).await
     }
 
-    async fn dienen(listener: tokio::net::TcpListener, router: Router, ende: impl std::future::Future<Output = ()> + Send + 'static) -> Result<(), String> {
-        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(ende).await.map_err(|fehler| format!("Server beendet mit Fehler: {fehler}"))
+    async fn dienen<L: Listener<Addr = SocketAddr>>(listener: L, router: Router, ende: impl std::future::Future<Output = ()> + Send + 'static) -> Result<(), String> {
+        axum::serve(listener.tap_io(|_| {}), router.into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(ende)
+            .await
+            .map_err(|fehler| format!("Server beendet mit Fehler: {fehler}"))
     }
 
     async fn abschalten() {
@@ -14575,15 +14773,165 @@ impl SeiteBefehl {
             return Err(Self::USAGE.into());
         }
         let ort = Ort::umgebung()?;
-        let seite = Seite::neu(ort.seite(), PathBuf::from(Ort::TLS));
+        let zertifikat = Zertifikat::fuer(&ort);
+        if zertifikat.sicherstellen().map_err(|fehler| format!("Zertifikat konnte nicht erneuert werden: {fehler}"))? {
+            Self::log("zertifikat", &[("ergebnis", "Zertifikat der Seite erneuert")]);
+        }
+        let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf());
         let adresse = format!("{}:{}", Self::ADRESSE, ort.port());
         let laufzeit = tokio::runtime::Handle::try_current().map_err(|fehler| format!("Keine Laufzeit: {fehler}"))?;
-        tokio::task::block_in_place(|| laufzeit.block_on(Bedienung::starten(&adresse, seite)))?;
+        tokio::task::block_in_place(|| laufzeit.block_on(Bedienung::starten(&adresse, seite, zertifikat)))?;
         Ok(0)
     }
 }
 
-parts!(Interface = 5: Seitenanfrage, Bedienung, SeiteBefehl);
+struct TlsStand {
+    geprueft: Instant,
+    stempel: Option<SystemTime>,
+    annehmer: Option<TlsAcceptor>,
+}
+
+struct TlsKontext<P: Prozess + Send + Sync = Prozesse> {
+    zertifikat: Zertifikat<P>,
+    stand: Mutex<TlsStand>,
+    takt: Duration,
+}
+
+impl<P: Prozess + Send + Sync> Part for TlsKontext<P> {
+    type Level = Tier<5>;
+    const NAME: &'static str = "TlsKontext";
+    const RULES: &'static [Rule<Self>] =
+        &[Rule { text: "Die Prüfung des Zertifikats liegt höchstens einen Tag auseinander", holds: |kontext| !kontext.takt.is_zero() && kontext.takt <= TlsKontext::<P>::TAG }];
+}
+
+impl<P: Prozess + Send + Sync> Interface for TlsKontext<P> {}
+
+impl<P: Prozess + Send + Sync> TlsKontext<P> {
+    const TAG: Duration = Duration::from_secs(86_400);
+
+    fn neu(zertifikat: Zertifikat<P>) -> Self {
+        let stand = TlsStand { geprueft: Instant::now(), stempel: None, annehmer: None };
+        Self { zertifikat, stand: Mutex::new(stand), takt: Self::TAG }
+    }
+
+    fn vorbereiten(&self, stand: &mut TlsStand) {
+        if stand.geprueft.elapsed() <= self.takt {
+            return;
+        }
+        stand.geprueft = Instant::now();
+        match self.zertifikat.sicherstellen() {
+            Ok(true) => Self::log("erneuert", &[("ergebnis", "Serverzertifikat erneuert")]),
+            Ok(false) => {}
+            Err(fehler) => Self::log("erneuern", &[("ergebnis", &format!("Zertifikat konnte nicht erneuert werden: {fehler}"))]),
+        }
+    }
+
+    fn nachladen(&self, stand: &mut TlsStand) {
+        let geladen = self.zertifikat.stempel().map_err(|fehler| fehler.to_string()).and_then(|stempel| {
+            if stand.stempel == Some(stempel) && stand.annehmer.is_some() {
+                return Ok(None);
+            }
+            self.zertifikat.konfiguration().map(|konfiguration| Some((stempel, TlsAcceptor::from(Arc::new(konfiguration)))))
+        });
+        match geladen {
+            Ok(Some((stempel, annehmer))) => {
+                (stand.stempel, stand.annehmer) = (Some(stempel), Some(annehmer));
+                Self::log("geladen", &[("wo", &self.zertifikat.text("server.crt")), ("ergebnis", "Zertifikat neu geladen")]);
+            }
+            Ok(None) => {}
+            Err(fehler) => Self::log("laden", &[("wo", &self.zertifikat.text("server.crt")), ("ergebnis", &fehler)]),
+        }
+    }
+
+    fn aktuell(&self) -> Result<TlsAcceptor, String> {
+        let mut stand = self.stand.lock().unwrap_or_else(PoisonError::into_inner);
+        self.vorbereiten(&mut stand);
+        self.nachladen(&mut stand);
+        stand.annehmer.clone().ok_or_else(|| "Es ist kein ladbares Zertifikat vorhanden".to_string())
+    }
+
+    async fn annehmer(self: &Arc<Self>) -> Result<TlsAcceptor, String> {
+        let kontext = Arc::clone(self);
+        tokio::task::spawn_blocking(move || kontext.aktuell()).await.map_err(|fehler| fehler.to_string())?
+    }
+}
+
+struct TlsListener {
+    angenommen: tokio::sync::mpsc::Receiver<(TlsStrom, SocketAddr)>,
+    adresse: SocketAddr,
+}
+
+type TlsStrom = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+
+impl Listener for TlsListener {
+    type Io = TlsStrom;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.angenommen.recv().await {
+            Some(verbindung) => verbindung,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(self.adresse)
+    }
+}
+
+impl TlsListener {
+    const HANDSCHLAG: Duration = Duration::from_secs(10);
+    const ATEMPAUSE: Duration = Duration::from_millis(100);
+    const WARTESCHLANGE: usize = 128;
+
+    fn starten<P: Prozess + Send + Sync>(tcp: tokio::net::TcpListener, kontext: Arc<TlsKontext<P>>) -> io::Result<Self> {
+        let adresse = tcp.local_addr()?;
+        let (sender, angenommen) = tokio::sync::mpsc::channel(Self::WARTESCHLANGE);
+        tokio::spawn(Self::annehmen(tcp, kontext, sender));
+        Ok(Self { angenommen, adresse })
+    }
+
+    async fn annehmen<P: Prozess + Send + Sync>(tcp: tokio::net::TcpListener, kontext: Arc<TlsKontext<P>>, sender: tokio::sync::mpsc::Sender<(TlsStrom, SocketAddr)>) {
+        loop {
+            tokio::select! {
+                () = sender.closed() => break,
+                angenommen = tcp.accept() => match angenommen {
+                    Ok((strom, adresse)) => {
+                        tokio::spawn(Self::handschlag(strom, adresse, Arc::clone(&kontext), sender.clone(), Self::HANDSCHLAG));
+                    }
+                    Err(fehler) => {
+                        Self::log("annehmen", &[("ergebnis", &fehler.to_string())]);
+                        tokio::time::sleep(Self::ATEMPAUSE).await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handschlag<P: Prozess + Send + Sync>(
+        strom: tokio::net::TcpStream,
+        adresse: SocketAddr,
+        kontext: Arc<TlsKontext<P>>,
+        sender: tokio::sync::mpsc::Sender<(TlsStrom, SocketAddr)>,
+        frist: Duration,
+    ) {
+        let beginn = Instant::now();
+        let ergebnis = tokio::time::timeout(frist, async {
+            let annehmer = kontext.annehmer().await?;
+            annehmer.accept(strom).await.map_err(|fehler| fehler.to_string())
+        })
+        .await
+        .unwrap_or_else(|_| Err(format!("Zeitlimit {} ms überschritten", frist.as_millis())));
+        match ergebnis {
+            Ok(tls) => {
+                let _ = sender.send((tls, adresse)).await;
+            }
+            Err(fehler) => Self::log("handschlag", &[("wo", &adresse.ip().to_string()), ("dauer", &format!("{:.1} ms", beginn.elapsed().as_secs_f64() * 1000.0)), ("ergebnis", &fehler)]),
+        }
+    }
+}
+
+parts!(Interface = 5: Seitenanfrage, Bedienung, SeiteBefehl, TlsStand, TlsListener);
 
 struct Server;
 
@@ -14724,10 +15072,10 @@ mod tests {
 
         use crate::{
             Ausgabe, Befehl, Command, Crates, Dice, Einstellungen, EinstellungenBefehl, Fehlschlag, Foundation, Gesuch, Git, GitHub, Https, JsonLeser, JsonSchreiber, JsonWert, Log, Netz, Netzfehler,
-            Ort, Part, Prozess, Prozesse, Secret, Sprache, Tier, Uhr,
+            Ort, Part, Prozess, Prozesse, Secret, Sprache, Tier, Uhr, Zertifikat,
         };
 
-        use super::Netzattrappe;
+        use super::{Netzattrappe, Opensslattrappe};
 
         fn command(name: &str, path: &str) -> Command {
             Command { name: name.into(), path: path.into(), route: axum::routing::get(|| async {}) }
@@ -15942,6 +16290,189 @@ mod tests {
                 assert_eq!(Crates::<Https>::adresse(name), format!("https://crates.io/api/v1/crates/{soll}"));
             }
         }
+
+        fn zertifikat(name: &str, adresse: &str, attrappe: &Opensslattrappe) -> (Zertifikat<Opensslattrappe>, PathBuf) {
+            let ordner = crate::tests::ordner(name).join("tls");
+            (Zertifikat::mit(ordner.clone(), adresse, attrappe.clone()), ordner)
+        }
+
+        fn aufruf(teile: &[&str]) -> Vec<String> {
+            std::iter::once("openssl").chain(teile.iter().copied()).map(String::from).collect()
+        }
+
+        fn modus(pfad: &Path) -> u32 {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::metadata(pfad).expect("Datei").permissions().mode() & 0o777
+        }
+
+        fn neu_aufrufe(d: &str, adresse: &str) -> Vec<Vec<String>> {
+            let pfad = |name: &str| format!("{d}/{name}");
+            vec![
+                aufruf(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", &pfad("ca.key")]),
+                aufruf(&[
+                    "req",
+                    "-x509",
+                    "-new",
+                    "-key",
+                    &pfad("ca.key"),
+                    "-sha256",
+                    "-days",
+                    "3650",
+                    "-subj",
+                    "/CN=Werft CA/O=Werft",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-addext",
+                    "keyUsage=critical,keyCertSign,cRLSign",
+                    "-out",
+                    &pfad("ca.crt"),
+                ]),
+                aufruf(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", &pfad("server.key.neu")]),
+                aufruf(&["req", "-new", "-key", &pfad("server.key.neu"), "-subj", &format!("/CN={adresse}"), "-out", &pfad("server.csr")]),
+                aufruf(&[
+                    "x509",
+                    "-req",
+                    "-in",
+                    &pfad("server.csr"),
+                    "-CA",
+                    &pfad("ca.crt"),
+                    "-CAkey",
+                    &pfad("ca.key"),
+                    "-CAcreateserial",
+                    "-days",
+                    "397",
+                    "-sha256",
+                    "-extfile",
+                    &pfad("server.ext"),
+                    "-out",
+                    &pfad("server.crt.neu"),
+                ]),
+            ]
+        }
+
+        #[test]
+        fn zertifikat_legt_stelle_und_server_mit_den_argumenten_von_python_an() {
+            let attrappe = Opensslattrappe::neu(false);
+            let (zertifikat, ordner) = zertifikat("zertifikat-neu", "10.0.0.5", &attrappe);
+            assert!(zertifikat.broken().is_empty());
+            assert!(zertifikat.sicherstellen().expect("anlegen"));
+            assert_eq!(attrappe.aufrufe(), neu_aufrufe(&ordner.to_string_lossy(), "10.0.0.5"));
+            assert_eq!(
+                fs::read_to_string(ordner.join("server.ext")).expect("Erweiterung"),
+                "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:10.0.0.5\n"
+            );
+            for name in ["ca.key", "ca.crt", "server.key", "server.crt"] {
+                assert!(ordner.join(name).is_file(), "{name}");
+            }
+            for name in ["server.key.neu", "server.crt.neu"] {
+                assert!(!ordner.join(name).exists(), "{name} bleibt nicht liegen");
+            }
+            assert_eq!((modus(&ordner), modus(&ordner.join("server.key")), modus(&ordner.join("server.crt"))), (0o700, 0o600, 0o600));
+            assert!(fs::read_to_string(ordner.join("server.key")).expect("Schlüssel").starts_with("ATTRAPPE ecparam"));
+            assert!(fs::read_to_string(ordner.join("server.crt")).expect("Zertifikat").starts_with("ATTRAPPE x509"));
+        }
+
+        #[test]
+        fn zertifikat_gueltig_bleibt_unberuehrt_ablaufend_wird_ersetzt_ohne_neue_stelle() {
+            let attrappe = Opensslattrappe::neu(false);
+            let (zertifikat, ordner) = zertifikat("zertifikat-pruefen", "10.0.0.5", &attrappe);
+            zertifikat.sicherstellen().expect("anlegen");
+            let stelle = fs::read(ordner.join("ca.key")).expect("ca.key");
+            let alt = fs::read(ordner.join("server.crt")).expect("alt");
+            let d = ordner.to_string_lossy();
+            let frist = aufruf(&["x509", "-checkend", "2592000", "-noout", "-in", &format!("{d}/server.crt")]);
+            attrappe.aufrufe.lock().expect("Sperre").clear();
+            assert!(!zertifikat.sicherstellen().expect("gültig"));
+            assert_eq!(attrappe.aufrufe(), vec![frist.clone()], "nur die Prüfung der Frist von dreißig Tagen");
+            attrappe.pruefung.store(1, std::sync::atomic::Ordering::SeqCst);
+            fs::write(ordner.join("server.crt"), "ALT").expect("alt");
+            attrappe.aufrufe.lock().expect("Sperre").clear();
+            assert!(zertifikat.sicherstellen().expect("erneuern"));
+            let aufrufe = attrappe.aufrufe();
+            assert_eq!(aufrufe[0], frist);
+            assert_eq!(&aufrufe[1..], &neu_aufrufe(&d, "10.0.0.5")[2..], "Zertifizierungsstelle bleibt");
+            assert_eq!(fs::read(ordner.join("ca.key")).expect("ca.key"), stelle);
+            assert_ne!(fs::read(ordner.join("server.crt")).expect("neu"), b"ALT");
+            assert_ne!(alt, b"ALT");
+        }
+
+        #[test]
+        fn zertifikat_scheitert_ohne_das_alte_zu_zerstoeren() {
+            let mut attrappe = Opensslattrappe::neu(false);
+            attrappe.pruefung.store(1, std::sync::atomic::Ordering::SeqCst);
+            let (_, ordner) = zertifikat("zertifikat-scheitert", "10.0.0.5", &attrappe);
+            fs::create_dir_all(&ordner).expect("Ordner");
+            for name in ["ca.key", "ca.crt"] {
+                fs::write(ordner.join(name), "STELLE").expect("Stelle");
+            }
+            for name in ["server.key", "server.crt"] {
+                fs::write(ordner.join(name), "ALT").expect("alt");
+            }
+            attrappe.scheitert_bei = Some("-req");
+            let zertifikat = Zertifikat::mit(ordner.clone(), "10.0.0.5", attrappe.clone());
+            let fehler = zertifikat.sicherstellen().expect_err("x509 scheitert");
+            assert!(matches!(&fehler, Fehlschlag::Code { meldung, .. } if meldung.contains("Absicht im Test")), "{fehler}");
+            for name in ["server.key", "server.crt"] {
+                assert_eq!(fs::read_to_string(ordner.join(name)).expect("alt"), "ALT", "{name} bleibt unversehrt");
+            }
+            attrappe.scheitert_bei = Some("ecparam");
+            let zertifikat = Zertifikat::mit(ordner.clone(), "10.0.0.5", attrappe);
+            assert!(zertifikat.sicherstellen().is_err());
+            assert_eq!(fs::read_to_string(ordner.join("server.crt")).expect("alt"), "ALT");
+        }
+
+        #[test]
+        fn zertifikat_ohne_ip_oder_ordner_ruft_nie_openssl() {
+            for (ordner, adresse, regel) in [
+                ("/tmp/x", "kein-ip", "Die Adresse des Zertifikats ist eine IP-Adresse"),
+                ("/tmp/x", "1.2.3.4/CN=x", "Die Adresse des Zertifikats ist eine IP-Adresse"),
+                ("/tmp/x", "", "Die Adresse des Zertifikats ist eine IP-Adresse"),
+                ("", "127.0.0.1", "Der Ordner der Zertifikate ist angegeben"),
+            ] {
+                let attrappe = Opensslattrappe::neu(false);
+                let zertifikat = Zertifikat::mit(ordner, adresse, attrappe.clone());
+                assert_eq!(zertifikat.broken(), vec![regel], "{adresse:?}");
+                assert!(zertifikat.sicherstellen().is_err());
+                assert!(attrappe.aufrufe().is_empty(), "{adresse:?}: kein Aufruf");
+            }
+        }
+
+        #[test]
+        fn zertifikat_mit_echtem_openssl_ist_gueltig_ladbar_und_prueft_den_schluessel() {
+            let attrappe = Opensslattrappe::neu(true);
+            let (zertifikat, ordner) = zertifikat("zertifikat-echt", "127.0.0.1", &attrappe);
+            assert!(zertifikat.sicherstellen().expect("anlegen"));
+            assert!(!zertifikat.sicherstellen().expect("gültig"), "zweiter Lauf ändert nichts");
+            assert!(zertifikat.gueltig().expect("Prüfung"));
+            let konfiguration = zertifikat.konfiguration().expect("ladbar");
+            assert_eq!(konfiguration.alpn_protocols, vec![b"http/1.1".to_vec()]);
+            assert!(fs::read_to_string(ordner.join("server.key")).expect("Schlüssel").contains("PRIVATE KEY"));
+            let zweite = zertifikat.pfad("fremd.key");
+            let fremd = Opensslattrappe::neu(true);
+            let fremd = Zertifikat::mit(ordner.clone(), "127.0.0.1", fremd);
+            fremd.openssl_gelingt(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", &zweite.to_string_lossy()]).expect("fremder Schlüssel");
+            let echt = fs::read(ordner.join("server.key")).expect("Schlüssel");
+            fs::copy(&zweite, ordner.join("server.key")).expect("tauschen");
+            assert!(zertifikat.konfiguration().is_err(), "falscher Schlüssel wird abgelehnt");
+            fs::write(ordner.join("server.key"), echt).expect("zurück");
+            assert!(zertifikat.konfiguration().is_ok());
+            fs::write(ordner.join("server.crt"), "kaputt").expect("kaputt");
+            assert!(zertifikat.konfiguration().is_err());
+            assert!(!zertifikat.gueltig().expect("Prüfung"), "unlesbares Zertifikat gilt als ungültig und wird erneuert");
+            assert!(zertifikat.sicherstellen().expect("erneuern"));
+            assert!(zertifikat.konfiguration().is_ok());
+        }
+
+        #[test]
+        fn zertifikat_meldet_einen_nicht_anlegbaren_ordner_statt_zu_abstuerzen() {
+            let attrappe = Opensslattrappe::neu(false);
+            let (zertifikat, ordner) = zertifikat("zertifikat-ohne", "10.0.0.5", &attrappe);
+            fs::create_dir_all(ordner.parent().expect("Eltern")).expect("Ordner");
+            fs::write(ordner.parent().expect("Eltern").join("tls"), "Datei statt Ordner").expect("Datei");
+            let fehler = zertifikat.sicherstellen().expect_err("Ordner nicht anlegbar");
+            assert!(matches!(fehler, Fehlschlag::Ordner { .. }), "{fehler}");
+            assert!(attrappe.aufrufe().is_empty());
+        }
     }
 
     const BEISPIELE: [(&str, &[u8]); 5] = [
@@ -15995,6 +16526,51 @@ mod tests {
 
         fn gesuche(&self) -> Vec<crate::Gesuch> {
             self.gesuche.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Opensslattrappe {
+        aufrufe: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        pruefung: std::sync::Arc<std::sync::atomic::AtomicI32>,
+        scheitert_bei: Option<&'static str>,
+        echt: bool,
+    }
+
+    impl crate::Part for Opensslattrappe {
+        type Level = crate::Tier<1>;
+        const NAME: &'static str = "Opensslattrappe";
+    }
+
+    impl crate::Foundation for Opensslattrappe {}
+
+    impl crate::Prozess for Opensslattrappe {
+        fn starten(&self, befehl: &crate::Befehl) -> Result<crate::Ausgabe, crate::Fehlschlag> {
+            let teile: Vec<String> = befehl.argumente.iter().map(|teil| teil.to_string_lossy().into_owned()).collect();
+            self.aufrufe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(teile.clone());
+            if self.scheitert_bei.is_some_and(|wort| teile.iter().any(|teil| teil == wort)) {
+                return Ok(crate::Ausgabe { code: 1, aus: String::new(), fehler: "Absicht im Test\n".into() });
+            }
+            if self.echt {
+                return crate::Prozess::starten(&crate::Prozesse, befehl);
+            }
+            if teile.iter().any(|teil| teil == "-checkend") {
+                return Ok(crate::Ausgabe { code: self.pruefung.load(std::sync::atomic::Ordering::SeqCst), aus: String::new(), fehler: String::new() });
+            }
+            if let Some(ziel) = teile.iter().skip_while(|teil| *teil != "-out").nth(1) {
+                std::fs::write(ziel, format!("ATTRAPPE {}\n", teile[1..3].join(" "))).expect("Ausgabedatei");
+            }
+            Ok(crate::Ausgabe { code: 0, aus: String::new(), fehler: String::new() })
+        }
+    }
+
+    impl Opensslattrappe {
+        fn neu(echt: bool) -> Self {
+            Self { aufrufe: Default::default(), pruefung: Default::default(), scheitert_bei: None, echt }
+        }
+
+        fn aufrufe(&self) -> Vec<Vec<String>> {
+            self.aufrufe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
         }
     }
 
@@ -18704,7 +19280,9 @@ mod tests {
         use http_body_util::BodyExt;
         use tower::ServiceExt;
 
-        use crate::{Bedienung, Part, Seite, SeiteBefehl, Seitenanfrage, Werft};
+        use crate::{Bedienung, Ort, Part, Prozesse, Seite, SeiteBefehl, Seitenanfrage, TlsKontext, TlsListener, Werft, Zertifikat};
+
+        use super::Opensslattrappe;
 
         const UNBEKANNT: &str = r#"{"error": {"code": "not_found", "message": "Unbekannte Anfrage."}}"#;
         const NICHT_LESBAR: &str = r#"{"error": {"code": "server", "message": "Die Daten konnten nicht gelesen werden. Details im Protokoll."}}"#;
@@ -18913,11 +19491,20 @@ mod tests {
             let laufzeit = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Laufzeit");
             let (seite, zertifikate) = aufbauen("server-start");
             let fehlt = seite.join("gibtsnicht");
-            let fehler = laufzeit.block_on(Bedienung::starten("127.0.0.1:0", Seite::neu(fehlt, zertifikate.clone()))).expect_err("muss scheitern");
+            let fehler =
+                laufzeit.block_on(Bedienung::starten("127.0.0.1:0", Seite::neu(fehlt, zertifikate.clone()), Zertifikat::mit(zertifikate.clone(), "127.0.0.1", Prozesse))).expect_err("muss scheitern");
             assert!(fehler.starts_with("Seite ungültig: Der Seitenordner ist ein Ordner"), "{fehler}");
+            let fehler = laufzeit
+                .block_on(Bedienung::starten("127.0.0.1:0", Seite::neu(seite.clone(), zertifikate.clone()), Zertifikat::mit(zertifikate.clone(), "kein-ip", Prozesse)))
+                .expect_err("muss scheitern");
+            assert_eq!(fehler, "Zertifikat ungültig: Die Adresse des Zertifikats ist eine IP-Adresse.");
+            let fehler = laufzeit
+                .block_on(Bedienung::starten("127.0.0.1:0", Seite::neu(seite.clone(), zertifikate.clone()), Zertifikat::mit(zertifikate.clone(), "127.0.0.1", Prozesse)))
+                .expect_err("ohne Zertifikat");
+            assert!(fehler.starts_with("Zertifikat nicht ladbar:"), "{fehler}");
             let belegt = std::net::TcpListener::bind("127.0.0.1:0").expect("Port");
             let adresse = belegt.local_addr().expect("Adresse").to_string();
-            let fehler = laufzeit.block_on(Bedienung::starten(&adresse, Seite::neu(seite, zertifikate))).expect_err("Port belegt");
+            let fehler = laufzeit.block_on(Bedienung::starten(&adresse, Seite::neu(seite, zertifikate.clone()), Zertifikat::mit(zertifikate, "127.0.0.1", Prozesse))).expect_err("Port belegt");
             assert!(fehler.starts_with("Adresse nicht verfügbar"), "{fehler}");
         }
 
@@ -19018,6 +19605,217 @@ mod tests {
             }
             let _ = ende.send(());
             dienst.await.expect("Aufgabe").expect("sauber beendet");
+        }
+
+        type Antwort = (String, Vec<u8>, Vec<u8>, String, Option<Vec<u8>>);
+
+        fn echt(name: &str) -> (PathBuf, PathBuf, Zertifikat) {
+            let (seite, zertifikate) = aufbauen(name);
+            let zertifikat = Zertifikat::mit(zertifikate.clone(), "127.0.0.1", Prozesse);
+            assert!(zertifikat.sicherstellen().expect("Zertifikat"));
+            (seite, zertifikate, zertifikat)
+        }
+
+        fn tls_holen(adresse: SocketAddr, ca: &Path, versionen: &[&'static tokio_rustls::rustls::SupportedProtocolVersion], pfad: &str) -> Result<Antwort, String> {
+            use tokio_rustls::rustls::{
+                ClientConfig, ClientConnection, RootCertStore, StreamOwned,
+                crypto::aws_lc_rs,
+                pki_types::{CertificateDer, ServerName, pem::PemObject},
+            };
+            let mut wurzeln = RootCertStore::empty();
+            for zertifikat in CertificateDer::pem_file_iter(ca).map_err(|fehler| fehler.to_string())? {
+                wurzeln.add(zertifikat.map_err(|fehler| fehler.to_string())?).map_err(|fehler| fehler.to_string())?;
+            }
+            let mut konfiguration = ClientConfig::builder_with_provider(std::sync::Arc::new(aws_lc_rs::default_provider()))
+                .with_protocol_versions(versionen)
+                .map_err(|fehler| fehler.to_string())?
+                .with_root_certificates(wurzeln)
+                .with_no_client_auth();
+            konfiguration.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            let name = ServerName::try_from("127.0.0.1").map_err(|fehler| fehler.to_string())?;
+            let verbindung = ClientConnection::new(std::sync::Arc::new(konfiguration), name).map_err(|fehler| fehler.to_string())?;
+            let tcp = TcpStream::connect(adresse).map_err(|fehler| fehler.to_string())?;
+            tcp.set_read_timeout(Some(std::time::Duration::from_secs(5))).map_err(|fehler| fehler.to_string())?;
+            let mut strom = StreamOwned::new(verbindung, tcp);
+            write!(strom, "GET {pfad} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n").map_err(|fehler| format!("senden: {fehler}"))?;
+            let mut alles = Vec::new();
+            match strom.read_to_end(&mut alles) {
+                Ok(_) => {}
+                Err(fehler) if fehler.kind() == std::io::ErrorKind::UnexpectedEof && !alles.is_empty() => {}
+                Err(fehler) => return Err(format!("lesen: {fehler}")),
+            }
+            let trenner = alles.windows(4).position(|fenster| fenster == b"\r\n\r\n").ok_or("kein Kopfende")?;
+            let version = strom.conn.protocol_version().map_or_else(|| "keine".to_string(), |version| format!("{version:?}"));
+            let kette = strom.conn.peer_certificates().and_then(|kette| kette.first()).map(|zertifikat| zertifikat.as_ref().to_vec());
+            Ok((String::from_utf8_lossy(&alles[..trenner]).to_lowercase(), alles[trenner + 4..].to_vec(), strom.conn.alpn_protocol().unwrap_or_default().to_vec(), version, kette))
+        }
+
+        async fn tls_dienst(seite: PathBuf, zertifikate: PathBuf, zertifikat: Zertifikat) -> (SocketAddr, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<Result<(), String>>) {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("Port");
+            let kontext = std::sync::Arc::new(TlsKontext::neu(zertifikat));
+            let listener = TlsListener::starten(tcp, kontext).expect("Listener");
+            let adresse = axum::serve::Listener::local_addr(&listener).expect("Adresse");
+            let (ende, warten) = tokio::sync::oneshot::channel::<()>();
+            let dienst = tokio::spawn(Bedienung::dienen(listener, Bedienung::router(Seite::neu(seite, zertifikate)), async {
+                let _ = warten.await;
+            }));
+            (adresse, ende, dienst)
+        }
+
+        async fn holen_tls(adresse: SocketAddr, ca: PathBuf, versionen: Vec<&'static tokio_rustls::rustls::SupportedProtocolVersion>, pfad: &'static str) -> Result<Antwort, String> {
+            tokio::task::spawn_blocking(move || tls_holen(adresse, &ca, &versionen, pfad)).await.expect("Faden")
+        }
+
+        #[tokio::test]
+        async fn tls_seite_liefert_ueber_tls_12_und_13_mit_koepfen_http_11_und_der_stelle() {
+            use tokio_rustls::rustls::version::{TLS12, TLS13};
+            let (seite, zertifikate, zertifikat) = echt("server-tls");
+            let ca = zertifikate.join("ca.crt");
+            let (adresse, ende, dienst) = tls_dienst(seite, zertifikate, zertifikat).await;
+            for (versionen, soll) in [(vec![&TLS12], "TLSv1_2"), (vec![&TLS13], "TLSv1_3"), (vec![&TLS13, &TLS12], "TLSv1_3")] {
+                let (kopf, inhalt_, alpn, version, _) = holen_tls(adresse, ca.clone(), versionen, "/app.js").await.expect("Antwort über TLS");
+                assert!(kopf.starts_with("http/1.1 200"), "{kopf}");
+                assert_eq!(inhalt_, inhalt("/app.js"));
+                assert!(kopf.contains("x-frame-options: deny") && kopf.contains("strict-transport-security: max-age=31536000") && kopf.contains("server: tower"), "{kopf}");
+                assert_eq!(alpn, b"http/1.1", "nur HTTP/1.1 wie Python, auch wenn der Client h2 anbietet");
+                assert_eq!(version, soll);
+            }
+            let (_, stelle, _, _, _) = holen_tls(adresse, ca.clone(), vec![&TLS13], "/tower-ca.crt").await.expect("Stelle");
+            assert_eq!(stelle, fs::read(&ca).expect("ca.crt"));
+            let _ = ende.send(());
+            dienst.await.expect("Aufgabe").expect("sauber beendet");
+        }
+
+        #[tokio::test]
+        async fn tls_klartext_und_muell_werden_ohne_absturz_fallen_gelassen() {
+            use tokio_rustls::rustls::version::TLS13;
+            let (seite, zertifikate, zertifikat) = echt("server-tls-muell");
+            let ca = zertifikate.join("ca.crt");
+            let (adresse, ende, dienst) = tls_dienst(seite, zertifikate, zertifikat).await;
+            let rohes = tokio::task::spawn_blocking(move || {
+                let mut ergebnisse = Vec::new();
+                for senden in [&b"GET /app.js HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"[..], &[0x16, 0x03, 0x01, 0x00, 0x05, 1, 2, 3, 4, 5][..], &[0xff; 4096][..], &[][..]] {
+                    let mut verbindung = TcpStream::connect(adresse).expect("verbinden");
+                    verbindung.set_read_timeout(Some(std::time::Duration::from_millis(500))).expect("Zeitgrenze");
+                    let _ = verbindung.write_all(senden);
+                    let mut antwort = Vec::new();
+                    let _ = verbindung.read_to_end(&mut antwort);
+                    ergebnisse.push(antwort);
+                }
+                ergebnisse
+            })
+            .await
+            .expect("Faden");
+            for antwort in &rohes {
+                assert!(!antwort.starts_with(b"HTTP/"), "Klartext bekommt nie eine HTTP-Antwort: {:?}", String::from_utf8_lossy(antwort));
+            }
+            let (kopf, inhalt_, ..) = holen_tls(adresse, ca, vec![&TLS13], "/app.js").await.expect("Seite lebt weiter");
+            assert!(kopf.starts_with("http/1.1 200"), "{kopf}");
+            assert_eq!(inhalt_, inhalt("/app.js"));
+            let _ = ende.send(());
+            dienst.await.expect("Aufgabe").expect("sauber beendet");
+        }
+
+        #[tokio::test]
+        async fn tls_neues_zertifikat_wird_beim_naechsten_handschlag_geladen_und_kaputtes_nie() {
+            use tokio_rustls::rustls::version::TLS13;
+            let (seite, zertifikate, zertifikat) = echt("server-tls-neu");
+            let ca = zertifikate.join("ca.crt");
+            let (adresse, ende, dienst) = tls_dienst(seite, zertifikate.clone(), Zertifikat::mit(zertifikate.clone(), "127.0.0.1", Prozesse)).await;
+            let kette = |antwort: Antwort| antwort.4.expect("Zertifikat des Servers");
+            let erste = kette(holen_tls(adresse, ca.clone(), vec![&TLS13], "/app.js").await.expect("erste"));
+            assert_eq!(erste, kette(holen_tls(adresse, ca.clone(), vec![&TLS13], "/app.js").await.expect("gleich")), "ohne Änderung bleibt das Zertifikat");
+            for name in ["server.crt", "server.key"] {
+                fs::remove_file(zertifikate.join(name)).expect("löschen");
+            }
+            assert!(zertifikat.sicherstellen().expect("erneuern"));
+            let zweite = kette(holen_tls(adresse, ca.clone(), vec![&TLS13], "/app.js").await.expect("zweite"));
+            assert_ne!(erste, zweite, "geänderter Zeitstempel lädt neu");
+            fs::write(zertifikate.join("server.crt"), "kaputt").expect("kaputt");
+            let dritte = kette(holen_tls(adresse, ca.clone(), vec![&TLS13], "/app.js").await.expect("dritte"));
+            assert_eq!(zweite, dritte, "ein unlesbares Zertifikat ersetzt das laufende nie");
+            let _ = ende.send(());
+            dienst.await.expect("Aufgabe").expect("sauber beendet");
+        }
+
+        #[test]
+        fn tls_kontext_prueft_das_zertifikat_einmal_am_tag_und_haelt_bei_fehlern_das_alte() {
+            let (_, zertifikate, _) = echt("server-tls-tag");
+            let attrappe = Opensslattrappe::neu(true);
+            let kontext = TlsKontext::neu(Zertifikat::mit(zertifikate.clone(), "127.0.0.1", attrappe.clone()));
+            assert!(kontext.broken().is_empty());
+            let ((), text) = crate::tests::fundament::mitschreiben(|| {
+                kontext.aktuell().expect("geladen");
+                kontext.aktuell().expect("zwischengespeichert");
+            });
+            assert_eq!(text.matches("was=geladen").count(), 1, "nur einmal geladen: {text}");
+            assert!(attrappe.aufrufe().is_empty(), "innerhalb eines Tages kein openssl");
+            let tag = std::time::Duration::from_secs(86_400);
+            let zurueck = |stunden: u64| std::time::Instant::now().checked_sub(tag + std::time::Duration::from_secs(stunden * 3600)).expect("Zeit");
+            kontext.stand.lock().expect("Sperre").geprueft = zurueck(1);
+            kontext.aktuell().expect("geprüft");
+            kontext.aktuell().expect("nicht erneut");
+            let aufrufe = attrappe.aufrufe();
+            assert_eq!(aufrufe.len(), 1, "genau eine Prüfung nach einem Tag: {aufrufe:?}");
+            assert_eq!(&aufrufe[0][1..4], ["x509", "-checkend", "2592000"]);
+            let alt = fs::read(zertifikate.join("server.crt")).expect("alt");
+            let mut scheitert = Opensslattrappe::neu(true);
+            scheitert.scheitert_bei = Some("-in");
+            let kontext = TlsKontext::neu(Zertifikat::mit(zertifikate.clone(), "127.0.0.1", scheitert.clone()));
+            kontext.aktuell().expect("geladen");
+            kontext.stand.lock().expect("Sperre").geprueft = zurueck(1);
+            let (angenommen, text) = crate::tests::fundament::mitschreiben(|| kontext.aktuell());
+            assert!(angenommen.is_ok(), "bei gescheiterter Erneuerung trägt das alte Zertifikat weiter");
+            assert!(text.contains("Zertifikat konnte nicht erneuert werden"), "{text}");
+            assert_eq!(fs::read(zertifikate.join("server.crt")).expect("unverändert"), alt);
+        }
+
+        #[test]
+        fn tls_kontext_regeln_halten_den_takt_hoechstens_einen_tag() {
+            let (_, zertifikate, _) = echt("server-tls-regel");
+            let mut kontext = TlsKontext::neu(Zertifikat::mit(zertifikate, "127.0.0.1", Prozesse));
+            for takt in [std::time::Duration::ZERO, std::time::Duration::from_secs(86_401)] {
+                kontext.takt = takt;
+                assert_eq!(kontext.broken(), vec!["Die Prüfung des Zertifikats liegt höchstens einen Tag auseinander"], "{takt:?}");
+            }
+            kontext.takt = std::time::Duration::from_secs(86_400);
+            assert!(kontext.broken().is_empty());
+        }
+
+        #[test]
+        fn tls_handschlag_protokolliert_gescheiterte_und_stumme_verbindungen_ohne_zu_blockieren() {
+            let laufzeit = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Laufzeit");
+            let (_, zertifikate, _) = echt("server-tls-handschlag");
+            let ((), text) = crate::tests::fundament::mitschreiben(|| {
+                laufzeit.block_on(async {
+                    let kontext = std::sync::Arc::new(TlsKontext::neu(Zertifikat::mit(zertifikate, "127.0.0.1", Prozesse)));
+                    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("Port");
+                    let adresse = tcp.local_addr().expect("Adresse");
+                    let (sender, mut empfaenger) = tokio::sync::mpsc::channel(4);
+                    let mut muell = TcpStream::connect(adresse).expect("verbinden");
+                    muell.write_all(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n").expect("senden");
+                    let (strom, von) = tcp.accept().await.expect("angenommen");
+                    TlsListener::handschlag(strom, von, kontext.clone(), sender.clone(), std::time::Duration::from_secs(5)).await;
+                    let _stumm = TcpStream::connect(adresse).expect("verbinden");
+                    let (strom, von) = tcp.accept().await.expect("angenommen");
+                    TlsListener::handschlag(strom, von, kontext, sender, std::time::Duration::from_millis(100)).await;
+                    assert!(empfaenger.try_recv().is_err(), "gescheiterte Handschläge erreichen den Server nie");
+                });
+            });
+            let zeilen: Vec<&str> = text.lines().filter(|zeile| zeile.contains("quelle=TlsListener")).collect();
+            assert_eq!(zeilen.len(), 2, "{text}");
+            for zeile in &zeilen {
+                assert!(zeile.contains("was=handschlag") && zeile.contains("wo=127.0.0.1") && zeile.contains("dauer="), "{zeile}");
+            }
+            assert!(zeilen[1].contains("Zeitlimit 100 ms überschritten"), "{}", zeilen[1]);
+        }
+
+        #[test]
+        fn ort_liest_den_tls_ordner_aus_werft_tls() {
+            let ort = Ort::aus(None, None, PathBuf::from("/opt/strecke")).expect("Ort");
+            assert_eq!(ort.tls(), Path::new(Ort::TLS));
+            assert_eq!(Ort::aus(None, None, PathBuf::new()).expect("Ort").mit_tls(Some("/tmp/anders".into())).tls(), Path::new("/tmp/anders"));
+            assert_eq!(ort.mit_tls(Some("".into())).tls(), Path::new(Ort::TLS), "leer heißt Standard");
         }
     }
 
