@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.23 (2026-12-09)
+
+- Neu: Aufträge laufen jetzt über eine Warteschlange, die bis zu 20 Aufträge annimmt. Aufträge lassen sich freigeben, verwerfen und abbrechen.
+- Neu: Der Lauf verschickt Regel-Briefe und meldet Vorfälle. Nur Meldungen mit hoher oder dringender Stufe gehen als Benachrichtigung hinaus, alle anderen stehen nur im Protokoll.
+- Neu: Der Lauf kann hängengebliebene Vorgänge erkennen und heilen, Stillstände erfassen und Läufe mitsamt ihren Dateien entfernen.
+- Geändert: Das Aufräumen entfernt jetzt auch alte Läufe und Dateien. Dabei werden Symlinks nicht mehr verfolgt.
+
 ## 0.1.22 (2026-12-09)
 
 - Neu: Momentaufnahme, Chronist und Roadmap laufen jetzt vollständig in Rust und nutzen dieselben Prompts, Modelle, Grenzen und Dateien wie bisher.
