@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.16 (2026-12-09)
+
+- Neu: `werft freigabe` ist jetzt in Rust umgesetzt. Die Freigabe führt Vorschläge bis zur Veröffentlichung durch: Pull Request anlegen, GitHub-Checks auswerten, zusammenführen, mit `cargo publish` veröffentlichen und das 
+- Version, Abhängigkeiten und `Cargo.lock` werden bei geändertem Paketinhalt automatisch angehoben, und ein Eintrag wird in `CHANGELOG.md` geschrieben. Änderungen unter `.github` werden vorab abgelehnt.
+- Die Entscheidungen `freigeben`, `ablehnen`, `nochmal` und `verwerfen` werden verarbeitet; die Briefe `gruenden`, `entfernen` und `frage` bleiben vorerst der Python-Version vorbehalten.
+- Noch offen: Eilmeldungen aufs Handy gibt es in der Rust-Fassung noch nicht; die Freigabe protokolliert sie nur.
+
 ## 0.1.15 (2026-12-09)
 
 - Die Vorschau läuft jetzt in Rust: `werft vorschau` startet sie, und `werft zeigen` öffnet eine laufende Vorschau.

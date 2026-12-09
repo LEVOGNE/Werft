@@ -1,0 +1,19 @@
+{
+ "demo": {
+  "version": "0.4.10",
+  "paket": true,
+  "zweig": "tower/0.4.10",
+  "titel": "Reparatur \"Ä\"",
+  "pr": 17,
+  "url": "https://github.com/beispiel/demo/pull/17",
+  "ablehnungen": [],
+  "runde": 0,
+  "grenze": 3,
+  "status": "wartet",
+  "sha": "abc1234",
+  "bericht": "demo-20261209-101010",
+  "meldung": "",
+  "auftrag": "a-1",
+  "zeit": 1796807730.5
+ }
+}
