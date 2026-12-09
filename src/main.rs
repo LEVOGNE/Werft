@@ -108,16 +108,165 @@ impl<C: 'static> Part for Rule<C> {
 
 impl<C: 'static> Foundation for Rule<C> {}
 
-struct Log;
+struct Log {
+    quelle: String,
+    was: String,
+    wo: String,
+    dauer: String,
+    ergebnis: String,
+    mehr: String,
+}
+
+impl Part for Log {
+    type Level = Tier<1>;
+    const NAME: &'static str = "Log";
+    const RULES: &'static [Rule<Self>] = &[Rule { text: "Kein Schlüssel und kein Token im Protokoll", holds: |log| !Log::verraet(&log.zeile()) }];
+}
+
+impl Foundation for Log {}
 
 impl Log {
-    fn write(source: &str, event: &str, fields: &[(&str, &str)]) {
-        let mut line = format!("{source} {event}");
-        for (key, value) in fields {
-            let clean: String = value.chars().map(|c| if ('!'..='~').contains(&c) { c } else { '?' }).take(200).collect();
-            let _ = write!(line, " {key}={clean}");
+    const LEER: &'static str = "-";
+    const MASKE: &'static str = "***";
+    const VERBORGEN: &'static str = "[verborgen]";
+    const LAENGE: usize = 200;
+    const PRAEFIXE: &'static [&'static str] = &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-ant-", "x-access-token:"];
+    const ANMELDUNG: &'static [&'static str] = &["authorization:", "basic ", "bearer "];
+    const GEHEIME_FELDER: &'static [&'static str] = &["schluessel", "schlüssel", "token", "secret", "geheim", "passw", "authorization", "api_key", "apikey"];
+    const MINDESTLAENGE: usize = 8;
+
+    fn starten() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let registry = tracing_subscriber::registry();
+        let gesetzt = match tracing_journald::layer() {
+            Ok(journald) => tracing::subscriber::set_global_default(registry.with(journald.with_syslog_identifier("werft".into()))),
+            Err(_) => tracing::subscriber::set_global_default(registry.with(tracing_subscriber::fmt::layer().with_writer(io::stderr).with_ansi(false).without_time())),
+        };
+        if gesetzt.is_err() {
+            eprintln!("Log bereits eingerichtet");
         }
-        eprintln!("{line}");
+    }
+
+    fn write(source: &str, event: &str, fields: &[(&str, &str)]) {
+        let log = Self::neu(source, event, fields);
+        let log = if log.broken().is_empty() { log } else { Self::verborgen(source) };
+        tracing::info!(quelle = %log.quelle, was = %log.was, wo = %log.wo, dauer = %log.dauer, ergebnis = %log.ergebnis, mehr = %log.mehr, "{}", log.zeile());
+    }
+
+    fn neu(source: &str, event: &str, fields: &[(&str, &str)]) -> Self {
+        let mut log = Self::roh(source, event, &[]);
+        let mut mehr = Vec::new();
+        for (key, value) in fields {
+            let wert = if Self::geheimes_feld(key) { Self::MASKE.to_string() } else { Self::reinigen(value) };
+            match *key {
+                "wo" => log.wo = wert,
+                "dauer" => log.dauer = wert,
+                "ergebnis" => log.ergebnis = wert,
+                _ => mehr.push(format!("{key}={wert}")),
+            }
+        }
+        log.quelle = Self::reinigen(source);
+        log.was = Self::reinigen(event);
+        log.mehr = if mehr.is_empty() { Self::LEER.to_string() } else { mehr.join(" ") };
+        log
+    }
+
+    fn roh(source: &str, event: &str, fields: &[(&str, &str)]) -> Self {
+        let feld = |name: &str| fields.iter().find(|(key, _)| *key == name).map_or(Self::LEER.to_string(), |(_, value)| value.to_string());
+        let mehr: Vec<String> = fields.iter().filter(|(key, _)| !["wo", "dauer", "ergebnis"].contains(key)).map(|(key, value)| format!("{key}={value}")).collect();
+        Self {
+            quelle: source.to_string(),
+            was: event.to_string(),
+            wo: feld("wo"),
+            dauer: feld("dauer"),
+            ergebnis: feld("ergebnis"),
+            mehr: if mehr.is_empty() { Self::LEER.to_string() } else { mehr.join(" ") },
+        }
+    }
+
+    fn verborgen(source: &str) -> Self {
+        Self::roh(&Self::reinigen(source), Self::VERBORGEN, &[])
+    }
+
+    fn zeile(&self) -> String {
+        format!("{} {} wo={} dauer={} ergebnis={} {}", self.quelle, self.was, self.wo, self.dauer, self.ergebnis, self.mehr)
+    }
+
+    fn geheimes_feld(key: &str) -> bool {
+        let klein = key.to_lowercase();
+        Self::GEHEIME_FELDER.iter().any(|teil| klein.contains(teil))
+    }
+
+    fn geheimnisse() -> MutexGuard<'static, Vec<String>> {
+        static GEHEIM: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        GEHEIM.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn verbergen(geheimnis: &str) {
+        if geheimnis.chars().count() < Self::MINDESTLAENGE {
+            return;
+        }
+        let mut geheim = Self::geheimnisse();
+        if !geheim.iter().any(|bekannt| bekannt == geheimnis) {
+            geheim.push(geheimnis.to_string());
+        }
+    }
+
+    fn tokenzeichen(zeichen: char) -> bool {
+        zeichen.is_ascii_alphanumeric() || "-_.+/=~".contains(zeichen)
+    }
+
+    fn treffer(text: &str) -> Option<(usize, usize)> {
+        let klein = text.to_ascii_lowercase();
+        let bekannt = Self::geheimnisse().iter().filter_map(|geheim| text.find(geheim.as_str()).map(|start| (start, start + geheim.len()))).min();
+        let praefix = Self::PRAEFIXE
+            .iter()
+            .filter_map(|praefix| klein.find(praefix).map(|start| (start, start + praefix.len())))
+            .map(|(start, ende)| (start, Self::wortende(text, ende)))
+            .filter(|(start, ende)| ende - start > 0)
+            .min();
+        let anmeldung = Self::ANMELDUNG.iter().filter_map(|wort| klein.find(wort).map(|start| start + wort.len())).filter_map(|nach| Self::anmeldewert(text, nach)).min();
+        let zugang = Self::zugangsdaten(text);
+        [bekannt, praefix, anmeldung, zugang].into_iter().flatten().filter(|(start, ende)| ende > start).min()
+    }
+
+    fn wortende(text: &str, ab: usize) -> usize {
+        text[ab..].char_indices().find(|(_, zeichen)| !Self::tokenzeichen(*zeichen) && *zeichen != ':').map_or(text.len(), |(stelle, _)| ab + stelle)
+    }
+
+    fn anmeldewert(text: &str, nach: usize) -> Option<(usize, usize)> {
+        let start = nach + text[nach..].len() - text[nach..].trim_start().len();
+        let ende = Self::wortende(text, start);
+        let wort = &text[start..ende];
+        let schema = ["basic", "bearer", "token"].iter().any(|schema| wort.eq_ignore_ascii_case(schema));
+        if schema {
+            return Self::anmeldewert(text, ende);
+        }
+        (ende - start >= Self::MINDESTLAENGE).then_some((start, ende))
+    }
+
+    fn zugangsdaten(text: &str) -> Option<(usize, usize)> {
+        text.match_indices("://").find_map(|(stelle, schema)| {
+            let start = stelle + schema.len();
+            let ende = text[start..].find(|zeichen: char| zeichen == '/' || zeichen.is_whitespace()).map_or(text.len(), |weiter| start + weiter);
+            text[start..ende].rfind('@').map(|at| (start, start + at)).filter(|(von, bis)| bis > von && &text[*von..*bis] != Self::MASKE)
+        })
+    }
+
+    fn verraet(text: &str) -> bool {
+        Self::treffer(text).is_some()
+    }
+
+    fn reinigen(text: &str) -> String {
+        let mut rest: String = text.chars().map(|zeichen| if zeichen.is_control() { '?' } else { zeichen }).collect();
+        let mut sauber = String::new();
+        while let Some((start, ende)) = Self::treffer(&rest) {
+            sauber.push_str(&rest[..start]);
+            sauber.push_str(Self::MASKE);
+            rest.drain(..ende);
+        }
+        sauber.push_str(&rest);
+        sauber.chars().take(Self::LAENGE).collect()
     }
 }
 
@@ -266,6 +415,19 @@ impl Secret {
         let mut text = String::with_capacity(bytes.len() * 2);
         for byte in bytes {
             let _ = write!(text, "{byte:02x}");
+        }
+        text
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        const ZEICHEN: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for gruppe in bytes.chunks(3) {
+            let zahl = gruppe.iter().enumerate().fold(0u32, |zahl, (stelle, byte)| zahl | (u32::from(*byte) << (16 - 8 * stelle)));
+            for stelle in 0..4 {
+                let zeichen = if stelle <= gruppe.len() { ZEICHEN[((zahl >> (18 - 6 * stelle)) & 63) as usize] } else { b'=' };
+                text.push(char::from(zeichen));
+            }
         }
         text
     }
@@ -1524,6 +1686,321 @@ impl Einstellungen {
     }
 }
 
+struct Ausgabe {
+    code: i32,
+    aus: String,
+    fehler: String,
+}
+
+#[derive(Debug)]
+enum Fehlschlag {
+    Start { kopf: String, grund: String },
+    Zeit { kopf: String, wo: String, sekunden: u64 },
+    Code { kopf: String, meldung: String },
+    Ordner { wo: String, grund: String },
+}
+
+impl std::fmt::Display for Fehlschlag {
+    fn fmt(&self, ziel: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Start { kopf, grund } => write!(ziel, "{kopf} ließ sich nicht starten: {grund}"),
+            Self::Zeit { kopf, wo, sekunden } => write!(ziel, "{kopf} in {wo}: Zeitlimit {sekunden} s überschritten"),
+            Self::Code { kopf, meldung } => write!(ziel, "{kopf} scheiterte: {meldung}"),
+            Self::Ordner { wo, grund } => write!(ziel, "{wo} ließ sich nicht anlegen: {grund}"),
+        }
+    }
+}
+
+trait Prozess: Foundation {
+    fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag>;
+}
+
+struct Befehl {
+    argumente: Vec<OsString>,
+    ordner: Option<PathBuf>,
+    umgebung: Option<Vec<(OsString, OsString)>>,
+    eingabe: Option<String>,
+    zeit: Duration,
+}
+
+impl Part for Befehl {
+    type Level = Tier<1>;
+    const NAME: &'static str = "Befehl";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Ein Programm ist angegeben", holds: |befehl| befehl.argumente.first().is_some_and(|programm| !programm.is_empty()) },
+        Rule { text: "Die Zeitgrenze ist größer als null", holds: |befehl| !befehl.zeit.is_zero() },
+    ];
+}
+
+impl Foundation for Befehl {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Befehl {
+    const ZEIT: Duration = Duration::from_secs(600);
+    const KOPF: usize = 3;
+    const MELDUNG: usize = 1500;
+
+    fn neu<T: Into<OsString>>(argumente: impl IntoIterator<Item = T>) -> Self {
+        Self { argumente: argumente.into_iter().map(Into::into).collect(), ordner: None, umgebung: None, eingabe: None, zeit: Self::ZEIT }
+    }
+
+    fn im(mut self, ordner: impl Into<PathBuf>) -> Self {
+        self.ordner = Some(ordner.into());
+        self
+    }
+
+    fn mit_umgebung(mut self, umgebung: Vec<(OsString, OsString)>) -> Self {
+        self.umgebung = Some(umgebung);
+        self
+    }
+
+    fn mit_eingabe(mut self, eingabe: Option<&str>) -> Self {
+        self.eingabe = eingabe.map(str::to_string);
+        self
+    }
+
+    fn mit_zeit(mut self, zeit: Duration) -> Self {
+        self.zeit = zeit;
+        self
+    }
+
+    fn kopf(&self) -> String {
+        self.argumente.iter().take(Self::KOPF).map(|teil| teil.to_string_lossy()).collect::<Vec<_>>().join(" ")
+    }
+
+    fn wo(&self) -> String {
+        self.ordner.as_ref().map_or_else(|| ".".to_string(), |ordner| ordner.to_string_lossy().into_owned())
+    }
+
+    fn ende(text: &str) -> String {
+        let text = text.trim();
+        let zahl = text.chars().count();
+        text.chars().skip(zahl.saturating_sub(Self::MELDUNG)).collect()
+    }
+
+    fn ausfuehren(&self, prozess: &impl Prozess) -> Result<String, Fehlschlag> {
+        let gebrochen = self.broken();
+        if !gebrochen.is_empty() {
+            let fehlschlag = Fehlschlag::Start { kopf: self.kopf(), grund: gebrochen.join("; ") };
+            Self::log(&self.kopf(), &[("wo", &self.wo()), ("dauer", "0.0 s"), ("ergebnis", &fehlschlag.to_string())]);
+            return Err(fehlschlag);
+        }
+        let beginn = Instant::now();
+        let ergebnis = prozess.starten(self);
+        let dauer = format!("{:.1} s", beginn.elapsed().as_secs_f64());
+        let bericht = match &ergebnis {
+            Ok(ausgabe) => format!("Code {}", ausgabe.code),
+            Err(fehlschlag) => fehlschlag.to_string(),
+        };
+        Self::log(&self.kopf(), &[("wo", &self.wo()), ("dauer", &dauer), ("ergebnis", &bericht)]);
+        let ausgabe = ergebnis?;
+        if ausgabe.code != 0 {
+            let meldung = if ausgabe.fehler.is_empty() { &ausgabe.aus } else { &ausgabe.fehler };
+            return Err(Fehlschlag::Code { kopf: self.kopf(), meldung: Self::ende(meldung) });
+        }
+        Ok(ausgabe.aus.trim().to_string())
+    }
+}
+
+struct Prozesse;
+
+impl Prozesse {
+    const TAKT: Duration = Duration::from_millis(50);
+
+    fn lesen(mut rohr: impl io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut roh = Vec::new();
+            let _ = rohr.read_to_end(&mut roh);
+            String::from_utf8_lossy(&roh).into_owned()
+        })
+    }
+
+    fn code(status: std::process::ExitStatus) -> i32 {
+        use std::os::unix::process::ExitStatusExt as _;
+        status.code().or_else(|| status.signal().map(|signal| -signal)).unwrap_or(-1)
+    }
+
+    fn abbrechen(kind: &mut std::process::Child) {
+        let _ = kind.kill();
+        let _ = kind.wait();
+    }
+}
+
+impl Prozess for Prozesse {
+    fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+        use std::process::Stdio;
+        let start = |grund: String| Fehlschlag::Start { kopf: befehl.kopf(), grund };
+        let (programm, argumente) = befehl.argumente.split_first().ok_or_else(|| start("kein Programm".to_string()))?;
+        let mut aufruf = std::process::Command::new(programm);
+        aufruf.args(argumente).stdin(if befehl.eingabe.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(ordner) = &befehl.ordner {
+            aufruf.current_dir(ordner);
+        }
+        if let Some(umgebung) = &befehl.umgebung {
+            aufruf.env_clear().envs(umgebung.iter().map(|(name, wert)| (name, wert)));
+        }
+        let mut kind = aufruf.spawn().map_err(|fehler| start(fehler.to_string()))?;
+        let schreiber = kind.stdin.take().zip(befehl.eingabe.clone()).map(|(mut rohr, text)| {
+            std::thread::spawn(move || {
+                let _ = rohr.write_all(text.as_bytes());
+            })
+        });
+        let aus = kind.stdout.take().map(Self::lesen);
+        let fehler = kind.stderr.take().map(Self::lesen);
+        let ende = Instant::now() + befehl.zeit;
+        let mut takt = Duration::from_millis(1);
+        let status = loop {
+            match kind.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= ende => {
+                    Self::abbrechen(&mut kind);
+                    return Err(Fehlschlag::Zeit { kopf: befehl.kopf(), wo: befehl.wo(), sekunden: befehl.zeit.as_secs() });
+                }
+                Ok(None) => {
+                    std::thread::sleep(takt.min(ende.saturating_duration_since(Instant::now())));
+                    takt = (takt * 2).min(Self::TAKT);
+                }
+                Err(grund) => {
+                    Self::abbrechen(&mut kind);
+                    return Err(start(grund.to_string()));
+                }
+            }
+        };
+        if let Some(schreiber) = schreiber {
+            let _ = schreiber.join();
+        }
+        let sammeln = |leser: Option<std::thread::JoinHandle<String>>| leser.and_then(|leser| leser.join().ok()).unwrap_or_default();
+        Ok(Ausgabe { code: Self::code(status), aus: sammeln(aus), fehler: sammeln(fehler) })
+    }
+}
+
+struct Git<P: Prozess = Prozesse> {
+    ordner: PathBuf,
+    umgebung: Vec<(OsString, OsString)>,
+    quelle: String,
+    prozess: P,
+}
+
+impl<P: Prozess> Part for Git<P> {
+    type Level = Tier<1>;
+    const NAME: &'static str = "Git";
+}
+
+impl<P: Prozess> Foundation for Git<P> {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Git {
+    fn neu(ordner: impl Into<PathBuf>, schluessel: Option<&str>) -> Self {
+        Self::mit(ordner, schluessel, Self::QUELLE, Prozesse)
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<P: Prozess> Git<P> {
+    const QUELLE: &'static str = "https://github.com/";
+    const KOPFZEILE: &'static str = "http.https://github.com/.extraheader";
+
+    fn mit(ordner: impl Into<PathBuf>, schluessel: Option<&str>, quelle: &str, prozess: P) -> Self {
+        let mut umgebung: Vec<(OsString, OsString)> = env::vars_os().collect();
+        Self::setzen(&mut umgebung, "GIT_TERMINAL_PROMPT", "0");
+        if let Some(schluessel) = schluessel.filter(|schluessel| !schluessel.is_empty()) {
+            let anmeldung = Secret::base64(format!("x-access-token:{schluessel}").as_bytes());
+            Log::verbergen(schluessel);
+            Log::verbergen(&anmeldung);
+            Self::setzen(&mut umgebung, "GIT_CONFIG_COUNT", "1");
+            Self::setzen(&mut umgebung, "GIT_CONFIG_KEY_0", Self::KOPFZEILE);
+            Self::setzen(&mut umgebung, "GIT_CONFIG_VALUE_0", &format!("AUTHORIZATION: basic {anmeldung}"));
+        }
+        Self { ordner: ordner.into(), umgebung, quelle: quelle.to_string(), prozess }
+    }
+
+    fn setzen(umgebung: &mut Vec<(OsString, OsString)>, name: &str, wert: &str) {
+        match umgebung.iter_mut().find(|(bekannt, _)| bekannt == name) {
+            Some((_, alt)) => *alt = wert.into(),
+            None => umgebung.push((name.into(), wert.into())),
+        }
+    }
+
+    fn befehl(&self, argumente: Vec<OsString>) -> Befehl {
+        Befehl::neu(argumente).mit_umgebung(self.umgebung.clone())
+    }
+
+    fn aufruf(&self, argumente: &[&str], eingabe: Option<&str>) -> Result<String, Fehlschlag> {
+        let mut alle: Vec<OsString> = vec!["git".into(), "-C".into(), self.ordner.clone().into()];
+        alle.extend(argumente.iter().map(OsString::from));
+        self.befehl(alle).mit_eingabe(eingabe).ausfuehren(&self.prozess)
+    }
+
+    fn holen(&self, repo: &str, zweig: &str) -> Result<(), Fehlschlag> {
+        if !self.ordner.join(".git").is_dir() {
+            if let Some(eltern) = self.ordner.parent().filter(|eltern| !eltern.as_os_str().is_empty()) {
+                fs::create_dir_all(eltern).map_err(|grund| Fehlschlag::Ordner { wo: eltern.to_string_lossy().into_owned(), grund: grund.to_string() })?;
+            }
+            let quelle = format!("{}{repo}.git", self.quelle);
+            self.befehl(vec!["git".into(), "clone".into(), "--quiet".into(), quelle.into(), self.ordner.clone().into()]).ausfuehren(&self.prozess)?;
+        }
+        let ziel = format!("origin/{zweig}");
+        self.aufruf(&["fetch", "--quiet", "--prune", "origin"], None)?;
+        self.aufruf(&["checkout", "--quiet", "--detach", &ziel], None)?;
+        self.aufruf(&["reset", "--quiet", "--hard", &ziel], None)?;
+        self.aufruf(&["clean", "-fdq"], None)?;
+        Ok(())
+    }
+}
+
+struct Sprache {
+    kennung: &'static str,
+    titel: &'static str,
+    marker: &'static [&'static str],
+    hinweis: &'static str,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Sprache {
+    const TAFEL: &'static [Sprache] = &[
+        Sprache {
+            kennung: "rust",
+            titel: "Rust",
+            marker: &["Cargo.toml"],
+            hinweis: "Projektsprache: Rust. Arbeite nur mit rustup und cargo. Prüfe jede Änderung mit `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` und `cargo test`. Die Schichten sind Traits mit `Part` als Supertrait, der Compiler ist der erste Wächter. `unsafe`, Zeiger und FFI nur im Fundament, jede solche Stelle bekommt Miri-Tests über genau diesen Bereich. Leser, Decoder und Import bekommen Eigenschafts- und Fuzz-Tests über `Dice`. Keine Panics an Eingabegrenzen, Überläufe bewusst behandeln. Halte dich an `TESTPLAN.md` und die Teststeuerung des Projekts. Veröffentlicht auf crates.io wird nur vom Tower.",
+        },
+        Sprache {
+            kennung: "python",
+            titel: "Python",
+            marker: &["pyproject.toml", "main.py"],
+            hinweis: "Projektsprache: Python. Arbeite nur mit uv (`pyproject.toml`, `uv.lock`, `.venv`), nie mit pip, pyenv oder conda. Prüfe mit `uv run python -m unittest` und `pyright`. Alles ist eine Klasse mit genau einer Schicht unter `Part`, fremdes Erbe als Mehrfacherbe (`class Problem(Foundation, Exception)`). Server nach Weg 1 des Startpakets (`server-python`: FastAPI und SQLite, Sicherheit, CSRF, Migrationen). Leser und Import bekommen Fuzz- und Eigenschaftstests über `Dice`.",
+        },
+        Sprache {
+            kennung: "javascript",
+            titel: "Vanilla JS",
+            marker: &["package.json", "static/app.js", "app.js"],
+            hinweis: "Projektsprache: Vanilla JavaScript. Die Oberfläche beginnt mit den Dateien aus `starter/` und wird erweitert, nie neu geschrieben: eine `app.js`, eine `styles.css`, eine `index.html`, nur eigene Klassen, kein Fremdcode, kein CDN, kein Browser-Standard. Paketmanager nur pnpm. Prüfe mit `node --test`, `node tests/ordnung.test.mjs` und bei TypeScript `tsc --noEmit`. Oberflächen-Tests laufen auf dem Tower nur headless mit Playwright, nie mit sichtbarem Fenster.",
+        },
+    ];
+
+    fn gehoert(&self, ordner: &Path) -> bool {
+        self.marker.iter().any(|datei| ordner.join(datei).is_file())
+    }
+
+    fn alle(ordner: &Path) -> Vec<&'static Sprache> {
+        Self::TAFEL.iter().filter(|sprache| sprache.gehoert(ordner)).collect()
+    }
+
+    fn erkennen(ordner: &Path) -> Option<&'static Sprache> {
+        Self::alle(ordner).into_iter().next()
+    }
+
+    fn sicht(ordner: &Path) -> Option<JsonWert> {
+        Self::erkennen(ordner).map(|sprache| JsonWert::Tafel(vec![("kennung".into(), JsonWert::Text(sprache.kennung.into())), ("titel".into(), JsonWert::Text(sprache.titel.into()))]))
+    }
+
+    fn vorspann(ordner: &Path) -> String {
+        Self::erkennen(ordner).map_or_else(String::new, |sprache| format!("{}\n\n", sprache.hinweis))
+    }
+}
+
+parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache);
+
 #[cfg(test)]
 struct Dice {
     zustand: u64,
@@ -1581,7 +2058,7 @@ impl Dice {
 #[cfg(test)]
 parts!(Foundation = 1: Dice);
 
-parts!(Foundation = 1: Log, Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber, Netz);
+parts!(Foundation = 1: Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber, Netz);
 
 #[derive(Clone)]
 struct Database {
@@ -3650,6 +4127,7 @@ parts!(Control = 6: Server);
 
 #[tokio::main]
 async fn main() {
+    Log::starten();
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.split_first() {
         Some((first, rest)) if first == "admin" => AdminCommand::run(rest).map(|message| println!("{message}")),
@@ -3673,7 +4151,17 @@ mod tests {
             path::{Path, PathBuf},
         };
 
-        use crate::{Command, Dice, Einstellungen, EinstellungenBefehl, JsonLeser, JsonSchreiber, JsonWert, Netz, Ort, Part, Uhr};
+        use std::{
+            cell::RefCell,
+            io,
+            sync::{Arc, Mutex, PoisonError},
+            time::{Duration, Instant},
+        };
+
+        use crate::{
+            Ausgabe, Befehl, Command, Dice, Einstellungen, EinstellungenBefehl, Fehlschlag, Foundation, Git, JsonLeser, JsonSchreiber, JsonWert, Log, Netz, Ort, Part, Prozess, Prozesse, Secret,
+            Sprache, Tier, Uhr,
+        };
 
         fn command(name: &str, path: &str) -> Command {
             Command { name: name.into(), path: path.into(), route: axum::routing::get(|| async {}) }
@@ -4312,6 +4800,345 @@ mod tests {
             JsonSchreiber::anhaengen(&tagebuch, &erster).expect("erste Zeile");
             JsonSchreiber::anhaengen(&tagebuch, &json("[1, 2]")).expect("zweite Zeile");
             assert_eq!(fs::read_to_string(&tagebuch).expect("lesen"), "{\"a\": \"ä\", \"b\": [1.5]}\n[1, 2]\n");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        const TOKEN: &str = "ghp_Werft0123456789abcdefABCDEF";
+        const ANMELDUNG: &str = "eC1hY2Nlc3MtdG9rZW46Z2hwX1dlcmZ0MDEyMzQ1Njc4OWFiY2RlZkFCQ0RFRg==";
+
+        struct Mitschrift(Arc<Mutex<Vec<u8>>>);
+
+        impl Part for Mitschrift {
+            type Level = Tier<1>;
+            const NAME: &'static str = "Mitschrift";
+        }
+
+        impl Foundation for Mitschrift {}
+
+        impl io::Write for Mitschrift {
+            fn write(&mut self, daten: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(daten);
+                Ok(daten.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn mitschreiben<T>(arbeit: impl FnOnce() -> T) -> (T, String) {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            let puffer = Arc::new(Mutex::new(Vec::new()));
+            let ziel = Arc::clone(&puffer);
+            let abo = tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_ansi(false).without_time().with_writer(move || Mitschrift(Arc::clone(&ziel))));
+            let ergebnis = tracing::subscriber::with_default(abo, arbeit);
+            let text = String::from_utf8_lossy(&puffer.lock().unwrap_or_else(PoisonError::into_inner)).into_owned();
+            (ergebnis, text)
+        }
+
+        type Aufzeichnung = (Vec<String>, Vec<(String, String)>, Option<String>);
+
+        struct Attrappe {
+            code: i32,
+            aufrufe: RefCell<Vec<Aufzeichnung>>,
+        }
+
+        impl Part for Attrappe {
+            type Level = Tier<1>;
+            const NAME: &'static str = "Attrappe";
+        }
+
+        impl Foundation for Attrappe {}
+
+        impl Prozess for Attrappe {
+            fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+                let text = |teil: &OsString| teil.to_string_lossy().into_owned();
+                let umgebung = befehl.umgebung.iter().flatten().map(|(name, wert)| (text(name), text(wert))).collect();
+                self.aufrufe.borrow_mut().push((befehl.argumente.iter().map(text).collect(), umgebung, befehl.eingabe.clone()));
+                Ok(Ausgabe { code: self.code, aus: " fertig \n".into(), fehler: if self.code == 0 { String::new() } else { "kaputt\n".into() } })
+            }
+        }
+
+        fn attrappe(code: i32) -> Attrappe {
+            Attrappe { code, aufrufe: RefCell::new(Vec::new()) }
+        }
+
+        #[test]
+        fn log_regel_haelt_schluessel_und_tokens_heraus() {
+            Log::verbergen("tresor-geheimnis-ohne-muster");
+            Log::verbergen("kurz");
+            let faelle: &[(&str, &str)] = &[
+                ("grund", TOKEN),
+                ("grund", "remote: github_pat_11ABCDEFG0123456789_abcdefghijklmnop ungültig"),
+                ("grund", "Schlüssel sk-ant-api03-Abc_def-0123456789 abgelehnt"),
+                ("grund", &format!("AUTHORIZATION: basic {ANMELDUNG}")),
+                ("grund", "authorization: Bearer abcdefgh12345678"),
+                ("grund", "Authorization: token 0123456789abcdef"),
+                ("grund", "fatal: https://nutzer:passwort@github.com/o/r.git nicht erreichbar"),
+                ("grund", "x-access-token:irgendwas"),
+                ("grund", "bekannt: tresor-geheimnis-ohne-muster!"),
+            ];
+            for (feld, wert) in faelle {
+                let roh = Log::roh("Git", "holen", &[(feld, wert)]);
+                assert_eq!(roh.broken(), vec!["Kein Schlüssel und kein Token im Protokoll"], "Gegenprobe ohne Reinigung: {wert}");
+                let sauber = Log::neu("Git", "holen", &[(feld, wert)]);
+                assert!(sauber.broken().is_empty(), "{}", sauber.zeile());
+                assert!(sauber.zeile().contains(Log::MASKE), "{}", sauber.zeile());
+                assert!(!sauber.zeile().contains(TOKEN) && !sauber.zeile().contains(ANMELDUNG) && !sauber.zeile().contains("passwort"), "{}", sauber.zeile());
+            }
+            for feld in ["schluessel", "github_token", "Passwort", "SECRET"] {
+                assert_eq!(Log::neu("Tresor", "ablegen", &[(feld, "abc")]).mehr, format!("{feld}=***"));
+                assert_eq!(Log::roh("Tresor", "ablegen", &[(feld, "abc")]).mehr, format!("{feld}=abc"));
+            }
+            for harmlos in ["git -C /srv/werft/projekte/x", "GitHub-Token im Tresor fehlt", "https://github.com/o/r.git", "kurz", "Code 0", "basic"] {
+                assert_eq!(Log::reinigen(harmlos), harmlos);
+                assert!(!Log::verraet(harmlos), "{harmlos}");
+            }
+            assert_eq!(Log::reinigen("a ghp_abcdefghij b ghp_klmnopqrst c"), "a *** b *** c");
+            assert_eq!(Log::reinigen("https://u:p@h/x https://v:q@i/y"), "https://***@h/x https://***@i/y");
+        }
+
+        #[test]
+        fn log_ordnet_felder_reinigt_steuerzeichen_und_kuerzt() {
+            let log = Log::neu("Befehl", "git clone --quiet", &[("wo", "/srv/a"), ("dauer", "1.5 s"), ("ergebnis", "Code 0"), ("art", "x\ny")]);
+            assert_eq!(
+                (log.quelle.as_str(), log.was.as_str(), log.wo.as_str(), log.dauer.as_str(), log.ergebnis.as_str(), log.mehr.as_str()),
+                ("Befehl", "git clone --quiet", "/srv/a", "1.5 s", "Code 0", "art=x?y")
+            );
+            assert_eq!(log.zeile(), "Befehl git clone --quiet wo=/srv/a dauer=1.5 s ergebnis=Code 0 art=x?y");
+            let leer = Log::neu("Zustand", "gesichert", &[]);
+            assert_eq!(leer.zeile(), "Zustand gesichert wo=- dauer=- ergebnis=- -");
+            let lang = Log::neu("Test", "lang", &[("text", &"ä".repeat(500))]);
+            assert_eq!(lang.mehr.chars().count(), "text=".len() + Log::LAENGE);
+            assert_eq!(Log::reinigen(&format!("{}{TOKEN}", "a".repeat(195))), format!("{}***", "a".repeat(195)));
+            assert_eq!(Log::verborgen("Git").zeile(), "Git [verborgen] wo=- dauer=- ergebnis=- -");
+        }
+
+        #[test]
+        fn log_schreibt_ueber_tracing_mit_was_wo_dauer_ergebnis() {
+            let ((), text) = mitschreiben(|| Log::write("Befehl", "git fetch", &[("wo", "/srv/x"), ("dauer", "0.2 s"), ("ergebnis", "Code 0"), ("grund", TOKEN)]));
+            for teil in ["INFO", "quelle=Befehl", "was=git fetch", "wo=/srv/x", "dauer=0.2 s", "ergebnis=Code 0", "mehr=grund=***"] {
+                assert!(text.contains(teil), "{teil} fehlt in {text}");
+            }
+            assert!(!text.contains(TOKEN), "{text}");
+            let ((), sicherheit) = mitschreiben(|| crate::SecurityLog::event("login_failed", &[("ip", "10.0.0.1")]));
+            assert!(sicherheit.contains("quelle=sicherheit") && sicherheit.contains("was=login_failed") && sicherheit.contains("mehr=ip=10.0.0.1"), "{sicherheit}");
+        }
+
+        #[test]
+        fn base64_wie_python() {
+            let faelle = [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")];
+            for (roh, erwartet) in faelle {
+                assert_eq!(Secret::base64(roh.as_bytes()), erwartet);
+            }
+            assert_eq!(Secret::base64(format!("x-access-token:{TOKEN}").as_bytes()), ANMELDUNG);
+            assert_eq!(Secret::base64(&[0xff, 0xfe, 0xfd]), "//79");
+        }
+
+        #[test]
+        fn befehl_liefert_ausgabe_ordner_eingabe_und_umgebung() {
+            let ordner = super::ordner("befehl");
+            let prozesse = Prozesse;
+            assert_eq!(Befehl::neu(["sh", "-c", "printf '  hallo \\n\\n'"]).ausfuehren(&prozesse).ok().as_deref(), Some("hallo"));
+            assert_eq!(Befehl::neu(["pwd"]).im(&ordner).ausfuehren(&prozesse).ok().map(PathBuf::from), Some(ordner.canonicalize().expect("echt")));
+            assert_eq!(Befehl::neu(["cat"]).mit_eingabe(Some("Brief\nzwei")).ausfuehren(&prozesse).ok().as_deref(), Some("Brief\nzwei"));
+            assert_eq!(Befehl::neu(["cat"]).ausfuehren(&prozesse).ok().as_deref(), Some(""));
+            let umgebung = vec![(OsString::from("PATH"), env::var_os("PATH").unwrap_or_default()), (OsString::from("WERFT_PROBE"), OsString::from("ja"))];
+            let gesehen = Befehl::neu(["sh", "-c", "printf '%s|%s' \"$WERFT_PROBE\" \"${HOME:-ohne}\""]).mit_umgebung(umgebung).ausfuehren(&prozesse).ok();
+            assert_eq!(gesehen.as_deref(), Some("ja|ohne"));
+            assert_eq!(Befehl::neu(["sh", "-c", "printf 'ä\\377'"]).ausfuehren(&prozesse).ok().as_deref(), Some("ä\u{fffd}"));
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn befehl_meldet_code_zeitgrenze_start_und_regeln() {
+            let prozesse = Prozesse;
+            let fehler = |befehl: Befehl| befehl.ausfuehren(&prozesse).err().map(|fehlschlag| fehlschlag.to_string());
+            assert_eq!(fehler(Befehl::neu(["sh", "-c", "echo aus; echo ' kaputt ' >&2; exit 3", "x"])).as_deref(), Some("sh -c echo aus; echo ' kaputt ' >&2; exit 3 scheiterte: kaputt"));
+            assert_eq!(fehler(Befehl::neu(["sh", "-c", "echo nur-aus; exit 1"])).as_deref(), Some("sh -c echo nur-aus; exit 1 scheiterte: nur-aus"));
+            let lang = fehler(Befehl::neu(["sh", "-c", "printf 'y%.0s' $(seq 1 2000) >&2; printf 'ENDE' >&2; exit 1"])).expect("rot");
+            assert_eq!(lang.split_once("scheiterte: ").map(|(_, ende)| ende.to_string()), Some(format!("{}ENDE", "y".repeat(Befehl::MELDUNG - 4))));
+            let beginn = Instant::now();
+            let zeit = Befehl::neu(["sleep", "5"]).mit_zeit(Duration::from_millis(150)).ausfuehren(&prozesse);
+            assert!(beginn.elapsed() < Duration::from_secs(3));
+            assert!(matches!(zeit, Err(Fehlschlag::Zeit { ref kopf, ref wo, sekunden: 0 }) if kopf == "sleep 5" && wo == "."));
+            assert!(matches!(Befehl::neu(["werft-gibt-es-nicht"]).ausfuehren(&prozesse), Err(Fehlschlag::Start { .. })));
+            let leer = Befehl::neu(Vec::<OsString>::new());
+            assert_eq!(leer.broken(), vec!["Ein Programm ist angegeben"]);
+            assert!(matches!(leer.ausfuehren(&prozesse), Err(Fehlschlag::Start { .. })));
+            let null = Befehl::neu(["true"]).mit_zeit(Duration::ZERO);
+            assert_eq!(null.broken(), vec!["Die Zeitgrenze ist größer als null"]);
+            assert!(null.ausfuehren(&attrappe(0)).is_err());
+            assert!(Befehl::neu(["true"]).broken().is_empty());
+            assert_eq!(Befehl::neu(["true"]).zeit, Duration::from_secs(600));
+            let signal = Befehl::neu(["sh", "-c", "kill -9 $$"]).ausfuehren(&prozesse).err().map(|fehlschlag| fehlschlag.to_string());
+            assert_eq!(signal.as_deref(), Some("sh -c kill -9 $$ scheiterte: "));
+        }
+
+        #[test]
+        fn befehl_protokolliert_was_wo_dauer_ergebnis() {
+            let (ergebnis, text) = mitschreiben(|| Befehl::neu(["git", "-C", "/srv/x", "status"]).im("/srv/x").ausfuehren(&attrappe(0)));
+            assert_eq!(ergebnis.ok().as_deref(), Some("fertig"));
+            for teil in ["quelle=Befehl", "was=git -C /srv/x", "wo=/srv/x", "dauer=0.0 s", "ergebnis=Code 0"] {
+                assert!(text.contains(teil), "{teil} fehlt in {text}");
+            }
+            let (_, rot) = mitschreiben(|| Befehl::neu(["git", "push"]).ausfuehren(&attrappe(1)));
+            assert!(rot.contains("wo=.") && rot.contains("ergebnis=Code 1"), "{rot}");
+            let (_, zeit) = mitschreiben(|| Befehl::neu(["sleep", "5"]).mit_zeit(Duration::from_millis(50)).ausfuehren(&Prozesse));
+            assert!(zeit.contains("ergebnis=sleep 5 in .: Zeitlimit 0 s überschritten"), "{zeit}");
+        }
+
+        #[test]
+        fn git_traegt_token_nur_in_der_umgebung_wie_python() {
+            let wurzel = super::ordner("git-token");
+            let ziel = wurzel.join("projekte").join("demo");
+            let git = Git::mit(&ziel, Some(TOKEN), Git::<Attrappe>::QUELLE, attrappe(0));
+            let (ergebnis, text) = mitschreiben(|| git.holen("LEVOGNE/Demo", "main"));
+            assert!(ergebnis.is_ok());
+            assert!(wurzel.join("projekte").is_dir());
+            let aufrufe = git.prozess.aufrufe.borrow();
+            let argumente: Vec<String> = aufrufe.iter().map(|(argumente, _, _)| argumente.join(" ")).collect();
+            let ort = ziel.display();
+            assert_eq!(
+                argumente,
+                [
+                    format!("git clone --quiet https://github.com/LEVOGNE/Demo.git {ort}"),
+                    format!("git -C {ort} fetch --quiet --prune origin"),
+                    format!("git -C {ort} checkout --quiet --detach origin/main"),
+                    format!("git -C {ort} reset --quiet --hard origin/main"),
+                    format!("git -C {ort} clean -fdq"),
+                ]
+            );
+            fs::remove_dir_all(&wurzel).expect("aufräumen");
+            for (argumente, umgebung, eingabe) in aufrufe.iter() {
+                let wert = |name: &str| umgebung.iter().find(|(bekannt, _)| bekannt == name).map(|(_, wert)| wert.as_str());
+                assert_eq!(wert("GIT_TERMINAL_PROMPT"), Some("0"));
+                assert_eq!(wert("GIT_CONFIG_COUNT"), Some("1"));
+                assert_eq!(wert("GIT_CONFIG_KEY_0"), Some("http.https://github.com/.extraheader"));
+                assert_eq!(wert("GIT_CONFIG_VALUE_0"), Some(format!("AUTHORIZATION: basic {ANMELDUNG}").as_str()));
+                assert_eq!(umgebung.iter().filter(|(name, _)| name == "GIT_TERMINAL_PROMPT").count(), 1);
+                assert!(argumente.iter().all(|teil| !teil.contains(TOKEN) && !teil.contains(ANMELDUNG)));
+                assert_eq!(eingabe, &None);
+            }
+            assert_eq!(text.matches("quelle=Befehl").count(), 5, "{text}");
+            assert!(!text.contains(TOKEN) && !text.contains(ANMELDUNG), "{text}");
+            let ohne = Git::mit("/tmp/x", None, Git::<Attrappe>::QUELLE, attrappe(0));
+            assert!(ohne.umgebung.iter().all(|(name, _)| name != "GIT_CONFIG_VALUE_0" || env::var_os("GIT_CONFIG_VALUE_0").is_some()));
+            let leer = Git::mit("/tmp/x", Some(""), Git::<Attrappe>::QUELLE, attrappe(0));
+            assert_eq!(leer.umgebung.len(), ohne.umgebung.len());
+            assert_eq!(Git::neu("/tmp/x", None).quelle, "https://github.com/");
+        }
+
+        #[test]
+        fn git_aufruf_reicht_eingabe_durch_und_meldet_fehler() {
+            let git = Git::mit("/srv/x", None, Git::<Attrappe>::QUELLE, attrappe(128));
+            let fehler = git.aufruf(&["commit", "-F", "-"], Some("Nachricht")).err().map(|fehlschlag| fehlschlag.to_string());
+            assert_eq!(fehler.as_deref(), Some("git -C /srv/x scheiterte: kaputt"));
+            assert_eq!(git.prozess.aufrufe.borrow()[0].2.as_deref(), Some("Nachricht"));
+            assert!(git.holen("o/r", "main").is_err());
+            assert_eq!(git.prozess.aufrufe.borrow().len(), 2);
+        }
+
+        fn repo(ordner: &Path) -> Git {
+            fs::create_dir_all(ordner).expect("Ordner");
+            Git::neu(ordner, None)
+        }
+
+        fn einchecken(git: &Git, datei: &str, inhalt: &str) -> String {
+            fs::write(git.ordner.join(datei), inhalt).expect("schreiben");
+            git.aufruf(&["add", "-A"], None).expect("add");
+            git.aufruf(&["-c", "user.name=Werft", "-c", "user.email=werft@example.invalid", "commit", "--quiet", "-m", inhalt], None).expect("commit");
+            git.aufruf(&["push", "--quiet", "origin", "HEAD:main"], None).expect("push");
+            git.aufruf(&["rev-parse", "HEAD"], None).expect("rev-parse")
+        }
+
+        #[test]
+        fn git_holt_aus_lokalem_repo_ohne_netz() {
+            let wurzel = super::ordner("git");
+            let quelle = repo(&wurzel.join("quelle").join("o").join("r.git"));
+            quelle.aufruf(&["init", "--quiet", "--bare", "--initial-branch=main"], None).expect("bare");
+            let arbeit = repo(&wurzel.join("arbeit"));
+            arbeit.aufruf(&["init", "--quiet", "--initial-branch=main"], None).expect("init");
+            arbeit.aufruf(&["remote", "add", "origin", &quelle.ordner.to_string_lossy()], None).expect("remote");
+            fs::write(arbeit.ordner.join("bleibt.txt"), "fest").expect("bleibt");
+            let erster = einchecken(&arbeit, "datei.txt", "eins");
+            let ziel = wurzel.join("projekte").join("tief").join("r");
+            let basis = format!("file://{}/", wurzel.join("quelle").display());
+            let git = Git::mit(&ziel, Some(TOKEN), &basis, Prozesse);
+            let ((), text) = mitschreiben(|| git.holen("o/r", "main").expect("erstes holen"));
+            assert_eq!(fs::read_to_string(ziel.join("datei.txt")).expect("geholt"), "eins");
+            assert_eq!(git.aufruf(&["rev-parse", "HEAD"], None).expect("HEAD"), erster);
+            assert!(text.contains("was=git clone --quiet") && !text.contains(TOKEN) && !text.contains(ANMELDUNG), "{text}");
+            let zweiter = einchecken(&arbeit, "datei.txt", "zwei");
+            fs::write(ziel.join("bleibt.txt"), "verändert").expect("ändern");
+            fs::write(ziel.join("fremd.txt"), "weg").expect("fremd");
+            git.holen("o/r", "main").expect("zweites holen");
+            assert_eq!(fs::read_to_string(ziel.join("datei.txt")).expect("neu"), "zwei");
+            assert_eq!(fs::read_to_string(ziel.join("bleibt.txt")).expect("zurückgesetzt"), "fest");
+            assert!(!ziel.join("fremd.txt").exists());
+            assert_eq!(git.aufruf(&["rev-parse", "HEAD"], None).expect("HEAD"), zweiter);
+            assert_eq!(git.aufruf(&["symbolic-ref", "-q", "HEAD"], None).err().map(|fehlschlag| matches!(fehlschlag, Fehlschlag::Code { .. })), Some(true));
+            let fehlt = Git::mit(wurzel.join("projekte").join("fehlt"), None, &basis, Prozesse).holen("o/gibt-es-nicht", "main").err().map(|fehlschlag| fehlschlag.to_string());
+            assert!(fehlt.as_deref().is_some_and(|text| text.starts_with("git clone --quiet scheiterte: ")), "{fehlt:?}");
+            assert!(matches!(git.holen("o/r", "gibt-es-nicht"), Err(Fehlschlag::Code { .. })));
+            let blockiert = Git::mit(wurzel.join("arbeit").join("datei.txt").join("r"), None, &basis, Prozesse).holen("o/r", "main");
+            assert!(matches!(blockiert, Err(Fehlschlag::Ordner { .. })));
+            fs::remove_dir_all(&wurzel).expect("aufräumen");
+        }
+
+        fn python_texte() -> Vec<String> {
+            let quelle = include_str!("../strecke/strecke.py");
+            let start = quelle.find("    TAFEL = (").expect("TAFEL in strecke.py");
+            let ende = start + quelle[start..].find("\n    )\n").expect("Ende der TAFEL");
+            let mut texte: Vec<String> = Vec::new();
+            let mut zwischen = String::new();
+            let mut teile = quelle[start..ende].split('"');
+            zwischen.push_str(teile.next().unwrap_or_default());
+            while let (Some(text), Some(danach)) = (teile.next(), teile.next()) {
+                match texte.last_mut() {
+                    Some(letzter) if zwischen.trim().is_empty() => letzter.push_str(text),
+                    _ => texte.push(text.to_string()),
+                }
+                zwischen = danach.to_string();
+            }
+            texte
+        }
+
+        #[test]
+        fn sprache_tafel_ist_wortgleich_mit_python() {
+            let texte = python_texte();
+            let mut erwartet = Vec::new();
+            for sprache in Sprache::TAFEL {
+                erwartet.push(sprache.kennung.to_string());
+                erwartet.push(sprache.titel.to_string());
+                erwartet.extend(sprache.marker.iter().map(|marker| marker.to_string()));
+                erwartet.push(sprache.hinweis.to_string());
+            }
+            assert_eq!(texte, erwartet);
+        }
+
+        #[test]
+        fn sprache_erkennt_wie_python() {
+            let ordner = super::ordner("sprache");
+            assert!(Sprache::alle(&ordner).is_empty());
+            assert!(Sprache::erkennen(&ordner).is_none());
+            assert!(Sprache::sicht(&ordner).is_none());
+            assert_eq!(Sprache::vorspann(&ordner), "");
+            fs::create_dir_all(ordner.join("Cargo.toml")).expect("Ordner statt Datei");
+            fs::create_dir_all(ordner.join("static")).expect("static");
+            fs::write(ordner.join("static").join("app.js"), "").expect("app.js");
+            assert_eq!(Sprache::alle(&ordner).iter().map(|sprache| sprache.kennung).collect::<Vec<_>>(), ["javascript"]);
+            fs::write(ordner.join("main.py"), "").expect("main.py");
+            assert_eq!(Sprache::alle(&ordner).iter().map(|sprache| sprache.kennung).collect::<Vec<_>>(), ["python", "javascript"]);
+            fs::remove_dir(ordner.join("Cargo.toml")).expect("Ordner weg");
+            fs::write(ordner.join("Cargo.toml"), "").expect("Cargo.toml");
+            assert_eq!(Sprache::alle(&ordner).iter().map(|sprache| sprache.kennung).collect::<Vec<_>>(), ["rust", "python", "javascript"]);
+            let rust = Sprache::erkennen(&ordner).expect("Rust");
+            assert_eq!((rust.kennung, rust.titel), ("rust", "Rust"));
+            let sicht = Sprache::sicht(&ordner).expect("Sicht");
+            assert_eq!(JsonSchreiber::DATEI.text(&sicht), "{\n \"kennung\": \"rust\",\n \"titel\": \"Rust\"\n}");
+            assert_eq!(Sprache::vorspann(&ordner), format!("{}\n\n", rust.hinweis));
+            assert!(Sprache::vorspann(&ordner).starts_with("Projektsprache: Rust. Arbeite nur mit rustup und cargo."));
             fs::remove_dir_all(&ordner).expect("aufräumen");
         }
     }
