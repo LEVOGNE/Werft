@@ -1,0 +1,21 @@
+{
+ "projekte": {
+  "beispiel": {
+   "titel": "Beispiel",
+   "github": "besitzer/beispiel",
+   "budget": 25.0,
+   "teilung": "woche"
+  },
+  "oelmuehle": {
+   "titel": "Ölmühle Süd",
+   "github": "besitzer/oelmuehle",
+   "budget": 12.35,
+   "gruendung": {
+    "weg": "rust",
+    "idee": "Eine kleine Mühle, die Öl presst – ganz ohne Lärm."
+   }
+  }
+ },
+ "chat_budget": 10.0,
+ "gesamt_budget": 200
+}

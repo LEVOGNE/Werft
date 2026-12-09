@@ -760,9 +760,9 @@ struct Ort {
     port: u16,
     code: PathBuf,
     tls: PathBuf,
+    wurzel: PathBuf,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Ort {
     const STANDARDHEIM: &'static str = "/srv/pruef";
     const STANDARDPORT: u16 = 443;
@@ -811,7 +811,18 @@ impl Ort {
 
     fn umgebung() -> Result<Self, String> {
         let code = env::current_exe().and_then(fs::canonicalize).ok().and_then(|programm| programm.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from(Self::PROGRAMM));
-        Self::aus(env::var_os("HOME"), env::var_os("WERFT_PORT"), code).map(|ort| ort.mit_tls(env::var_os("WERFT_TLS")))
+        Self::aus(env::var_os("HOME"), env::var_os("WERFT_PORT"), code).map(|ort| ort.mit_tls(env::var_os("WERFT_TLS")).mit_wurzel(env::var_os("WERFT_WURZEL")))
+    }
+
+    fn mit_wurzel(mut self, wurzel: Option<OsString>) -> Self {
+        if let Some(wurzel) = wurzel.filter(|wurzel| !wurzel.is_empty()) {
+            self.wurzel = PathBuf::from(wurzel);
+        }
+        self
+    }
+
+    fn wurzel(&self) -> &Path {
+        &self.wurzel
     }
 
     fn mit_tls(mut self, tls: Option<OsString>) -> Self {
@@ -835,7 +846,7 @@ impl Ort {
             None => Self::STANDARDPORT,
             Some(roh) => roh.to_str().and_then(|text| text.trim().parse().ok()).ok_or_else(|| format!("WERFT_PORT ist keine gültige Portnummer: {}", roh.to_string_lossy()))?,
         };
-        Ok(Self { heim, port, code, tls: PathBuf::from(Self::TLS) })
+        Ok(Self { heim, port, code, tls: PathBuf::from(Self::TLS), wurzel: PathBuf::from("/") })
     }
 
     fn fest(pfad: &'static str) -> &'static Path {
@@ -2751,7 +2762,6 @@ struct Sprache {
     hinweis: &'static str,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Sprache {
     const TAFEL: &'static [Sprache] = &[
         Sprache {
@@ -5028,6 +5038,11 @@ impl KiKasse {
         )
     }
 
+    fn woche_leer(&self) -> bool {
+        let tage: Vec<String> = (self.wochenstart()..=self.heute()).map(Uhr::tagtext).collect();
+        !self.konten(&self.konto).any(|eintrag| matches!(eintrag.feld("tage"), Some(JsonWert::Tafel(paare)) if paare.iter().any(|(tag, _)| tage.contains(tag))))
+    }
+
     fn wochengeld(&self, liste: &Projektliste) -> f64 {
         let start = self.wochenstart();
         let rest = (self.monatsende() - start).max(1);
@@ -5050,7 +5065,7 @@ impl KiKasse {
             ("monat", komma(self.monat_kosten(None))),
             ("heute", komma(self.heute_kosten())),
             ("tagesgeld", komma(self.tagesgeld(liste))),
-            ("woche", komma(self.woche_kosten())),
+            ("woche", if self.woche_leer() { JsonWert::Ganz("0".to_owned()) } else { komma(self.woche_kosten()) }),
             ("wochengeld", komma(self.wochengeld(liste))),
             ("rest", komma(Self::positiv(self.budget(liste) - self.monat_kosten(None)))),
             ("resttage", ganz((ende - heute).max(1))),
@@ -5158,14 +5173,12 @@ impl<A: Anfrage> Part for Crates<A> {
 
 impl<A: Anfrage> Storage for Crates<A> {}
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Crates {
     fn neu() -> Self {
         Self::mit(Https, Uhr::jetzt)
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<A: Anfrage> Crates<A> {
     const ADRESSE: &'static str = "https://crates.io/api/v1/crates/";
     const ALTER: f64 = 600.0;
@@ -5546,14 +5559,12 @@ impl Warteschlange {
 type Kostenstand = BTreeMap<PathBuf, ((u64, i64, i64), Arc<Vec<Arc<Buchung>>>)>;
 
 #[derive(Clone)]
-#[cfg_attr(not(test), expect(dead_code))]
 struct Buchung {
     betrag: f64,
     zeit: f64,
     daten: JsonWert,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Buchung {
     fn lesen(zeile: &str) -> Option<Self> {
         let daten = JsonLeser::lesen(zeile.as_bytes()).ok()?;
@@ -5579,7 +5590,6 @@ impl Buchung {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct Kostenposten {
     titel: JsonWert,
     abschnitt: JsonWert,
@@ -5589,7 +5599,6 @@ struct Kostenposten {
     erste: f64,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct Kostenbuch {
     quellen: Vec<PathBuf>,
 }
@@ -6165,7 +6174,6 @@ struct Momentaufnahme {
     ordner: PathBuf,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Momentaufnahme {
     const VERBOTEN: &'static str = "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task";
 
@@ -11211,14 +11219,13 @@ impl<P: Prozess> Part for Tower<P> {
 
 impl<P: Prozess> Domain for Tower<P> {}
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Tower {
+    #[cfg_attr(not(test), expect(dead_code))]
     fn neu() -> Self {
         Self::mit(PathBuf::from("/"), &Einstellungen::laden(), Prozesse)
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<P: Prozess> Tower<P> {
     const DIENSTE: &'static [(&'static str, &'static str)] = &[
         ("pruef-lauf.timer", "Prüfstrecke"),
@@ -14861,10 +14868,756 @@ impl LaufBefehl {
 
 parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, ConsoleBefehl, StartpaketBefehl, VorschauBefehl, FreigabeBefehl, AktualisierungBefehl, LaufBefehl);
 
+struct Lage<P: Prozess = Prozesse, A: Anfrage = Https> {
+    wurzel: PathBuf,
+    kasse: PathBuf,
+    andere: Vec<PathBuf>,
+    schluessel: PathBuf,
+    tower: Tower<P>,
+    crates: Crates<A>,
+    jetzt: fn() -> f64,
+}
+
+impl<P: Prozess, A: Anfrage> Part for Lage<P, A> {
+    type Level = Tier<5>;
+    const NAME: &'static str = "Lage";
+    const RULES: &'static [Rule<Self>] = &[Rule { text: "Die Wurzel der Lage ist ein Ordner", holds: |lage| lage.wurzel.is_dir() }];
+}
+
+impl<P: Prozess, A: Anfrage> Interface for Lage<P, A> {}
+
+impl Lage {
+    fn fuer(ort: &Ort) -> Self {
+        let wurzel = ort.wurzel().to_path_buf();
+        let unter = |datei: &Path| wurzel.join(datei.strip_prefix("/").unwrap_or(datei));
+        let kasse = ort.kasse();
+        let andere = Ort::KASSEN.iter().map(|(_, datei)| Ort::fest(datei)).filter(|datei| *datei != kasse).map(unter).collect();
+        let tower = Tower::mit(wurzel.clone(), &Einstellungen::laden(), Prozesse);
+        Self::mit(wurzel.clone(), unter(kasse), andere, ort.schluessel(), tower, Crates::neu(), Uhr::jetzt)
+    }
+}
+
+impl<P: Prozess, A: Anfrage> Lage<P, A> {
+    const AUSGEFALLEN: &'static str = "–";
+    const HAENGT: f64 = 3_000.0;
+    const LIVE_ALTER: f64 = 1_200.0;
+    const LIVE_ENDE: u64 = 8_192;
+    const VERBOT: &'static [&'static str] = &["kein", "keine", "keinen", "nie", "niemals", "verboten", "nur"];
+    const PFLICHT: &'static [&'static str] = &["jede", "jeder", "jedes", "immer", "pflicht"];
+    const VERLAUFSARTEN: &'static [&'static str] = &["tut", "denkt", "start", "ende"];
+    const BERICHTE: usize = 10;
+
+    fn mit(wurzel: PathBuf, kasse: PathBuf, andere: Vec<PathBuf>, schluessel: PathBuf, tower: Tower<P>, crates: Crates<A>, jetzt: fn() -> f64) -> Self {
+        Self { wurzel, kasse, andere, schluessel, tower, crates, jetzt }
+    }
+
+    fn ort(&self, fest: &str) -> PathBuf {
+        self.wurzel.join(fest.trim_start_matches('/'))
+    }
+
+    fn text(wert: &str) -> JsonWert {
+        JsonWert::Text(wert.to_owned())
+    }
+
+    fn ganz(zahl: i64) -> JsonWert {
+        JsonWert::Ganz(zahl.to_string())
+    }
+
+    fn zahl(wert: Option<&JsonWert>) -> f64 {
+        wert.and_then(Projektliste::zahl).unwrap_or(0.0)
+    }
+
+    fn oder(daten: &JsonWert, name: &str, sonst: JsonWert) -> JsonWert {
+        daten.feld(name).cloned().unwrap_or(sonst)
+    }
+
+    fn zeit(wert: Option<&JsonWert>) -> JsonWert {
+        Self::text(&Uhr::text(Self::zahl(wert)))
+    }
+
+    fn dauer(sekunden: f64) -> String {
+        Uhr::dauer(if sekunden.is_finite() { sekunden as i64 } else { 0 })
+    }
+
+    fn kurz(wert: Option<&JsonWert>, sonst: &str, stellen: usize) -> String {
+        let text = match wert {
+            Some(wert) if KiKasse::wahr(wert) => Projektliste::wort(Some(wert)),
+            _ => sonst.to_owned(),
+        };
+        text.chars().take(stellen).collect()
+    }
+
+    fn gruppiert(ziffern: &str) -> String {
+        let (vorzeichen, rest) = ziffern.strip_prefix('-').map_or(("", ziffern), |rest| ("-", rest));
+        let mut aus = String::from(vorzeichen);
+        for (stelle, ziffer) in rest.chars().enumerate() {
+            if stelle > 0 && (rest.len() - stelle) % 3 == 0 {
+                aus.push('.');
+            }
+            aus.push(ziffer);
+        }
+        aus
+    }
+
+    fn gb(zahl: f64) -> String {
+        format!("{} GB", Self::gruppiert(&format!("{:.0}", zahl / 1e9)))
+    }
+
+    fn menge(zahl: f64) -> String {
+        (if zahl >= 1e12 { format!("{:.1} TB", zahl / 1e12) } else { format!("{:.0} GB", zahl / 1e9) }).replace('.', ",")
+    }
+
+    fn geld(betrag: f64) -> String {
+        format!("{betrag:.2}").replace('.', ",")
+    }
+
+    fn prozent(rest: f64, gesamt: f64) -> JsonWert {
+        Self::ganz((100.0 - rest / gesamt.max(1.0) * 100.0).round_ties_even() as i64)
+    }
+
+    fn iso(text: &str) -> Option<f64> {
+        let (datum, uhr) = text.split_once(['T', ' '])?;
+        let mut teile = datum.split('-').map(str::parse::<i64>);
+        let (Some(Ok(jahr)), Some(Ok(monat)), Some(Ok(tag)), None) = (teile.next(), teile.next(), teile.next(), teile.next()) else { return None };
+        let stelle = uhr.find(['Z', '+', '-']).unwrap_or(uhr.len());
+        let (zeit, zone) = uhr.split_at(stelle);
+        let mut teile = zeit.split(':');
+        let stunde: i64 = teile.next()?.parse().ok()?;
+        let minute: i64 = teile.next()?.parse().ok()?;
+        let sekunden: f64 = teile.next().map_or(Some(0.0), |sekunden| sekunden.parse().ok())?;
+        let versatz = match zone.chars().next() {
+            None | Some('Z') => 0,
+            Some(vorzeichen) => {
+                let (st, mi) = zone[1..].split_once(':')?;
+                let summe = st.parse::<i64>().ok()? * 3_600 + mi.parse::<i64>().ok()? * 60;
+                if vorzeichen == '-' { -summe } else { summe }
+            }
+        };
+        Some((Uhr::tage(jahr, monat, tag) * Uhr::TAG + stunde * 3_600 + minute * 60 - versatz) as f64 + sekunden)
+    }
+
+    fn kassenzeit(tage: i64) -> String {
+        let utc = Uhr::mitternacht(tage);
+        let versatz = Uhr::versatz(utc) / 60;
+        format!("{}T00:00{}{:02}:{:02}", Uhr::tagtext(tage), if versatz < 0 { '-' } else { '+' }, versatz.abs() / 60, versatz.abs() % 60)
+    }
+
+    fn kassenlage(&self, kasse: &KiKasse, liste: &Projektliste) -> JsonWert {
+        let JsonWert::Tafel(paare) = kasse.lage(liste) else { return JsonWert::Tafel(Vec::new()) };
+        let mut aus = Vec::with_capacity(paare.len() + 2);
+        for (name, wert) in paare {
+            let nach_monatstage = name == "monatstage";
+            aus.push((name, wert));
+            if nach_monatstage {
+                aus.push(("beginn".to_owned(), Self::text(&Self::kassenzeit(Uhr::monatsanfang(kasse.heute())))));
+                aus.push(("ende".to_owned(), Self::text(&Self::kassenzeit(kasse.monatsende()))));
+            }
+        }
+        JsonWert::Tafel(aus)
+    }
+
+    fn ergebnis(eintrag: &JsonWert, laeuft: bool) -> &'static str {
+        let seit = eintrag.feld("laeuft_seit");
+        if laeuft && seit.is_some_and(KiKasse::wahr) && Self::zahl(eintrag.feld("beginn")) < Self::zahl(seit) {
+            return "läuft";
+        }
+        match eintrag.feld("code") {
+            None => "noch nie",
+            Some(code) if !matches!(code, JsonWert::Nichts | JsonWert::Text(_) | JsonWert::Liste(_) | JsonWert::Tafel(_)) && Self::zahl(Some(code)) == 0.0 => "grün",
+            Some(_) => "rot",
+        }
+    }
+
+    fn pruefungen(projekt: &Projekt, eintrag: &JsonWert, laeuft: bool) -> JsonWert {
+        let seit = if Self::ergebnis(eintrag, laeuft) == "läuft" { Self::zahl(eintrag.feld("laeuft_seit")) } else { 0.0 };
+        let mut vorne = true;
+        let mut liste = Vec::new();
+        if let JsonWert::Tafel(paare) = projekt.pruefungen() {
+            for (name, daten) in paare {
+                let mut stand = if matches!(daten.feld("result"), Some(JsonWert::Text(ergebnis)) if ergebnis == "ok") { "grün" } else { "rot" };
+                if seit != 0.0 && Self::zahl(daten.feld("attempt_at")) < seit {
+                    stand = if vorne { "läuft" } else { "wartet" };
+                    vorne = false;
+                }
+                liste.push(Kostenbuch::tafel(vec![
+                    ("name", Self::text(&name)),
+                    ("stand", Self::text(stand)),
+                    ("erfolg", Self::text(&Self::kurz(daten.feld("success_iso"), Self::AUSGEFALLEN, 16))),
+                    ("faellig", Self::text(&Self::kurz(daten.feld("next_due"), Self::AUSGEFALLEN, usize::MAX))),
+                ]));
+            }
+        }
+        JsonWert::Liste(liste)
+    }
+
+    fn regelart(text: &str) -> &'static str {
+        let wort: String = text.split(' ').next().unwrap_or_default().to_lowercase().chars().filter(|zeichen| zeichen.is_alphanumeric() || *zeichen == '_').collect();
+        let klein = text.to_lowercase();
+        if Self::VERBOT.contains(&wort.as_str()) {
+            "verbot"
+        } else if Self::PFLICHT.contains(&wort.as_str()) || klein.contains(" ist pflicht") || format!(" {klein} ").contains(" muss ") {
+            "pflicht"
+        } else {
+            "regel"
+        }
+    }
+
+    fn trenner(zelle: &str) -> bool {
+        let rest = zelle.strip_prefix(':').unwrap_or(zelle);
+        let rest = rest.strip_suffix(':').unwrap_or(rest);
+        rest.len() >= 3 && rest.bytes().all(|zeichen| zeichen == b'-')
+    }
+
+    fn gliedern(text: &str) -> Vec<(String, JsonWert)> {
+        let (mut titel, mut abschnitte, mut block) = (String::new(), Vec::<JsonWert>::new(), false);
+        for (nummer, zeile) in Tagebuch::zeilen(text).into_iter().enumerate() {
+            let rein = zeile.trim();
+            let nummer = nummer as i64;
+            if rein.starts_with("```") {
+                block = !block;
+                continue;
+            }
+            if block || rein.is_empty() {
+                continue;
+            }
+            if let Some(rest) = rein.strip_prefix("# ").filter(|_| titel.is_empty()) {
+                titel = rest.trim().to_owned();
+                continue;
+            }
+            if rein.starts_with('#') {
+                abschnitte.push(Kostenbuch::tafel(vec![
+                    ("titel", Self::text(rein.trim_start_matches('#').trim())),
+                    ("zeilen", JsonWert::Liste(Vec::new())),
+                    ("tabelle", JsonWert::Liste(Vec::new())),
+                    ("zeile", Self::ganz(nummer)),
+                ]));
+                continue;
+            }
+            if abschnitte.is_empty() {
+                abschnitte.push(Kostenbuch::tafel(vec![
+                    ("titel", Self::text("Grundsatz")),
+                    ("zeilen", JsonWert::Liste(Vec::new())),
+                    ("tabelle", JsonWert::Liste(Vec::new())),
+                    ("zeile", Self::ganz(-1)),
+                ]));
+            }
+            let Some(teil) = abschnitte.last_mut() else { continue };
+            if rein.starts_with('|') {
+                let zellen: Vec<&str> = rein.trim_matches('|').split('|').map(str::trim).collect();
+                if !zellen.iter().filter(|zelle| !zelle.is_empty()).all(|zelle| Self::trenner(zelle))
+                    && let Some(JsonWert::Liste(tabelle)) = teil.feld_mut("tabelle")
+                {
+                    tabelle.push(JsonWert::Liste(zellen.into_iter().map(Self::text).collect()));
+                }
+                continue;
+            }
+            let rein = Self::aufzaehlung(rein);
+            if (rein.starts_with("Wächter:") || rein.starts_with("Heimat:"))
+                && let Some((art, rest)) = rein.split_once(':')
+                && let Some(JsonWert::Liste(zeilen)) = teil.feld_mut("zeilen")
+                && let Some(letzte) = zeilen.last_mut()
+            {
+                letzte.setzen(&art.to_lowercase().replace('ä', "ae"), Self::text(rest.trim()));
+                letzte.setzen("bis", Self::ganz(nummer));
+                continue;
+            }
+            let (regel, waechter) = rein.split_once(" Wächter: ").unwrap_or((rein, ""));
+            if let Some(JsonWert::Liste(zeilen)) = teil.feld_mut("zeilen") {
+                zeilen.push(Kostenbuch::tafel(vec![
+                    ("text", Self::text(regel.trim())),
+                    ("art", Self::text(Self::regelart(regel))),
+                    ("waechter", Self::text(waechter.trim())),
+                    ("zeile", Self::ganz(nummer)),
+                    ("bis", Self::ganz(nummer)),
+                ]));
+            }
+        }
+        let (mut bewacht, mut regeln) = (0, 0);
+        for teil in &abschnitte {
+            if let Some(JsonWert::Liste(zeilen)) = teil.feld("zeilen") {
+                regeln += zeilen.len() as i64;
+                bewacht += zeilen.iter().filter(|zeile| matches!(zeile.feld("waechter"), Some(JsonWert::Text(waechter)) if !waechter.is_empty() && !waechter.contains("nichts prüft"))).count() as i64;
+            }
+        }
+        vec![("titel".into(), Self::text(&titel)), ("abschnitte".into(), JsonWert::Liste(abschnitte)), ("bewacht".into(), Self::ganz(bewacht)), ("regeln".into(), Self::ganz(regeln))]
+    }
+
+    fn aufzaehlung(rein: &str) -> &str {
+        let ziffern = rein.bytes().take_while(u8::is_ascii_digit).count();
+        let marke = if ziffern > 0 && rein[ziffern..].starts_with('.') { Some(ziffern + 1) } else { rein.chars().next().filter(|zeichen| matches!(zeichen, '-' | '*' | '•')).map(char::len_utf8) };
+        match marke {
+            Some(laenge) if rein[laenge..].starts_with(char::is_whitespace) => rein[laenge..].trim_start(),
+            _ => rein,
+        }
+    }
+
+    fn regeln(&self, projekt: &Projekt) -> JsonWert {
+        let text: String = projekt.regeln_lesen().chars().take(KiHilfe::<Claude, Prozesse>::GROESSE).collect();
+        let mut vorschlag = JsonLeser::datei_tafel::<Self>(&self.ort(Ort::REGELN).join(format!("{}.json", projekt.kennung))).filter(|paare| !paare.is_empty()).map(JsonWert::Tafel);
+        if let Some(vorschlag) = vorschlag.as_mut() {
+            let zeit = Self::zeit(vorschlag.feld("zeit"));
+            vorschlag.setzen("zeit", zeit);
+            if let Some(JsonWert::Text(inhalt)) = vorschlag.feld("text").cloned().filter(KiKasse::wahr) {
+                for (name, wert) in Self::gliedern(&inhalt) {
+                    vorschlag.setzen(&name, wert);
+                }
+            }
+        }
+        let mut aus = Self::gliedern(&text);
+        aus.push(("text".into(), Self::text(&text)));
+        aus.push(("vorschlag".into(), vorschlag.unwrap_or(JsonWert::Nichts)));
+        let system = RegelHelfer::KAESTEN.iter().map(|(titel, art, hilfe)| Kostenbuch::tafel(vec![("titel", Self::text(titel)), ("art", Self::text(art)), ("hilfe", Self::text(hilfe))])).collect();
+        aus.push(("system".into(), JsonWert::Liste(system)));
+        JsonWert::Tafel(aus)
+    }
+
+    fn haengt(&self, daten: JsonWert) -> JsonWert {
+        let mut daten = daten;
+        if matches!(daten.feld("status"), Some(JsonWert::Text(status)) if status == "läuft") && (self.jetzt)() - Self::zahl(daten.feld("beginn")) > Self::HAENGT {
+            daten.setzen("status", Self::text("gescheitert"));
+            daten.setzen("grund", Self::text("Abgebrochen, es kam nach 50 Minuten kein Ergebnis."));
+        }
+        daten
+    }
+
+    fn leer() -> JsonWert {
+        Kostenbuch::tafel(vec![("status", Self::text("leer"))])
+    }
+
+    fn roadmap(&self, projekt: &Projekt) -> JsonWert {
+        let daten = self.haengt(Momentaufnahme::lesen(&self.ort(Ort::ROADMAP), &projekt.kennung));
+        if !KiKasse::wahr(&daten) {
+            return Self::leer();
+        }
+        let mut aus = daten.clone();
+        aus.setzen("zeit", Self::zeit(daten.feld("zeit")));
+        aus
+    }
+
+    fn moment(&self, projekt: &Projekt) -> JsonWert {
+        let ordner = self.ort(Ort::MOMENT);
+        let daten = self.haengt(Momentaufnahme::lesen(&ordner, &projekt.kennung));
+        if !KiKasse::wahr(&daten) {
+            return Self::leer();
+        }
+        let fakten = daten.feld("fakten").filter(|fakten| KiKasse::wahr(fakten)).cloned().unwrap_or_else(|| JsonWert::Tafel(Vec::new()));
+        let mut git = daten.feld("fakten").and_then(|fakten| fakten.feld("git")).filter(|git| KiKasse::wahr(git)).cloned().unwrap_or_else(|| JsonWert::Tafel(Vec::new()));
+        git.setzen("zeit", Self::zeit(git.feld("zeit")));
+        let mut fakten = fakten;
+        fakten.setzen("git", git);
+        let mut aus = daten.clone();
+        aus.setzen("zeit", Self::zeit(daten.feld("zeit")));
+        aus.setzen("bild_zeit", Self::zeit(daten.feld("bild_zeit")));
+        aus.setzen("fortschritt", Momentaufnahme { ordner }.fortschritt(&projekt.kennung, &daten, (self.jetzt)()).unwrap_or(JsonWert::Nichts));
+        aus.setzen("fakten", fakten);
+        aus
+    }
+
+    fn veroeffentlichung(stand: &JsonWert) -> JsonWert {
+        if !KiKasse::wahr(stand) {
+            return JsonWert::Nichts;
+        }
+        Kostenbuch::tafel(vec![
+            ("status", Self::oder(stand, "status", Self::text(""))),
+            ("version", Self::oder(stand, "version", Self::text(""))),
+            ("paket", Self::oder(stand, "paket", JsonWert::Wahrheit(true))),
+            ("titel", Self::oder(stand, "titel", Self::text(""))),
+            ("url", Self::oder(stand, "url", Self::text(""))),
+            ("meldung", Self::oder(stand, "meldung", Self::text(""))),
+            ("zeit", Self::zeit(stand.feld("zeit"))),
+        ])
+    }
+
+    fn vorschau(&self, kennung: &str) -> JsonWert {
+        let vorschau = Vorschau::mit(self.wurzel.clone(), &Einstellungen::standard(), String::new(), None, Prozesse, Https);
+        let Some(eintrag) = vorschau.eintrag(kennung).filter(KiKasse::wahr) else { return JsonWert::Nichts };
+        Kostenbuch::tafel(vec![
+            ("port", Self::oder(&eintrag, "port", JsonWert::Nichts)),
+            ("zustand", Self::oder(&eintrag, "zustand", Self::text(""))),
+            ("meldung", Self::oder(&eintrag, "meldung", Self::text(""))),
+            ("sha", Self::oder(&eintrag, "sha", Self::text(""))),
+            ("zeit", Self::zeit(eintrag.feld("zeit"))),
+        ])
+    }
+
+    fn schaetzung(&self, auftrag: &JsonWert, teile: &[JsonWert], beginn: f64) -> Vec<(&'static str, JsonWert)> {
+        let jetzt = (self.jetzt)();
+        let fertig = Self::zahl(auftrag.feld("aktuell")).min(teile.len() as f64);
+        let mut laufend = if beginn != 0.0 { jetzt - beginn } else { 0.0 };
+        let von = [teile.first().and_then(|teil| teil.feld("beginn")), auftrag.feld("zeit")].into_iter().flatten().find(|wert| KiKasse::wahr(wert));
+        let start = Self::zahl(von);
+        let schnitt = if fertig != 0.0 && start != 0.0 && beginn != 0.0 {
+            Some(((beginn - start) / fertig).max(60.0))
+        } else if fertig != 0.0 && start != 0.0 {
+            let schnitt = ((jetzt - start) / (fertig + 0.5)).max(60.0);
+            laufend = schnitt / 2.0;
+            Some(schnitt)
+        } else {
+            None
+        };
+        let anteil = schnitt.map_or(0.0, |schnitt| (laufend / schnitt).min(0.95));
+        let fortschritt = Self::ganz(((fertig + anteil) / teile.len() as f64 * 100.0).round_ties_even() as i64);
+        let Some(schnitt) = schnitt else { return vec![("fortschritt", fortschritt), ("rest", Self::text("")), ("fertig_um", Self::text(""))] };
+        let rest = (schnitt * (teile.len() as f64 - fertig) - laufend).max(60.0);
+        vec![("fortschritt", fortschritt), ("rest", Self::text(&format!("ca. {}", Self::dauer(rest)))), ("fertig_um", Self::text(&Uhr::text(jetzt + rest)))]
+    }
+
+    fn grob(sekunden: f64) -> String {
+        if sekunden < 60.0 {
+            "weniger als 1 min".to_owned()
+        } else if sekunden < 7_200.0 {
+            format!("{} min", (sekunden / 60.0).floor() as i64)
+        } else {
+            Self::dauer(sekunden)
+        }
+    }
+
+    fn verlauf(&self, kennung: &str) -> Option<JsonWert> {
+        let berichte = self.ort(Ort::BERICHTE);
+        let vorsatz = format!("{kennung}-");
+        let ordner = fs::read_dir(&berichte)
+            .ok()?
+            .flatten()
+            .filter(|eintrag| eintrag.file_name().to_string_lossy().starts_with(&vorsatz) && eintrag.path().is_dir())
+            .max_by_key(|eintrag| eintrag.file_name())?;
+        let datei = ordner.path().join("verlauf.jsonl");
+        let stand = fs::metadata(&datei).ok().filter(fs::Metadata::is_file)?;
+        let alter = stand.modified().ok().and_then(|zeit| zeit.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |zeit| zeit.as_secs_f64());
+        if (self.jetzt)() - alter > Self::LIVE_ALTER {
+            return None;
+        }
+        let mut quelle = fs::File::open(&datei).ok()?;
+        io::Seek::seek(&mut quelle, io::SeekFrom::Start(stand.len().saturating_sub(Self::LIVE_ENDE))).ok()?;
+        let mut roh = Vec::new();
+        io::Read::read_to_end(&mut quelle, &mut roh).ok()?;
+        let text = String::from_utf8_lossy(&roh);
+        Tagebuch::zeilen(&text)
+            .into_iter()
+            .rev()
+            .filter_map(|zeile| JsonLeser::lesen(zeile.as_bytes()).ok())
+            .find(|letzter| matches!(letzter, JsonWert::Tafel(_)) && matches!(letzter.feld("art"), Some(JsonWert::Text(art)) if Self::VERLAUFSARTEN.contains(&art.as_str())))
+    }
+
+    fn live(&self, kennung: &str, auftrag: &JsonWert, teile: &[JsonWert]) -> JsonWert {
+        let status = matches!(auftrag.feld("status"), Some(JsonWert::Text(status)) if status == "baut" || status == "veröffentlicht gerade");
+        if !status || teile.is_empty() {
+            return JsonWert::Nichts;
+        }
+        let aktuell = Self::zahl(auftrag.feld("aktuell"));
+        let teil = &teile[(aktuell.max(0.0) as usize).min(teile.len() - 1)];
+        let beginn = Self::zahl(teil.feld("beginn"));
+        let jetzt = (self.jetzt)();
+        let mut sicht = Kostenbuch::tafel(vec![
+            ("seit", Self::text(&if beginn != 0.0 { Self::grob(jetzt - beginn) } else { String::new() })),
+            ("modell", Self::text("")),
+            ("art", Self::text("")),
+            ("text", Self::text("")),
+            ("vor", Self::text("")),
+            ("teil", Self::ganz((aktuell + 1.0).min(teile.len() as f64) as i64)),
+            ("teile", Self::ganz(teile.len() as i64)),
+        ]);
+        for (name, wert) in self.schaetzung(auftrag, teile, beginn) {
+            sicht.setzen(name, wert);
+        }
+        if !matches!(teil.feld("status"), Some(JsonWert::Text(status)) if status == "in Arbeit") {
+            return sicht;
+        }
+        if let Some(letzter) = self.verlauf(kennung) {
+            let zeit = letzter.feld("zeit").filter(|zeit| KiKasse::wahr(zeit)).map_or(jetzt, |zeit| Self::zahl(Some(zeit)));
+            sicht.setzen("modell", Self::text(&Self::kurz(letzter.feld("modell"), "", usize::MAX)));
+            sicht.setzen("art", Self::text(&Self::kurz(letzter.feld("art"), "", usize::MAX)));
+            sicht.setzen("text", Self::text(&Self::kurz(letzter.feld("text"), "", 240)));
+            sicht.setzen("vor", Self::text(&Self::grob(jetzt - zeit)));
+        }
+        sicht
+    }
+
+    fn auftrag(&self, auftrag: Option<&JsonWert>, kennung: &str) -> JsonWert {
+        let Some(auftrag) = auftrag.filter(|auftrag| KiKasse::wahr(auftrag)) else { return JsonWert::Nichts };
+        let teile: Vec<JsonWert> = match auftrag.feld("teile") {
+            Some(JsonWert::Liste(teile)) => teile.clone(),
+            _ => Vec::new(),
+        };
+        let live = if kennung.is_empty() { JsonWert::Nichts } else { self.live(kennung, auftrag, &teile) };
+        let sichten = teile
+            .iter()
+            .map(|teil| {
+                Kostenbuch::tafel(vec![
+                    ("text", Self::oder(teil, "text", Self::text(""))),
+                    ("status", Self::oder(teil, "status", Self::text(""))),
+                    ("versuche", Self::oder(teil, "versuche", Self::ganz(0))),
+                    ("version", Self::oder(teil, "version", Self::text(""))),
+                    ("titel", Self::oder(teil, "titel", Self::text(""))),
+                    ("bericht", Self::oder(teil, "bericht", Self::text(""))),
+                ])
+            })
+            .collect();
+        Kostenbuch::tafel(vec![
+            ("text", Self::oder(auftrag, "text", Self::text(""))),
+            ("status", Self::oder(auftrag, "status", Self::text(""))),
+            ("grund", Self::oder(auftrag, "grund", Self::text(""))),
+            ("live", live),
+            ("zeit", Self::zeit(auftrag.feld("zeit"))),
+            ("aktuell", Self::oder(auftrag, "aktuell", Self::ganz(0))),
+            ("weggelassen", Self::oder(auftrag, "weggelassen", JsonWert::Liste(Vec::new()))),
+            ("einschaetzung", Self::oder(auftrag, "einschaetzung", JsonWert::Nichts)),
+            ("ziel", Lauf::<Claude, Prozesse, Https>::ziel(auftrag.feld("ziel"))),
+            ("teile", JsonWert::Liste(sichten)),
+        ])
+    }
+
+    fn einrichtung(&self, projekt: &Projekt) -> JsonWert {
+        let (pakete, version) = match (Projekt::pakete(&projekt.ordner), Freigabe::<Prozesse, Https>::version(&projekt.ordner)) {
+            (Ok((pakete, _)), Ok(version)) => (pakete, version),
+            _ => (Vec::new(), String::new()),
+        };
+        let crates = pakete
+            .iter()
+            .map(|name| {
+                let online = self.crates.paket(name);
+                Kostenbuch::tafel(vec![
+                    ("name", Self::text(name)),
+                    ("url", Self::text(&format!("https://crates.io/crates/{name}"))),
+                    ("version", Self::text(online.as_ref().map_or("", |paket| &paket.version))),
+                    ("downloads", Self::ganz(online.as_ref().map_or(0, |paket| paket.downloads))),
+                    ("zeit", Self::text(&online.as_ref().map_or_else(String::new, |paket| Uhr::text(Self::iso(&paket.zeit).unwrap_or(0.0))))),
+                    ("erreichbar", JsonWert::Wahrheit(online.is_some())),
+                ])
+            })
+            .collect();
+        Kostenbuch::tafel(vec![
+            ("ordner", Self::text(&projekt.ordner.to_string_lossy())),
+            ("arbeitskopie", Self::text(&self.ort(Ort::ARBEIT).join(&projekt.kennung).to_string_lossy())),
+            ("berichte", Self::text(&self.ort(Ort::BERICHTE).to_string_lossy())),
+            ("version", Self::text(&version)),
+            ("crates", JsonWert::Liste(crates)),
+            ("repo_url", Self::text(&projekt.repo().map_or_else(String::new, |repo| format!("https://github.com/{repo}")))),
+        ])
+    }
+
+    fn freigaben(&self, liste: &[Projekt]) -> JsonWert {
+        let stand = Stand::oeffnen(&self.ort(Ort::STAND));
+        let mut aus = Vec::new();
+        for projekt in liste {
+            let eintrag = stand.projekt(&projekt.kennung);
+            if !KiKasse::wahr(&eintrag) {
+                continue;
+            }
+            let ablehnungen = match eintrag.feld("ablehnungen") {
+                Some(JsonWert::Liste(ablehnungen)) => {
+                    ablehnungen.iter().map(|ablehnung| Kostenbuch::tafel(vec![("grund", Self::oder(ablehnung, "grund", Self::text(""))), ("zeit", Self::zeit(ablehnung.feld("zeit")))])).collect()
+                }
+                _ => Vec::new(),
+            };
+            aus.push(Kostenbuch::tafel(vec![
+                ("projekt", Self::text(&projekt.kennung)),
+                ("titel", Self::text(&projekt.titel())),
+                ("status", Self::oder(&eintrag, "status", Self::text(""))),
+                ("version", Self::oder(&eintrag, "version", Self::text(""))),
+                ("zweig", Self::oder(&eintrag, "zweig", Self::text(""))),
+                ("url", Self::oder(&eintrag, "url", Self::text(""))),
+                ("sha", Self::oder(&eintrag, "sha", Self::text(""))),
+                ("titel_vorschlag", Self::oder(&eintrag, "titel", Self::text(""))),
+                ("bericht", Self::oder(&eintrag, "bericht", Self::text(""))),
+                ("meldung", Self::oder(&eintrag, "meldung", Self::text(""))),
+                ("zeit", Self::zeit(eintrag.feld("zeit"))),
+                ("ablehnungen", JsonWert::Liste(ablehnungen)),
+            ]));
+        }
+        JsonWert::Liste(aus)
+    }
+
+    fn dienste(&self) -> JsonWert {
+        let JsonWert::Liste(paare) = self.tower.dienste() else { return JsonWert::Liste(Vec::new()) };
+        JsonWert::Liste(
+            paare
+                .iter()
+                .map(|paar| {
+                    let JsonWert::Liste(teile) = paar else { return JsonWert::Nichts };
+                    let zustand = match teile.get(1) {
+                        Some(JsonWert::Text(zustand)) if zustand == "active" => "an".to_owned(),
+                        anders => Projektliste::wort(anders),
+                    };
+                    Kostenbuch::tafel(vec![("titel", Self::text(&Projektliste::wort(teile.first()))), ("zustand", Self::text(&zustand))])
+                })
+                .collect(),
+        )
+    }
+
+    fn arbeit(&self) -> JsonWert {
+        let JsonWert::Liste(eintraege) = self.tower.arbeit() else { return JsonWert::Liste(Vec::new()) };
+        JsonWert::Liste(
+            eintraege
+                .iter()
+                .map(|eintrag| Kostenbuch::tafel(vec![("was", Self::oder(eintrag, "was", Self::text(""))), ("seit", Self::text(&Self::dauer(Self::zahl(eintrag.feld("sekunden")))))]))
+                .collect(),
+        )
+    }
+
+    fn turm(&self, zahlen: &JsonWert, dienste: JsonWert) -> JsonWert {
+        let zahl = |name: &str| Self::zahl(zahlen.feld(name));
+        let kerne = zahlen.feld("kerne").filter(|kerne| KiKasse::wahr(kerne));
+        let kernzahl = kerne.map_or(1.0, |kerne| Self::zahl(Some(kerne)));
+        let last = Projektliste::wort(zahlen.feld("last"));
+        let cpu = (last.parse::<f64>().unwrap_or(0.0) / kernzahl.max(1.0) * 100.0).round_ties_even().min(100.0) as i64;
+        let neustart = Neustart::neu(&self.wurzel).zeit();
+        let (ram_frei, ram_gesamt, daten_frei, daten_gesamt, ssd_frei, ssd_gesamt) =
+            (zahl("ram_frei"), zahl("ram_gesamt"), zahl("daten_frei"), zahl("daten_gesamt"), zahl("ssd_frei"), zahl("ssd_gesamt"));
+        let laeuft = Self::dauer(zahl("laeuft"));
+        Kostenbuch::tafel(vec![
+            ("laeuft", Self::text(&laeuft)),
+            ("last", Self::text(&format!("{last} von {}", Projektliste::wort(zahlen.feld("kerne"))))),
+            ("ram", Self::text(&format!("{} von {} frei", Self::gb(ram_frei), Self::gb(ram_gesamt)))),
+            ("daten", Self::text(&format!("{} von {} frei", Self::gb(daten_frei), Self::gb(daten_gesamt)))),
+            ("ssd", Self::text(&format!("{} frei", Self::gb(ssd_frei)))),
+            ("dienste", dienste),
+            (
+                "messung",
+                Kostenbuch::tafel(vec![
+                    ("cpu", Self::ganz(cpu)),
+                    ("kerne", Self::oder(zahlen, "kerne", JsonWert::Nichts)),
+                    ("ram", Self::prozent(ram_frei, ram_gesamt)),
+                    ("ram_text", Self::text(&format!("{} / {}", Self::menge(ram_gesamt - ram_frei), Self::menge(ram_gesamt)))),
+                    ("temp", Self::oder(zahlen, "temp", JsonWert::Nichts)),
+                    ("daten", Self::prozent(daten_frei, daten_gesamt)),
+                    ("daten_text", Self::text(&format!("{} frei / {}", Self::menge(daten_frei), Self::menge(daten_gesamt)))),
+                    ("ssd", Self::prozent(ssd_frei, ssd_gesamt)),
+                    ("ssd_text", Self::text(&format!("{} frei / {}", Self::menge(ssd_frei), Self::menge(ssd_gesamt)))),
+                    ("laeuft", Self::text(&laeuft)),
+                ]),
+            ),
+            ("neustart", Self::text(&neustart.map_or_else(String::new, Uhr::text))),
+            ("neustart_noetig", JsonWert::Wahrheit(self.ort("/run/reboot-required").exists())),
+        ])
+    }
+
+    fn projekt(&self, projekt: &Projekt, liste: &Projektliste, zustand: &Zustand, console: &JsonWert, laeuft: bool, naechster: &str) -> JsonWert {
+        let eintrag = JsonWert::Tafel(zustand.projekt(&projekt.kennung));
+        let fehlt = projekt.broken();
+        let kasse = KiKasse::oeffnen(&self.kasse, &self.andere, &projekt.kennung, (self.jetzt)() as i64);
+        let buch = Kostenbuch::neu(Ort::KOSTENBUECHER.iter().map(|(_, datei)| self.ort(datei)).collect());
+        let auftrag = eintrag.feld("auftrag");
+        let warteschlange = Warteschlange::oeffnen(&self.ort(Ort::WARTESCHLANGE)).projekt(&projekt.kennung);
+        let wege =
+            Projektliste::WEGE.iter().find(|(weg, _)| matches!(projekt.eintrag.feld("gruendung").and_then(|gruendung| gruendung.feld("weg")), Some(JsonWert::Text(gewaehlt)) if gewaehlt == weg));
+        Kostenbuch::tafel(vec![
+            ("kennung", Self::text(&projekt.kennung)),
+            ("titel", Self::text(&projekt.titel())),
+            ("github", Self::text(projekt.repo().unwrap_or(""))),
+            ("einrichtung", self.einrichtung(projekt)),
+            ("kasse", self.kassenlage(&kasse, liste)),
+            ("hochrechnung", buch.hochrechnung(&projekt.kennung, auftrag.unwrap_or(&JsonWert::Nichts)).unwrap_or(JsonWert::Nichts)),
+            ("kostenbuch", buch.bericht(Some(&projekt.kennung))),
+            ("budget", JsonWert::Komma(projekt.budget())),
+            ("kosten", JsonWert::Komma(Projektliste::runden(kasse.monat_kosten(None)))),
+            ("sperre", Self::text(&kasse.sperre(liste, console, false).unwrap_or_default())),
+            ("ergebnis", Self::text(if fehlt.is_empty() { Self::ergebnis(&eintrag, laeuft) } else { "fehlt" })),
+            ("hinweis", Self::text(&fehlt.join(", "))),
+            ("letzter", Self::zeit(eintrag.feld("beginn"))),
+            ("dauer", Self::text(&Self::dauer(Self::zahl(eintrag.feld("sekunden"))))),
+            ("naechster", Self::text(if laeuft && naechster == Self::AUSGEFALLEN { "nach diesem Lauf" } else { naechster })),
+            ("bericht", Self::oder(&eintrag, "bericht", Self::text(""))),
+            ("ki_bericht", Self::oder(&eintrag, "ki_bericht", JsonWert::Nichts)),
+            ("ki_offen", JsonWert::Wahrheit(eintrag.feld("ki_offen").is_some_and(KiKasse::wahr))),
+            ("pruefungen", Self::pruefungen(projekt, &eintrag, laeuft)),
+            ("auftrag", self.auftrag(auftrag, &projekt.kennung)),
+            ("regeln", self.regeln(projekt)),
+            ("moment", self.moment(projekt)),
+            ("roadmap", self.roadmap(projekt)),
+            ("sprache", Sprache::sicht(&projekt.ordner).unwrap_or(JsonWert::Nichts)),
+            ("veroeffentlichung", Self::veroeffentlichung(&Stand::oeffnen(&self.ort(Ort::STAND)).projekt(&projekt.kennung))),
+            ("vorschau", self.vorschau(&projekt.kennung)),
+            ("gruendung", Self::text(wege.map_or("", |(_, titel)| titel))),
+            (
+                "erledigt",
+                JsonWert::Liste(match eintrag.feld("erledigt") {
+                    Some(JsonWert::Liste(erledigt)) => erledigt.iter().map(|auftrag| self.auftrag(Some(auftrag), "")).collect(),
+                    _ => Vec::new(),
+                }),
+            ),
+            (
+                "warteschlange",
+                JsonWert::Liste(
+                    warteschlange
+                        .iter()
+                        .map(|posten| {
+                            Kostenbuch::tafel(vec![
+                                ("text", Self::text(&Self::kurz(posten.feld("text"), "", 300))),
+                                ("zeit", Self::zeit(posten.feld("zeit"))),
+                                ("ziel", Lauf::<Claude, Prozesse, Https>::ziel(posten.feld("ziel"))),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    fn lage(&self) -> Result<JsonWert, String> {
+        let jetzt = (self.jetzt)();
+        let zahlen = self.tower.zahlen()?;
+        let dienste = self.dienste();
+        let zustand = Zustand::oeffnen(&self.ort(Ort::ZUSTAND));
+        let liste = Projektliste::oeffnen(&self.ort(Ort::PROJEKTLISTE));
+        let console = JsonWert::Tafel(JsonLeser::datei_tafel::<Self>(&self.ort(Ort::CONSOLE)).unwrap_or_default());
+        let naechster = Uhr::text(self.tower.naechster_lauf().unwrap_or(0.0));
+        let arbeit = self.arbeit();
+        let laeuft = matches!(&arbeit, JsonWert::Liste(eintraege) if eintraege.iter().any(|eintrag| matches!(eintrag.feld("was"), Some(JsonWert::Text(was)) if was.starts_with("Prüflauf"))));
+        let programm = Path::new(Ort::PROGRAMM).join("werft");
+        let projekte: Vec<Projekt> = liste.projekte().iter().map(|(kennung, _)| Projekt::aus(&liste, kennung, &self.ort(Ort::PROJEKTE), &self.ort(Ort::REGELN), programm.clone())).collect();
+        let sichten: Vec<JsonWert> = projekte.iter().map(|projekt| self.projekt(projekt, &liste, &zustand, &console, laeuft, &naechster)).collect();
+        let chat = KiKasse::oeffnen(&self.kasse, &self.andere, Projektliste::CHAT, jetzt as i64);
+        let heute = chat.tag();
+        let (mut tag, mut reparaturen) = (Vec::new(), 0_i64);
+        for kasse in chat.kassen() {
+            let Some(JsonWert::Tafel(konten)) = kasse.feld("konten") else { continue };
+            for (_, konto) in konten {
+                tag.push(KiKasse::zahl(konto.feld("tage").and_then(|tage| tage.feld(&heute))));
+                reparaturen += KiKasse::zahl(konto.feld("reparaturen").and_then(|zaehler| zaehler.feld(&heute))) as i64;
+            }
+        }
+        let budget = projekte.iter().map(Projekt::budget).sum::<f64>() + chat.budget(&liste);
+        let sperre = chat.sperre(&liste, &console, false);
+        let zustand_ki = if !self.schluessel.is_file() {
+            "fehlt"
+        } else if sperre.is_some() {
+            "wartet"
+        } else {
+            "an"
+        };
+        let mut berichte: Vec<String> =
+            fs::read_dir(self.ort(Ort::BERICHTE)).map(|eintraege| eintraege.flatten().map(|eintrag| eintrag.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        berichte.sort_by(|links, rechts| rechts.cmp(links));
+        berichte.truncate(Self::BERICHTE);
+        Ok(Kostenbuch::tafel(vec![
+            ("stand", Self::text(&Uhr::text(jetzt))),
+            ("tower", self.turm(&zahlen, dienste)),
+            ("projekte", JsonWert::Liste(sichten)),
+            ("freigaben", self.freigaben(&projekte)),
+            (
+                "ki",
+                Kostenbuch::tafel(vec![
+                    ("monat", Self::text(&format!("{} $ von {budget:.0} $", Self::geld(chat.gesamt())))),
+                    ("heute", Self::text(&format!("{} $", Self::geld(KiKasse::summe(tag.into_iter()))))),
+                    ("reparaturen", Self::text(&format!("{reparaturen} heute, ohne Grenze"))),
+                    ("chat", Self::text(&format!("{} $ von {:.0} $", Self::geld(chat.monat_kosten(None)), chat.budget(&liste)))),
+                    ("zustand", Self::text(zustand_ki)),
+                    ("grund", Self::text(&sperre.unwrap_or_default())),
+                    ("berichte", JsonWert::Liste(berichte.iter().map(|name| Self::text(name)).collect())),
+                    ("arbeitet_gerade", arbeit),
+                ]),
+            ),
+        ]))
+    }
+}
+
 struct Seite {
     wurzel: PathBuf,
     zertifikate: PathBuf,
+    lage: Option<Lieferant>,
 }
+
+type Lieferant = Arc<dyn Fn() -> Result<JsonWert, String> + Send + Sync>;
 
 impl Part for Seite {
     type Level = Tier<5>;
@@ -14883,6 +15636,7 @@ impl Seite {
     const JSON: &'static str = "application/json; charset=utf-8";
     const HTML: &'static str = "text/html; charset=utf-8";
     const START: &'static str = "index.html";
+    const STATUS: &'static str = "/api/status";
     const DATEI_CACHE: &'static str = "no-cache";
     const API_CACHE: &'static str = "no-store";
     const DATEIEN: &'static [(&'static str, &'static str, &'static str)] = &[
@@ -14904,7 +15658,27 @@ impl Seite {
     const NICHT_ANGESCHLOSSEN: &'static str = "Diese Anfrage wird von der Rust-Seite noch nicht beantwortet.";
 
     fn neu(wurzel: PathBuf, zertifikate: PathBuf) -> Self {
-        Self { wurzel, zertifikate }
+        Self { wurzel, zertifikate, lage: None }
+    }
+
+    fn mit_lage(mut self, lage: Lieferant) -> Self {
+        self.lage = Some(lage);
+        self
+    }
+
+    async fn status(&self) -> Teile {
+        let Some(lage) = self.lage.clone() else { return Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT) };
+        match tokio::task::spawn_blocking(move || lage()).await {
+            Ok(Ok(wert)) => (StatusCode::OK, Self::JSON, JsonSchreiber::ZEILE.text(&wert).into_bytes(), Self::API_CACHE),
+            Ok(Err(fehler)) => {
+                Self::log("fehler", &[("wo", Self::STATUS), ("ergebnis", &fehler)]);
+                Self::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Self::NICHT_LESBAR)
+            }
+            Err(fehler) => {
+                Self::log("fehler", &[("wo", Self::STATUS), ("ergebnis", &fehler.to_string())]);
+                Self::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Self::NICHT_LESBAR)
+            }
+        }
     }
 
     fn fehler(code: &str, text: &str) -> Vec<u8> {
@@ -14943,6 +15717,9 @@ impl Seite {
         let pfad = Self::bereinigt(pfad);
         if let Some((datei, typ)) = self.quelle(pfad) {
             return self.lesen(pfad, datei, typ).await;
+        }
+        if pfad == Self::STATUS && self.lage.is_some() {
+            return self.status().await;
         }
         if pfad.starts_with("/api/") {
             return Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT);
@@ -15076,7 +15853,8 @@ impl SeiteBefehl {
         if zertifikat.sicherstellen().map_err(|fehler| format!("Zertifikat konnte nicht erneuert werden: {fehler}"))? {
             Self::log("zertifikat", &[("ergebnis", "Zertifikat der Seite erneuert")]);
         }
-        let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf());
+        let lage = Arc::new(Lage::fuer(&ort));
+        let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf()).mit_lage(Arc::new(move || lage.lage()));
         let adresse = format!("{}:{}", Self::ADRESSE, ort.port());
         let laufzeit = tokio::runtime::Handle::try_current().map_err(|fehler| format!("Keine Laufzeit: {fehler}"))?;
         tokio::task::block_in_place(|| laufzeit.block_on(Bedienung::starten(&adresse, seite, zertifikat)))?;
@@ -17857,7 +18635,7 @@ mod tests {
             ];
             for (konto, zeit, erwartet) in python {
                 let lage = KiKasse::oeffnen(&eigen, &andere, konto, zeit).lage(&liste);
-                assert_eq!(JsonSchreiber::ZEILE.text(&lage), erwartet.replace("\"woche\": 0,", "\"woche\": 0.0,"), "{konto} {zeit}");
+                assert_eq!(JsonSchreiber::ZEILE.text(&lage), erwartet, "{konto} {zeit}");
             }
             fs::remove_dir_all(&ordner).expect("aufräumen");
         }
@@ -20482,6 +21260,270 @@ mod tests {
             assert_eq!(ort.tls(), Path::new(Ort::TLS));
             assert_eq!(Ort::aus(None, None, PathBuf::new()).expect("Ort").mit_tls(Some("/tmp/anders".into())).tls(), Path::new("/tmp/anders"));
             assert_eq!(ort.mit_tls(Some("".into())).tls(), Path::new(Ort::TLS), "leer heißt Standard");
+        }
+
+        #[derive(Clone)]
+        struct Towerattrappe;
+
+        impl Part for Towerattrappe {
+            type Level = crate::Tier<1>;
+            const NAME: &'static str = "Towerattrappe";
+        }
+
+        impl crate::Foundation for Towerattrappe {}
+
+        impl crate::Prozess for Towerattrappe {
+            fn starten(&self, befehl: &crate::Befehl) -> Result<crate::Ausgabe, crate::Fehlschlag> {
+                let teile: Vec<String> = befehl.argumente.iter().map(|teil| teil.to_string_lossy().into_owned()).collect();
+                let aus = match (teile[0].as_str(), teile.get(1).map(String::as_str)) {
+                    ("df", _) => "1B-blocks Avail\n500000000000 250000000000\n240000000000 100000000000\n".to_owned(),
+                    ("systemctl", Some("is-active")) => format!("{}inactive\n", "active\n".repeat(7)),
+                    ("systemctl", Some("show")) => "@1796900400\n".to_owned(),
+                    ("ps", _) => "  125 claude -p --model sonnet /srv/pruef/ki/beispiel\n".to_owned(),
+                    _ => String::new(),
+                };
+                Ok(crate::Ausgabe { code: 0, aus, fehler: String::new() })
+            }
+        }
+
+        type Testlage = crate::Lage<Towerattrappe, super::Netzattrappe>;
+
+        const CRATE: &[u8] = br#"{"crate": {"max_version": "0.2.1", "downloads": 1234, "updated_at": "2026-12-08T10:00:00.123456+00:00"}}"#;
+
+        fn jetzt() -> f64 {
+            1_796_814_000.0
+        }
+
+        fn beispiel() -> PathBuf {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/beispiele/lage")
+        }
+
+        fn kopieren(von: &Path, nach: &Path) {
+            fs::create_dir_all(nach).expect("Ordner");
+            for eintrag in fs::read_dir(von).expect("lesen").flatten() {
+                let ziel = nach.join(eintrag.file_name());
+                if eintrag.path().is_dir() {
+                    kopieren(&eintrag.path(), &ziel);
+                } else {
+                    fs::copy(eintrag.path(), ziel).expect("kopieren");
+                }
+            }
+        }
+
+        fn lage(name: &str, antworten: Vec<Result<crate::Antwort, crate::Netzfehler>>) -> (Testlage, PathBuf) {
+            let wurzel = crate::tests::ordner(name).join("wurzel");
+            kopieren(&beispiel().join("wurzel"), &wurzel);
+            let tower = crate::Tower::mit(wurzel.clone(), &crate::Einstellungen::standard(), Towerattrappe);
+            let crates = crate::Crates::mit(super::Netzattrappe::mit(antworten), jetzt);
+            let lage = crate::Lage::mit(
+                wurzel.clone(),
+                wurzel.join("srv/pruef/strecke/ki-kasse.json"),
+                vec![wurzel.join("srv/seite/ki-kasse.json")],
+                wurzel.join("srv/pruef/.config/pruef/anthropic-key"),
+                tower,
+                crates,
+                jetzt,
+            );
+            (lage, wurzel)
+        }
+
+        fn kompakt(wert: &crate::JsonWert, wurzel: &Path) -> String {
+            crate::JsonSchreiber::ZEILE.text(wert).replace(&wurzel.to_string_lossy().into_owned(), "@")
+        }
+
+        fn erwartet() -> String {
+            let roh = fs::read(beispiel().join("erwartet.json")).expect("erwartet.json");
+            crate::JsonSchreiber::ZEILE.text(&crate::JsonLeser::lesen(&roh).expect("gültig"))
+        }
+
+        fn abweichung(links: &str, rechts: &str) -> String {
+            let stelle = links.bytes().zip(rechts.bytes()).position(|(eins, zwei)| eins != zwei).unwrap_or(links.len().min(rechts.len()));
+            let ausschnitt = |text: &str| text.chars().skip(text[..stelle.min(text.len())].chars().count().saturating_sub(60)).take(140).collect::<String>();
+            format!("erste Abweichung bei Byte {stelle}:\n  Rust:   {}\n  Python: {}", ausschnitt(links), ausschnitt(rechts))
+        }
+
+        #[test]
+        fn lage_gleicht_dem_von_python_erzeugten_beispiel_zeichen_fuer_zeichen() {
+            let (lage, wurzel) = lage("lage-beispiel", vec![super::Netzattrappe::antwort(200, CRATE)]);
+            assert!(lage.broken().is_empty());
+            let rust = kompakt(&lage.lage().expect("Lage"), &wurzel);
+            let python = erwartet();
+            assert!(rust == python, "{}", abweichung(&rust, &python));
+            let wieder = kompakt(&lage.lage().expect("zweite Lage"), &wurzel);
+            assert_eq!(wieder, rust, "die zweite Lage kommt aus dem Merker und weicht nicht ab");
+        }
+
+        #[test]
+        fn lage_hat_die_schluessel_in_der_reihenfolge_von_python() {
+            let (lage, _) = lage("lage-schluessel", vec![super::Netzattrappe::antwort(200, CRATE)]);
+            let wert = lage.lage().expect("Lage");
+            let namen = |wert: &crate::JsonWert| match wert {
+                crate::JsonWert::Tafel(paare) => paare.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            assert_eq!(namen(&wert), ["stand", "tower", "projekte", "freigaben", "ki"]);
+            assert_eq!(namen(wert.feld("ki").expect("ki")), ["monat", "heute", "reparaturen", "chat", "zustand", "grund", "berichte", "arbeitet_gerade"]);
+            let crate::JsonWert::Liste(projekte) = wert.feld("projekte").expect("Projekte") else { panic!("Liste erwartet") };
+            assert_eq!(projekte.len(), 2);
+            assert_eq!(
+                namen(&projekte[0]),
+                [
+                    "kennung",
+                    "titel",
+                    "github",
+                    "einrichtung",
+                    "kasse",
+                    "hochrechnung",
+                    "kostenbuch",
+                    "budget",
+                    "kosten",
+                    "sperre",
+                    "ergebnis",
+                    "hinweis",
+                    "letzter",
+                    "dauer",
+                    "naechster",
+                    "bericht",
+                    "ki_bericht",
+                    "ki_offen",
+                    "pruefungen",
+                    "auftrag",
+                    "regeln",
+                    "moment",
+                    "roadmap",
+                    "sprache",
+                    "veroeffentlichung",
+                    "vorschau",
+                    "gruendung",
+                    "erledigt",
+                    "warteschlange"
+                ]
+            );
+        }
+
+        #[test]
+        fn lage_ohne_erreichbares_crates_io_und_ohne_schluessel_faellt_ruhig_zurueck() {
+            let (lage, wurzel) = lage("lage-offline", Vec::new());
+            fs::remove_file(wurzel.join("srv/pruef/.config/pruef/anthropic-key")).expect("Schlüssel weg");
+            let wert = lage.lage().expect("Lage");
+            let text = crate::JsonSchreiber::ZEILE.text(&wert);
+            assert!(text.contains(r#""version": "", "downloads": 0, "zeit": "", "erreichbar": false"#) && text.contains(r#""zustand": "fehlt""#), "{text}");
+            assert!(!text.contains("downloads\": 1234"));
+        }
+
+        #[test]
+        fn lage_meldet_unlesbare_tower_zahlen_als_fehler_statt_zu_panikieren() {
+            let (lage, wurzel) = lage("lage-ohne-meminfo", Vec::new());
+            fs::remove_file(wurzel.join("proc/meminfo")).expect("meminfo weg");
+            let fehler = lage.lage().expect_err("ohne meminfo keine Zahlen");
+            assert!(fehler.contains("meminfo"), "{fehler}");
+        }
+
+        #[test]
+        fn lage_rechnet_zahlformate_wie_python() {
+            assert_eq!(Testlage::gb(16_384_000_000.0), "16 GB");
+            assert_eq!(Testlage::gb(1_234_567_000_000.0), "1.235 GB");
+            assert_eq!(Testlage::gb(0.0), "0 GB");
+            assert_eq!(Testlage::menge(2.5e12), "2,5 TB");
+            assert_eq!(Testlage::menge(999e9), "999 GB");
+            assert_eq!(Testlage::geld(1.005), "1,00");
+            assert_eq!(Testlage::geld(12.0), "12,00");
+            assert_eq!(Testlage::dauer(119.9), "119 s");
+            assert_eq!(Testlage::dauer(f64::NAN), "0 s");
+            assert_eq!(Testlage::grob(59.0), "weniger als 1 min");
+            assert_eq!(Testlage::grob(7_199.0), "119 min");
+            assert_eq!(Testlage::grob(7_200.0), "2 h");
+            assert_eq!(Testlage::kassenzeit(crate::Uhr::monatsanfang(crate::Uhr::tage(2026, 6, 15))), "2026-06-01T00:00+02:00");
+            assert_eq!(Testlage::kassenzeit(crate::Uhr::tage(2027, 1, 1)), "2027-01-01T00:00+01:00");
+            assert_eq!(Testlage::iso("2026-12-08T10:00:00.123456+00:00"), Some(1_796_724_000.123_456));
+            assert_eq!(Testlage::iso("2026-12-08T11:00:00+01:00"), Some(1_796_724_000.0));
+            assert_eq!(Testlage::iso("2026-12-08T10:00:00Z"), Some(1_796_724_000.0));
+            for kaputt in ["", "x", "2026-12-08", "2026-12-08T", "2026-12-08T10", "2026-12-08T10:00:00+", "2026-12-08T10:00:00+xx:yy", "2026-13"] {
+                assert!(Testlage::iso(kaputt).is_none() || kaputt == "2026-12-08T10", "{kaputt}");
+            }
+        }
+
+        #[test]
+        fn lage_gliedert_regeln_wie_python() {
+            let wert = crate::JsonWert::Tafel(Testlage::gliedern(
+                "# Titel\n\n## Muss\n- Jede Datei bleibt ein Monolith. Wächter: ein Test\n- Nie raten.\n  Wächter: nichts prüft das\n  Heimat: Hauptdatei\n1. Tests laufen\n| a | b |\n| --- | :---: |\n| 1 | 2 |\n```\n- nicht zählen\n```\nOhne Aufzählung",
+            ));
+            assert_eq!(
+                crate::JsonSchreiber::ZEILE.text(&wert),
+                concat!(
+                    r#"{"titel": "Titel", "abschnitte": [{"titel": "Muss", "zeilen": ["#,
+                    r#"{"text": "Jede Datei bleibt ein Monolith.", "art": "pflicht", "waechter": "ein Test", "zeile": 3, "bis": 3}, "#,
+                    r#"{"text": "Nie raten.", "art": "verbot", "waechter": "nichts prüft das", "zeile": 4, "bis": 6, "heimat": "Hauptdatei"}, "#,
+                    r#"{"text": "Tests laufen", "art": "regel", "waechter": "", "zeile": 7, "bis": 7}, "#,
+                    r#"{"text": "Ohne Aufzählung", "art": "regel", "waechter": "", "zeile": 14, "bis": 14}], "#,
+                    r#""tabelle": [["a", "b"], ["1", "2"]], "zeile": 2}], "bewacht": 1, "regeln": 4}"#
+                )
+            );
+            let leer = crate::JsonWert::Tafel(Testlage::gliedern(""));
+            assert_eq!(crate::JsonSchreiber::ZEILE.text(&leer), r#"{"titel": "", "abschnitte": [], "bewacht": 0, "regeln": 0}"#);
+            let ohne_abschnitt = crate::JsonWert::Tafel(Testlage::gliedern("- Kein Zugriff"));
+            assert!(crate::JsonSchreiber::ZEILE.text(&ohne_abschnitt).contains(r#""titel": "Grundsatz""#));
+            assert_eq!(
+                [Testlage::regelart("Kein Raten"), Testlage::regelart("Das muss sein"), Testlage::regelart("Etwas ist Pflicht"), Testlage::regelart("Sonst")],
+                ["verbot", "pflicht", "pflicht", "regel"]
+            );
+        }
+
+        #[tokio::test]
+        async fn status_route_liefert_die_lage_mit_koepfen_und_ohne_lage_den_alten_404() {
+            let (lage, wurzel) = lage("lage-route", vec![super::Netzattrappe::antwort(200, CRATE)]);
+            let (seite, zertifikate) = aufbauen("lage-route-seite");
+            let lage = std::sync::Arc::new(lage);
+            let mit = Bedienung::router(Seite::neu(seite.clone(), zertifikate.clone()).mit_lage(std::sync::Arc::new(move || lage.lage())));
+            let (status, kopf, koerper) = holen(&mit, Method::GET, "/api/status").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(wert(&kopf, "content-type"), "application/json; charset=utf-8");
+            assert_eq!(wert(&kopf, "cache-control"), "no-store");
+            sicherheitskoepfe(&kopf);
+            let text = String::from_utf8(koerper).expect("UTF-8");
+            let rust = text.replace(&wurzel.to_string_lossy().into_owned(), "@");
+            assert!(rust == erwartet(), "{}", abweichung(&rust, &erwartet()));
+            let (status, kopf, koerper) = holen(&mit, Method::HEAD, "/api/status").await;
+            assert!(status == StatusCode::OK && koerper.is_empty() && wert(&kopf, "content-length") == text.len().to_string());
+            let (status, _, koerper) = holen(&mit, Method::GET, "/api/status?x=1").await;
+            assert_eq!((status, koerper.len()), (StatusCode::OK, text.len()));
+            let ohne = Bedienung::router(Seite::neu(seite, zertifikate));
+            let (status, _, koerper) = holen(&ohne, Method::GET, "/api/status").await;
+            assert_eq!((status, koerper), (StatusCode::NOT_FOUND, UNBEKANNT.as_bytes().to_vec()));
+        }
+
+        #[test]
+        fn lage_fuer_liest_alles_unter_der_wurzel_aus_werft_wurzel() {
+            let wurzel = crate::tests::ordner("lage-fuer").join("wurzel");
+            kopieren(&beispiel().join("wurzel"), &wurzel);
+            fs::remove_file(wurzel.join("srv/pruef/projekte/beispiel/Cargo.toml")).expect("kein Paket, kein Netz");
+            let ort = Ort::aus(Some("/srv/pruef".into()), None, PathBuf::from(Ort::PROGRAMM)).expect("Ort");
+            assert_eq!(ort.wurzel(), Path::new("/"));
+            let unbekannt = Ort::aus(Some("/srv/pruef".into()), None, PathBuf::from(Ort::PROGRAMM)).expect("Ort").mit_wurzel(Some("".into()));
+            assert_eq!(unbekannt.wurzel(), Path::new("/"), "leer heißt Standard");
+            let ort = ort.mit_wurzel(Some(wurzel.clone().into_os_string()));
+            assert_eq!(ort.wurzel(), wurzel);
+            let text = crate::JsonSchreiber::ZEILE.text(&crate::Lage::fuer(&ort).lage().expect("Lage"));
+            assert!(text.contains(r#""kennung": "beispiel""#) && text.contains(r#""kennung": "oelmuehle""#), "{text}");
+            assert!(text.contains(&format!(r#""ordner": "{}/srv/pruef/projekte/beispiel""#, wurzel.display())), "{text}");
+            assert!(text.contains(r#""teilung": "woche", "budget": 25.0"#) && text.contains(r#""arbeitskopie": ""#), "Projektliste und Kasse kommen aus der Wurzel: {text}");
+        }
+
+        #[test]
+        fn status_route_antwortet_bei_fehlern_im_fehlerformat_und_lebt_weiter() {
+            let (lage, wurzel) = lage("lage-route-fehler", Vec::new());
+            fs::remove_file(wurzel.join("proc/loadavg")).expect("loadavg weg");
+            let (seite, zertifikate) = aufbauen("lage-route-fehler-seite");
+            let lage = std::sync::Arc::new(lage);
+            let router = Bedienung::router(Seite::neu(seite, zertifikate).mit_lage(std::sync::Arc::new(move || lage.lage())));
+            let laufzeit = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Laufzeit");
+            let ((status, kopf, koerper), protokoll) = crate::tests::fundament::mitschreiben(|| laufzeit.block_on(holen(&router, Method::GET, "/api/status")));
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(koerper, NICHT_LESBAR.as_bytes());
+            assert_eq!(wert(&kopf, "cache-control"), "no-store");
+            assert!(protokoll.contains("loadavg"), "{protokoll}");
+            let (status, _, _) = laufzeit.block_on(holen(&router, Method::GET, "/app.js"));
+            assert_eq!(status, StatusCode::OK, "die Seite lebt nach dem Fehler weiter");
         }
     }
 

@@ -1,0 +1,18 @@
+{
+ "monat": "2026-12",
+ "konten": {
+  "beispiel": {
+   "kosten": 0.5,
+   "tage": {
+    "2026-12-09": 0.5
+   },
+   "reparaturen": {
+    "2026-12-09": 1
+   },
+   "bauten": {
+    "sonnet": 2,
+    "opus": 1
+   }
+  }
+ }
+}

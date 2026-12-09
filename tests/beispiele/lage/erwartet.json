@@ -1,0 +1,539 @@
+{
+ "stand": "09.12. 12:00",
+ "tower": {
+  "laeuft": "26 h",
+  "last": "0.52 von 8",
+  "ram": "8 GB von 16 GB frei",
+  "daten": "250 GB von 500 GB frei",
+  "ssd": "100 GB frei",
+  "dienste": [
+   {
+    "titel": "Prüfstrecke",
+    "zustand": "an"
+   },
+   {
+    "titel": "Nacharbeit",
+    "zustand": "an"
+   },
+   {
+    "titel": "Briefträger",
+    "zustand": "an"
+   },
+   {
+    "titel": "Tresor",
+    "zustand": "an"
+   },
+   {
+    "titel": "Console-Abfrage",
+    "zustand": "an"
+   },
+   {
+    "titel": "Diese Seite",
+    "zustand": "an"
+   },
+   {
+    "titel": "Selbst-Update",
+    "zustand": "an"
+   },
+   {
+    "titel": "Vorschau",
+    "zustand": "inactive"
+   }
+  ],
+  "messung": {
+   "cpu": 6,
+   "kerne": 8,
+   "ram": 50,
+   "ram_text": "8 GB / 16 GB",
+   "temp": 45.5,
+   "daten": 50,
+   "daten_text": "250 GB frei / 500 GB",
+   "ssd": 58,
+   "ssd_text": "100 GB frei / 240 GB",
+   "laeuft": "26 h"
+  },
+  "neustart": "10.12. 12:00",
+  "neustart_noetig": true
+ },
+ "projekte": [
+  {
+   "kennung": "beispiel",
+   "titel": "Beispiel",
+   "github": "besitzer/beispiel",
+   "einrichtung": {
+    "ordner": "@/srv/pruef/projekte/beispiel",
+    "arbeitskopie": "@/srv/freigabe/arbeit/beispiel",
+    "berichte": "@/srv/pruef/berichte",
+    "version": "0.2.1",
+    "crates": [
+     {
+      "name": "werft-lage-beispiel-nicht-vorhanden",
+      "url": "https://crates.io/crates/werft-lage-beispiel-nicht-vorhanden",
+      "version": "0.2.1",
+      "downloads": 1234,
+      "zeit": "08.12. 11:00",
+      "erreichbar": true
+     }
+    ],
+    "repo_url": "https://github.com/besitzer/beispiel"
+   },
+   "kasse": {
+    "teilung": "woche",
+    "budget": 25.0,
+    "monat": 3.64,
+    "heute": 2.44,
+    "tagesgeld": 1.03,
+    "woche": 3.64,
+    "wochengeld": 7.0,
+    "rest": 21.36,
+    "resttage": 23,
+    "datum": "2026-12-09",
+    "monatstage": 31,
+    "beginn": "2026-12-01T00:00+01:00",
+    "ende": "2027-01-01T00:00+01:00",
+    "wochentage": 7,
+    "wochenrest": 25
+   },
+   "hochrechnung": {
+    "bisher": 2.5,
+    "fertig": 2,
+    "teile": 2,
+    "je_teil": 1.25,
+    "gesamt": 2.5,
+    "ziel": {
+     "name": "start",
+     "bisher": 2.5,
+     "je_abschnitt": 2.5,
+     "gesamt": 7.5,
+     "rest": 5.0,
+     "geschafft": 1.0,
+     "abschnitt": 1,
+     "von": 3
+    }
+   },
+   "kostenbuch": {
+    "gesamt": 2.5,
+    "seit": 1796805000.0,
+    "buchungen": 3,
+    "projekte": {
+     "beispiel": 2.5
+    },
+    "modelle": {
+     "claude-sonnet-5-5": 1.75,
+     "claude-opus-5-5": 0.75
+    },
+    "ziele": {
+     "start": 2.5
+    },
+    "zeitraeume": {
+     "2026-12": 2.5
+    },
+    "posten": [
+     {
+      "titel": "Startseite",
+      "abschnitt": 1,
+      "ziel": "start",
+      "betrag": 2.5,
+      "teile": [
+       [
+        1,
+        1.25
+       ],
+       [
+        2,
+        1.25
+       ]
+      ]
+     }
+    ]
+   },
+   "budget": 25.0,
+   "kosten": 3.64,
+   "sperre": "",
+   "ergebnis": "grün",
+   "hinweis": "",
+   "letzter": "09.12. 11:00",
+   "dauer": "95 s",
+   "naechster": "10.12. 12:00",
+   "bericht": "Alles grün.",
+   "ki_bericht": null,
+   "ki_offen": false,
+   "pruefungen": [
+    {
+     "name": "format",
+     "stand": "grün",
+     "erfolg": "2026-12-09T10:15",
+     "faellig": "jeder Lauf"
+    },
+    {
+     "name": "tests",
+     "stand": "rot",
+     "erfolg": "–",
+     "faellig": "jeder Lauf"
+    }
+   ],
+   "auftrag": {
+    "text": "Baue die Startseite",
+    "status": "veröffentlicht",
+    "grund": "",
+    "live": null,
+    "zeit": "09.12. 06:26",
+    "aktuell": 2,
+    "weggelassen": [],
+    "einschaetzung": {
+     "aufwand": "klein"
+    },
+    "ziel": {
+     "name": "start",
+     "abschnitt": 1,
+     "von": 3,
+     "titel": "Start"
+    },
+    "teile": [
+     {
+      "text": "Gerüst",
+      "status": "veröffentlicht",
+      "versuche": 1,
+      "version": "0.2.0",
+      "titel": "Gerüst",
+      "bericht": "ok"
+     },
+     {
+      "text": "Seite",
+      "status": "veröffentlicht",
+      "versuche": 2,
+      "version": "0.2.1",
+      "titel": "Seite",
+      "bericht": ""
+     }
+    ]
+   },
+   "regeln": {
+    "titel": "Beispiel: Gesetze",
+    "abschnitte": [
+     {
+      "titel": "Muss",
+      "zeilen": [
+       {
+        "text": "Jede Datei bleibt ein Monolith.",
+        "art": "pflicht",
+        "waechter": "`node tests/ordnung.test.mjs`",
+        "zeile": 4,
+        "bis": 4
+       },
+       {
+        "text": "Nie raten.",
+        "art": "verbot",
+        "waechter": "nichts prüft das",
+        "zeile": 5,
+        "bis": 7,
+        "heimat": "Hauptdatei"
+       },
+       {
+        "text": "Tests laufen vor dem Zusammenführen",
+        "art": "regel",
+        "waechter": "",
+        "zeile": 8,
+        "bis": 8
+       }
+      ],
+      "tabelle": [],
+      "zeile": 2
+     },
+     {
+      "titel": "Befehle",
+      "zeilen": [
+       {
+        "text": "Kein Browser-Standard.",
+        "art": "verbot",
+        "waechter": "",
+        "zeile": 20,
+        "bis": 20
+       }
+      ],
+      "tabelle": [
+       [
+        "Zweck",
+        "Befehl"
+       ],
+       [
+        "Bauen",
+        "`cargo build`"
+       ]
+      ],
+      "zeile": 10
+     }
+    ],
+    "bewacht": 1,
+    "regeln": 4,
+    "text": "# Beispiel: Gesetze\n\n## Muss\n\n- Jede Datei bleibt ein Monolith. Wächter: `node tests/ordnung.test.mjs`\n- Nie raten.\n  Wächter: nichts prüft das\n  Heimat: Hauptdatei\n1. Tests laufen vor dem Zusammenführen\n\n## Befehle\n\n| Zweck | Befehl |\n| --- | --- |\n| Bauen | `cargo build` |\n\n```\nnicht zählen\n```\n\nKein Browser-Standard.\n",
+    "vorschlag": {
+     "zeit": "09.12. 11:43",
+     "text": "# Neu\n\n## Verboten\n\n- Kein Raten.\n",
+     "status": "offen",
+     "titel": "Neu",
+     "abschnitte": [
+      {
+       "titel": "Verboten",
+       "zeilen": [
+        {
+         "text": "Kein Raten.",
+         "art": "verbot",
+         "waechter": "",
+         "zeile": 4,
+         "bis": 4
+        }
+       ],
+       "tabelle": [],
+       "zeile": 2
+      }
+     ],
+     "bewacht": 0,
+     "regeln": 1
+    },
+    "system": [
+     {
+      "titel": "Projekt",
+      "art": "info",
+      "hilfe": "Was das Projekt ist und wofür es da ist"
+     },
+     {
+      "titel": "Muss",
+      "art": "pflicht",
+      "hilfe": "Was jede KI immer tun muss"
+     },
+     {
+      "titel": "Verboten",
+      "art": "verbot",
+      "hilfe": "Was nie passieren darf"
+     },
+     {
+      "titel": "Befehle",
+      "art": "befehl",
+      "hilfe": "Wie man baut, testet und prüft"
+     },
+     {
+      "titel": "Wächter",
+      "art": "waechter",
+      "hilfe": "Welcher Test welche Regel prüft"
+     }
+    ]
+   },
+   "moment": {
+    "status": "fertig",
+    "zeit": "09.12. 11:48",
+    "bild_zeit": "09.12. 11:49",
+    "bild": {
+     "kurz": "Ein Beispiel"
+    },
+    "fakten": {
+     "git": {
+      "sha": "abc1234",
+      "zeit": "09.12. 11:50"
+     },
+     "dateien": 7
+    },
+    "fortschritt": null
+   },
+   "roadmap": {
+    "status": "fertig",
+    "zeit": "09.12. 11:46",
+    "plan": {
+     "reife": 40
+    }
+   },
+   "sprache": {
+    "kennung": "rust",
+    "titel": "Rust"
+   },
+   "veroeffentlichung": {
+    "status": "wartet",
+    "version": "0.2.1",
+    "paket": true,
+    "titel": "Seite",
+    "url": "https://github.com/besitzer/beispiel/pull/3",
+    "meldung": "",
+    "zeit": "09.12. 10:53"
+   },
+   "vorschau": {
+    "port": 9001,
+    "zustand": "läuft",
+    "meldung": "",
+    "sha": "abc1234",
+    "zeit": "09.12. 11:55"
+   },
+   "gruendung": "",
+   "erledigt": [
+    {
+     "text": "Altes Ding",
+     "status": "veröffentlicht",
+     "grund": "",
+     "live": null,
+     "zeit": "29.11. 02:00",
+     "aktuell": 0,
+     "weggelassen": [],
+     "einschaetzung": null,
+     "ziel": null,
+     "teile": []
+    }
+   ],
+   "warteschlange": [
+    {
+     "text": "Dann noch das Impressum bitte",
+     "zeit": "09.12. 11:58",
+     "ziel": {
+      "name": "start",
+      "abschnitt": 2,
+      "von": 3,
+      "titel": "Weiter"
+     }
+    },
+    {
+     "text": "ohne Ziel",
+     "zeit": "09.12. 11:59",
+     "ziel": null
+    }
+   ]
+  },
+  {
+   "kennung": "oelmuehle",
+   "titel": "Ölmühle Süd",
+   "github": "besitzer/oelmuehle",
+   "einrichtung": {
+    "ordner": "@/srv/pruef/projekte/oelmuehle",
+    "arbeitskopie": "@/srv/freigabe/arbeit/oelmuehle",
+    "berichte": "@/srv/pruef/berichte",
+    "version": "",
+    "crates": [],
+    "repo_url": "https://github.com/besitzer/oelmuehle"
+   },
+   "kasse": {
+    "teilung": "tag",
+    "budget": 12.35,
+    "monat": 0.0,
+    "heute": 0.0,
+    "tagesgeld": 0.54,
+    "woche": 0,
+    "wochengeld": 3.46,
+    "rest": 12.35,
+    "resttage": 23,
+    "datum": "2026-12-09",
+    "monatstage": 31,
+    "beginn": "2026-12-01T00:00+01:00",
+    "ende": "2027-01-01T00:00+01:00",
+    "wochentage": 7,
+    "wochenrest": 25
+   },
+   "hochrechnung": null,
+   "kostenbuch": {
+    "gesamt": 0,
+    "seit": null,
+    "buchungen": 0,
+    "projekte": {},
+    "modelle": {},
+    "ziele": {},
+    "zeitraeume": {},
+    "posten": []
+   },
+   "budget": 12.35,
+   "kosten": 0.0,
+   "sperre": "",
+   "ergebnis": "fehlt",
+   "hinweis": "Projekt ist gegründet",
+   "letzter": "09.12. 10:00",
+   "dauer": "83 min",
+   "naechster": "10.12. 12:00",
+   "bericht": "",
+   "ki_bericht": "Ölmühle ist rot",
+   "ki_offen": false,
+   "pruefungen": [],
+   "auftrag": null,
+   "regeln": {
+    "titel": "",
+    "abschnitte": [],
+    "bewacht": 0,
+    "regeln": 0,
+    "text": "",
+    "vorschlag": null,
+    "system": [
+     {
+      "titel": "Projekt",
+      "art": "info",
+      "hilfe": "Was das Projekt ist und wofür es da ist"
+     },
+     {
+      "titel": "Muss",
+      "art": "pflicht",
+      "hilfe": "Was jede KI immer tun muss"
+     },
+     {
+      "titel": "Verboten",
+      "art": "verbot",
+      "hilfe": "Was nie passieren darf"
+     },
+     {
+      "titel": "Befehle",
+      "art": "befehl",
+      "hilfe": "Wie man baut, testet und prüft"
+     },
+     {
+      "titel": "Wächter",
+      "art": "waechter",
+      "hilfe": "Welcher Test welche Regel prüft"
+     }
+    ]
+   },
+   "moment": {
+    "status": "leer"
+   },
+   "roadmap": {
+    "status": "leer"
+   },
+   "sprache": null,
+   "veroeffentlichung": null,
+   "vorschau": null,
+   "gruendung": "Rust",
+   "erledigt": [],
+   "warteschlange": []
+  }
+ ],
+ "freigaben": [
+  {
+   "projekt": "beispiel",
+   "titel": "Beispiel",
+   "status": "wartet",
+   "version": "0.2.1",
+   "zweig": "tower/0.2.1",
+   "url": "https://github.com/besitzer/beispiel/pull/3",
+   "sha": "abc1234",
+   "titel_vorschlag": "Seite",
+   "bericht": "beispiel-20261209-101010",
+   "meldung": "",
+   "zeit": "09.12. 10:53",
+   "ablehnungen": [
+    {
+     "grund": "zu groß",
+     "zeit": "09.12. 10:36"
+    }
+   ]
+  }
+ ],
+ "ki": {
+  "monat": "3,64 $ von 47 $",
+  "heute": "2,44 $",
+  "reparaturen": "4 heute, ohne Grenze",
+  "chat": "0,00 $ von 10 $",
+  "zustand": "an",
+  "grund": "",
+  "berichte": [
+   "beispiel-20261209-101010",
+   "beispiel-20261208-090000"
+  ],
+  "arbeitet_gerade": [
+   {
+    "was": "KI Sonnet arbeitet in der Kopie beispiel",
+    "seit": "2 min"
+   }
+  ]
+ }
+}

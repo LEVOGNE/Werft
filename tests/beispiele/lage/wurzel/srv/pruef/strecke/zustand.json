@@ -1,0 +1,57 @@
+{
+ "beispiel": {
+  "beginn": 1796810400.0,
+  "sekunden": 95,
+  "code": 0,
+  "bericht": "Alles grün.",
+  "ki_offen": false,
+  "auftrag": {
+   "id": "a1",
+   "text": "Baue die Startseite",
+   "status": "veröffentlicht",
+   "zeit": 1796794000.0,
+   "aktuell": 2,
+   "ziel": {
+    "name": "start",
+    "abschnitt": 1,
+    "von": 3,
+    "titel": "Start"
+   },
+   "einschaetzung": {
+    "aufwand": "klein"
+   },
+   "teile": [
+    {
+     "text": "Gerüst",
+     "status": "veröffentlicht",
+     "versuche": 1,
+     "version": "0.2.0",
+     "titel": "Gerüst",
+     "bericht": "ok",
+     "beginn": 1796795000.0
+    },
+    {
+     "text": "Seite",
+     "status": "veröffentlicht",
+     "versuche": 2,
+     "version": "0.2.1",
+     "titel": "Seite"
+    }
+   ]
+  },
+  "erledigt": [
+   {
+    "text": "Altes Ding",
+    "status": "veröffentlicht",
+    "zeit": 1795914000.0,
+    "teile": []
+   }
+  ]
+ },
+ "oelmuehle": {
+  "code": 1,
+  "beginn": 1796806800.0,
+  "sekunden": 5000,
+  "ki_bericht": "Ölmühle ist rot"
+ }
+}

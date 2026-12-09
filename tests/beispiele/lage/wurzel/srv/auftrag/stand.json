@@ -1,0 +1,20 @@
+{
+ "beispiel": {
+  "version": "0.2.1",
+  "paket": true,
+  "zweig": "tower/0.2.1",
+  "titel": "Seite",
+  "url": "https://github.com/besitzer/beispiel/pull/3",
+  "ablehnungen": [
+   {
+    "grund": "zu groß",
+    "zeit": 1796809000.0
+   }
+  ],
+  "status": "wartet",
+  "sha": "abc1234",
+  "bericht": "beispiel-20261209-101010",
+  "meldung": "",
+  "zeit": 1796810000.0
+ }
+}
