@@ -217,8 +217,12 @@ class Uhr(Foundation):
 
 class Melder(Foundation):
     name = "melder"
+    ALARM = ("high", "urgent")
 
     def senden(self, titel, text, prioritaet="default", marke="test_tube"):
+        if prioritaet not in self.ALARM:
+            self.log(f"keine Eilmeldung (nur Alarmstufe Rot): {titel}: {text[:300]}")
+            return
         try:
             url = next(zeile.split("=", 1)[1].strip() for zeile in Ort.NTFY.read_text().splitlines()
                        if zeile.startswith("NTFY_URL="))
@@ -1821,7 +1825,6 @@ class KiHilfe(Domain):
         text = (f"Anthropic lehnt ab, das Limit in der Claude Console ist erreicht: {meldung[:300]} Die Werft "
                 f"pausiert und versucht es jeden Tag einmal neu, nächster Versuch {Uhr().text(bis)}.")
         self.log(text)
-        Melder().senden("Werft: Anthropic-Limit erreicht", text, "high", "warning")
 
     @staticmethod
     def anthropic_gesperrt():
@@ -2911,6 +2914,14 @@ class Lauf(Domain):
                 self.tagebuch.schreiben("auftrag", "Veröffentlichen hing ohne Bericht, der Teil wird neu gebaut",
                                         projekt.kennung)
 
+    VON_SELBST = ("morgen geht es weiter", "Montag geht es weiter")
+
+    def stillstand(self, projekt, vorher, grund):
+        if grund == vorher or any(teil in grund for teil in self.VON_SELBST):
+            return
+        self.melder.senden(f"Werft steht: {projekt.titel}", f"{grund} Die Werft macht von selbst weiter, sobald das "
+                                                             f"behoben ist.", "high", "rotating_light")
+
     def unterbrochen(self):
         if not self.aktiv:
             return
@@ -3141,7 +3152,7 @@ class Lauf(Domain):
             self.regeldatei(kennung).unlink(missing_ok=True)
             self.tagebuch.schreiben("regeln", "Vorschlag für die CLAUDE.md verworfen", kennung)
 
-    VERSUCHE = 5
+    ALARM_VERSUCHE = 10
     ERLEDIGT = 10
     WARTESCHLANGE = 20
     aktiv = None
@@ -3317,8 +3328,10 @@ class Lauf(Domain):
                 self.tagebuch.schreiben("auftrag", "Opus plant den Auftrag", projekt.kennung)
                 plan = self.ki.planen(projekt, auftrag["text"])
                 if plan is None or plan["status"] == "aufgeschoben":
+                    vorher = auftrag.get("grund", "")
                     auftrag["grund"] = plan["grund"] if plan else "kein API-Schlüssel"
                     self.sichern(projekt.kennung, auftrag)
+                    self.stillstand(projekt, vorher, auftrag["grund"])
                     return
                 if not plan["teile"]:
                     self.beenden(projekt, auftrag, "fertig", "Opus hat keinen baubaren Teil gefunden. "
@@ -3334,7 +3347,7 @@ class Lauf(Domain):
                 return
             teil = auftrag["teile"][auftrag["aktuell"]]
             versuche = teil.get("versuche", 0)
-            if versuche and versuche % self.VERSUCHE == 0 and teil.get("gemeldet") != versuche:
+            if versuche and versuche % self.ALARM_VERSUCHE == 0 and teil.get("gemeldet") != versuche:
                 teil["gemeldet"] = versuche
                 self.sichern(projekt.kennung, auftrag)
                 text = (f"Teil {auftrag['aktuell'] + 1} von {len(auftrag['teile'])} ist nach {versuche} Versuchen noch "
@@ -3362,10 +3375,12 @@ class Lauf(Domain):
                 self.log(f"Bau gescheitert: {fehler!r}")
                 ergebnis = {"status": "fertig", "name": "", "patch": False, "gruen": False, "grund": str(fehler)}
             if ergebnis is None or ergebnis["status"] == "aufgeschoben":
+                vorher = auftrag.get("grund", "")
                 teil["status"] = "wartet"
                 auftrag.update(status="pausiert", grund=ergebnis["grund"] if ergebnis else "kein API-Schlüssel")
                 self.sichern(projekt.kennung, auftrag)
                 self.tagebuch.schreiben("auftrag", f"pausiert: {auftrag['grund']}", projekt.kennung)
+                self.stillstand(projekt, vorher, auftrag["grund"])
                 return
             teil["bericht"] = ergebnis.get("name", "")
             if ergebnis["gruen"] and not ergebnis["patch"]:
@@ -3419,7 +3434,7 @@ class Lauf(Domain):
             if neu:
                 eintrag["rot_spur"] = spur
                 eintrag.pop("ki_offen", None)
-                self.melder.senden(f"Tower: {projekt.titel} rot", text, "high", "rotating_light")
+                self.melder.senden(f"Tower: {projekt.titel} rot", text, "default", "rotating_light")
             if code == 1 and (neu or eintrag.get("ki_offen")):
                 if Stand().offen(projekt.kennung):
                     eintrag["ki_offen"] = True
@@ -4556,7 +4571,7 @@ class Aktualisierung(Domain):
                 else f"{projekt.titel} {version} nicht eingespielt: {grund}")
         self.tagebuch.schreiben("freigabe", text, projekt.kennung)
         self.melder.senden(f"Werft: {projekt.titel} {version} {'eingespielt' if ok else 'nicht eingespielt'}", text,
-                           "default" if ok else "high", "tada" if ok else "warning")
+                           "default", "tada" if ok else "warning")
         Freigabe.zurueckmelden(projekt, dict(eintrag, version=version), ok, grund)
 
 
