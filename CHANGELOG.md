@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.20 (2026-12-09)
+
+- Die KI-Hilfe läuft jetzt in Rust und bietet alle Aufträge: Sichten, Reparieren, Vorher, Nacharbeit, Planen, Bauen, Nochmal, Neu anfangen, Weitermachen und Regeln.
+- Bauen, Planen und Helfen werten die Antworten wie bisher aus. Patch, Chronik und Bericht werden übernommen.
+- Fehlerhafte Antworten führen jetzt zu einer verständlichen Meldung statt zum Abbruch.
+- Start- und Dateifehler melden sich mit neu formulierten Texten.
+
 ## 0.1.19 (2026-12-09)
 
 - Die KI-Hilfe ruft Claude jetzt wie die Python-Version auf: Die Ausgabe wird laufend gelesen, und der Verlauf (Start, Denken, Tun, Ende) wird in `strom.jsonl` festgehalten.
