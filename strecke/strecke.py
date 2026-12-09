@@ -3173,12 +3173,13 @@ class Lauf(Domain):
         projekt.regeln_einspielen()
         self.tagebuch.schreiben("regeln", meldung, kennung)
 
-    def momentaufnahme(self, projekt, voll=False):
+    def momentaufnahme(self, projekt, voll=False, roadmap=True):
         try:
             Momentaufnahme(self.ki, self.tagebuch).aufnehmen(projekt, voll)
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as fehler:
             self.log(f"Momentaufnahme {projekt.kennung} gescheitert: {fehler!r}")
-        self.roadmap_pflegen(projekt)
+        if roadmap:
+            self.roadmap_pflegen(projekt)
 
     def roadmap_pflegen(self, projekt, erzwingen=False):
         try:
@@ -3309,6 +3310,13 @@ class Lauf(Domain):
             return
         if vorschlag.get("status") != "vorschlag" or not vorschlag.get("text"):
             return
+        regelwerk = Projekt(kennung).regelwerk()
+        if regelwerk.is_file() and regelwerk.stat().st_mtime > datei.stat().st_mtime:
+            datei.unlink(missing_ok=True)
+            self.tagebuch.schreiben("regeln", "Vorschlag war älter als die CLAUDE.md und wurde nicht übernommen, "
+                                              "die KI schreibt einen neuen", kennung)
+            self.regeln({"projekt": kennung, "hinweis": vorschlag.get("hinweis", "")})
+            return
         eigen = str(brief.get("text") or "")
         self.regeln_schreiben(kennung, eigen or vorschlag["text"],
                               "angepasster Vorschlag übernommen, die alte CLAUDE.md liegt als Sicherung bereit" if eigen
@@ -3391,8 +3399,8 @@ class Lauf(Domain):
         self.sichern(kennung, auftrag)
         self.tagebuch.schreiben("auftrag", f"eingeschätzt: Empfehlung {ergebnis.get('empfehlung', '–')}"
                                            f"{', Regelkonflikt' if ergebnis.get('konflikte') else ''}", kennung)
-        if brief.get("sofort") and ergebnis.get("status") != "gescheitert":
-            self.auftrag_freigeben({"projekt": kennung})
+        if ergebnis.get("status") != "gescheitert":
+            self.auftrag_freigeben({"projekt": kennung, "regeln": True})
 
     def auftrag_freigeben(self, brief):
         kennung = str(brief.get("projekt", ""))
@@ -3457,9 +3465,11 @@ class Lauf(Domain):
             return
         if brief.get("ok"):
             projekt = Projekt(kennung)
+            _, offen = self.auftrag(kennung)
+            letzter = not offen or offen.get("aktuell", 0) >= len(offen.get("teile", [])) - 1
             try:
                 projekt.holen()
-                self.momentaufnahme(projekt)
+                self.momentaufnahme(projekt, roadmap=letzter)
             except RuntimeError as fehler:
                 self.log(f"Momentaufnahme nach Veröffentlichung gescheitert: {fehler!r}")
         _, laufend = self.auftrag(kennung)
@@ -3485,7 +3495,11 @@ class Lauf(Domain):
         eintrag.pop("auftrag", None)
         self.zustand.setzen(projekt.kennung, eintrag)
         versionen = [teil["version"] for teil in auftrag.get("teile", []) if teil.get("version")]
-        text = f"{grund} Veröffentlicht: {', '.join(versionen) if versionen else 'nichts'}."
+        ziel = auftrag.get("ziel") or {}
+        stand = (f" Das ist Abschnitt {ziel['abschnitt']} von {ziel['von']} „{ziel.get('titel', '')}“ im Endziel "
+                 f"„{ziel['name']}“, {'das Endziel ist damit erreicht' if ziel['abschnitt'] >= ziel['von'] else 'das Endziel ist noch nicht erreicht'}."
+                 if ziel else "")
+        text = f"{grund}{stand} Veröffentlicht: {', '.join(versionen) if versionen else 'nichts'}."
         self.tagebuch.schreiben("auftrag", f"{status}: {text}", projekt.kennung)
         self.melder.senden(f"Tower: Auftrag {projekt.titel} {status}", text, "default", "tada")
         self.meldung.melden(projekt, f"Auftrag {status}: {text}", auftrag["text"])
