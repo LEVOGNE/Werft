@@ -1238,7 +1238,19 @@ class Projekt(Domain):
             return self.eintrag["befehl"]
         if (self.ordner / "tools" / "pruefung.py").is_file():
             return ["uv", "run", "--no-project", "python", "tools/pruefung.py", "nightly"]
+        if (self.ordner / "pruefen.py").is_file():
+            return ["uv", "run", "--no-project", "pruefen.py", self.profil()]
         return [sys.executable, "-B", str(Ort.CODE / "strecke.py"), "standard"]
+
+    NACHT = range(0, 6)
+    GRUEN = ("grün", "übernommen", "leer", "verdrängt", "geplant")
+
+    @classmethod
+    def profil(cls, jetzt=None):
+        jetzt = jetzt or datetime.now(Uhr.ZONE)
+        if jetzt.hour not in cls.NACHT:
+            return "quick"
+        return "full" if jetzt.weekday() == 6 else "nightly"
 
     @property
     def statusdatei(self):
@@ -1246,13 +1258,24 @@ class Projekt(Domain):
             return self.ordner / self.eintrag["status"]
         if (self.ordner / "tools" / "pruefung.py").is_file():
             return self.ordner / "target" / "pruefung" / "status.json"
+        if (self.ordner / "pruefen.py").is_file():
+            return self.ordner / "pruefstand" / "laufstatus.json"
         return self.ordner / self.STANDARD_STATUS
 
     def pruefungen(self):
         try:
-            return json.loads(self.statusdatei.read_text()).get("checks", {})
+            inhalt = json.loads(self.statusdatei.read_text())
         except (OSError, ValueError):
             return {}
+        if not isinstance(inhalt, dict):
+            return {}
+        if isinstance(inhalt.get("bereiche"), dict):
+            return {name: {"result": "ok" if eintrag.get("ergebnis") in self.GRUEN else "fail",
+                           "success_iso": eintrag.get("letzter_erfolg"), "next_due": eintrag.get("naechste_faelligkeit"),
+                           "seconds": eintrag.get("laufzeit"), "command": "; ".join(eintrag.get("befehle", [])),
+                           "profil": eintrag.get("profil")}
+                    for name, eintrag in inhalt["bereiche"].items() if isinstance(eintrag, dict)}
+        return inhalt.get("checks", {})
 
     @property
     def repo(self):

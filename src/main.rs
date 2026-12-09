@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     any::Any,
     collections::{BTreeMap, HashMap},
