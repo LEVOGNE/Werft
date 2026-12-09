@@ -3317,6 +3317,7 @@ class TowerView extends View {
         this.chip('auftrag.einschaetzen', 'Einschätzen', { primary: true })
       ]),
       current,
+      (project.warteschlange || []).length ? block(`Warteschlange · ${project.warteschlange.length}`, [Dom.el('ol', { class: 'order__steps' }, project.warteschlange.map((item) => Dom.el('li', { class: 'setup__meta', text: item.text })))]) : null,
       Dom.el('div', { class: 'moment__body' }, [
         ...(plan ? [
           block('Einschätzung', [Dom.el('p', { text: plan.einschaetzung }), this.bar(plan.reife)]),

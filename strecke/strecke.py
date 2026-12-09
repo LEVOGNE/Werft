@@ -203,8 +203,15 @@ class Befehl(Foundation):
     name = "befehl"
 
     def ausfuehren(self, befehl, ordner=None, umgebung=None, zeit=600, eingabe=None):
-        fertig = subprocess.run(befehl, cwd=ordner, env=umgebung, input=eingabe, capture_output=True, text=True, errors="replace",
-                                timeout=zeit)
+        beginn = time.monotonic()
+        try:
+            fertig = subprocess.run(befehl, cwd=ordner, env=umgebung, input=eingabe, capture_output=True, text=True,
+                                    errors="replace", timeout=zeit)
+        except subprocess.TimeoutExpired:
+            Part.log(self, f"{' '.join(befehl[:3])} in {ordner or '.'}: Zeitlimit {zeit} s überschritten")
+            raise
+        Part.log(self, f"{' '.join(befehl[:3])} in {ordner or '.'}: Code {fertig.returncode}, "
+                       f"{time.monotonic() - beginn:.1f} s")
         if fertig.returncode != 0:
             raise RuntimeError(f"{' '.join(befehl[:3])} scheiterte: {(fertig.stderr or fertig.stdout).strip()[-1500:]}")
         return fertig.stdout.strip()
@@ -2909,7 +2916,9 @@ class Lauf(Domain):
 
     VERSUCHE = 5
     ERLEDIGT = 10
+    WARTESCHLANGE = 20
     AKTIV = ("neu", "baut", "veröffentlicht gerade", "pausiert")
+    BELEGT = AKTIV + ("prüft", "eingeschätzt")
 
     def auftrag(self, kennung):
         eintrag = self.zustand.projekt(kennung)
@@ -2924,9 +2933,18 @@ class Lauf(Domain):
         kennung, text = str(brief.get("projekt", "")), str(brief.get("text", "")).strip()[:2000]
         if not Projekt.bekannt(kennung) or len(text) < 10:
             return
-        _, laufend = self.auftrag(kennung)
-        if laufend and laufend.get("status") in self.AKTIV:
-            self.tagebuch.schreiben("auftrag", "neuer Auftrag abgelehnt, es läuft schon einer", kennung)
+        eintrag, laufend = self.auftrag(kennung)
+        if laufend and laufend.get("status") in self.BELEGT:
+            schlange = eintrag.get("warteschlange", [])
+            if len(schlange) >= self.WARTESCHLANGE:
+                self.tagebuch.schreiben("auftrag", f"neuer Auftrag abgelehnt, die Warteschlange ist voll "
+                                                   f"({self.WARTESCHLANGE})", kennung)
+                return
+            schlange.append({"projekt": kennung, "text": text, "sofort": bool(brief.get("sofort")), "zeit": time.time()})
+            eintrag["warteschlange"] = schlange
+            self.zustand.setzen(kennung, eintrag)
+            self.tagebuch.schreiben("auftrag", f"in die Warteschlange gestellt (Platz {len(schlange)}): {text[:120]}",
+                                    kennung)
             return
         auftrag = {"id": hashlib.sha256(f"{time.time()}{text}".encode()).hexdigest()[:10], "text": text,
                    "zeit": time.time(), "status": "prüft", "teile": [], "weggelassen": [], "grund": ""}
@@ -3038,6 +3056,23 @@ class Lauf(Domain):
         self.tagebuch.schreiben("auftrag", f"{status}: {text}", projekt.kennung)
         self.melder.senden(f"Tower: Auftrag {projekt.titel} {status}", text, "default", "tada")
         self.meldung.melden(projekt, f"Auftrag {status}: {text}", auftrag["text"])
+        self.naechster(projekt, status)
+
+    def naechster(self, projekt, status):
+        eintrag = self.zustand.projekt(projekt.kennung)
+        schlange = eintrag.get("warteschlange", [])
+        if not schlange:
+            return
+        if status != "fertig":
+            self.tagebuch.schreiben("auftrag", f"Warteschlange angehalten ({len(schlange)} Aufträge), weil der "
+                                               f"Auftrag {status} ist", projekt.kennung)
+            return
+        brief = schlange.pop(0)
+        eintrag["warteschlange"] = schlange
+        self.zustand.setzen(projekt.kennung, eintrag)
+        self.tagebuch.schreiben("auftrag", f"nächster Auftrag aus der Warteschlange, danach noch {len(schlange)}",
+                                projekt.kennung)
+        self.annehmen(brief)
         self.roadmap_pflegen(projekt)
 
     def bauen(self, projekt):
@@ -5048,6 +5083,8 @@ class Seite(Interface):
                 "vorschau": self.vorschau(projekt),
                 "gruendung": Projektliste.WEGE.get((projekt.eintrag.get("gruendung") or {}).get("weg"), ""),
                 "erledigt": [self.auftrag_sicht(item) for item in eintrag.get("erledigt", [])],
+                "warteschlange": [{"text": str(item.get("text", ""))[:300], "zeit": self.uhr.text(item.get("zeit"))}
+                                  for item in eintrag.get("warteschlange", [])],
             })
         chat = KiKasse("chat")
         heute = chat.heute()
@@ -5315,7 +5352,8 @@ class Anfrage(Interface, BaseHTTPRequestHandler):
             self.wfile.write(inhalt)
 
     def log_message(self, format, *args):
-        return None
+        if not self.path.startswith(("/api/live", "/api/status")) or (args and str(args[1])[:1] in "45"):
+            print(f"[anfrage] {self.client_address[0]} {format % args}", file=sys.stderr, flush=True)
 
 
 class Bedienung(Interface, ThreadingHTTPServer):
