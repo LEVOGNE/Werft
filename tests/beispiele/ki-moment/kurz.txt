@@ -1,0 +1,7 @@
+
+
+Roadmap: Gut.
+Mögliche Richtungen: Gruppen; Tests
+Nächste Schritte:
+- Testen
+- Gruppen

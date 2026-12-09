@@ -3578,6 +3578,174 @@ impl Vorlage {
     }
 }
 
+type Vergleichsschritt = (char, usize, usize, usize, usize);
+
+struct Zeilenvergleich;
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Zeilenvergleich {
+    const AUTOJUNK: usize = 200;
+
+    fn laengster(alt: &[&str], neu: &[&str], stellen: &HashMap<&str, Vec<usize>>, grenzen: [usize; 4]) -> (usize, usize, usize) {
+        let [alo, ahi, blo, bhi] = grenzen;
+        let (mut besti, mut bestj, mut groesse) = (alo, blo, 0);
+        let mut laengen: HashMap<usize, usize> = HashMap::new();
+        for (i, zeile) in alt.iter().enumerate().take(ahi).skip(alo) {
+            let mut neue: HashMap<usize, usize> = HashMap::new();
+            for &j in stellen.get(zeile).map_or(&[][..], Vec::as_slice) {
+                if j < blo {
+                    continue;
+                }
+                if j >= bhi {
+                    break;
+                }
+                let k = j.checked_sub(1).and_then(|vor| laengen.get(&vor)).copied().unwrap_or(0) + 1;
+                neue.insert(j, k);
+                if k > groesse {
+                    (besti, bestj, groesse) = (i + 1 - k, j + 1 - k, k);
+                }
+            }
+            laengen = neue;
+        }
+        while besti > alo && bestj > blo && alt[besti - 1] == neu[bestj - 1] {
+            (besti, bestj, groesse) = (besti - 1, bestj - 1, groesse + 1);
+        }
+        while besti + groesse < ahi && bestj + groesse < bhi && alt[besti + groesse] == neu[bestj + groesse] {
+            groesse += 1;
+        }
+        (besti, bestj, groesse)
+    }
+
+    fn passungen(alt: &[&str], neu: &[&str]) -> Vec<(usize, usize, usize)> {
+        let mut stellen: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (j, zeile) in neu.iter().enumerate() {
+            stellen.entry(zeile).or_default().push(j);
+        }
+        if neu.len() >= Self::AUTOJUNK {
+            let grenze = neu.len() / 100 + 1;
+            stellen.retain(|_, orte| orte.len() <= grenze);
+        }
+        let mut warteschlange = vec![[0, alt.len(), 0, neu.len()]];
+        let mut bloecke: Vec<(usize, usize, usize)> = Vec::new();
+        while let Some(grenzen) = warteschlange.pop() {
+            let [alo, ahi, blo, bhi] = grenzen;
+            let (i, j, k) = Self::laengster(alt, neu, &stellen, grenzen);
+            if k == 0 {
+                continue;
+            }
+            bloecke.push((i, j, k));
+            if alo < i && blo < j {
+                warteschlange.push([alo, i, blo, j]);
+            }
+            if i + k < ahi && j + k < bhi {
+                warteschlange.push([i + k, ahi, j + k, bhi]);
+            }
+        }
+        bloecke.sort_unstable();
+        let mut zusammen: Vec<(usize, usize, usize)> = Vec::new();
+        let (mut i1, mut j1, mut k1) = (0, 0, 0);
+        for (i2, j2, k2) in bloecke {
+            if i1 + k1 == i2 && j1 + k1 == j2 {
+                k1 += k2;
+            } else {
+                if k1 > 0 {
+                    zusammen.push((i1, j1, k1));
+                }
+                (i1, j1, k1) = (i2, j2, k2);
+            }
+        }
+        if k1 > 0 {
+            zusammen.push((i1, j1, k1));
+        }
+        zusammen.push((alt.len(), neu.len(), 0));
+        zusammen
+    }
+
+    fn schritte(alt: &[&str], neu: &[&str]) -> Vec<(char, usize, usize, usize, usize)> {
+        let (mut i, mut j) = (0, 0);
+        let mut schritte = Vec::new();
+        for (ai, bj, groesse) in Self::passungen(alt, neu) {
+            let art = match (i < ai, j < bj) {
+                (true, true) => Some('r'),
+                (true, false) => Some('d'),
+                (false, true) => Some('i'),
+                (false, false) => None,
+            };
+            if let Some(art) = art {
+                schritte.push((art, i, ai, j, bj));
+            }
+            (i, j) = (ai + groesse, bj + groesse);
+            if groesse > 0 {
+                schritte.push(('e', ai, i, bj, j));
+            }
+        }
+        schritte
+    }
+
+    fn gruppen(alt: &[&str], neu: &[&str], rand: usize) -> Vec<Vec<Vergleichsschritt>> {
+        let mut schritte = Self::schritte(alt, neu);
+        if schritte.is_empty() {
+            schritte.push(('e', 0, 1, 0, 1));
+        }
+        if let Some(erster) = schritte.first_mut().filter(|erster| erster.0 == 'e') {
+            *erster = ('e', erster.1.max(erster.2.saturating_sub(rand)), erster.2, erster.3.max(erster.4.saturating_sub(rand)), erster.4);
+        }
+        if let Some(letzter) = schritte.last_mut().filter(|letzter| letzter.0 == 'e') {
+            *letzter = ('e', letzter.1, letzter.2.min(letzter.1 + rand), letzter.3, letzter.4.min(letzter.3 + rand));
+        }
+        let mut gruppen = Vec::new();
+        let mut gruppe: Vec<(char, usize, usize, usize, usize)> = Vec::new();
+        for (art, mut i1, i2, mut j1, j2) in schritte {
+            if art == 'e' && i2 - i1 > rand * 2 {
+                gruppe.push((art, i1, i2.min(i1 + rand), j1, j2.min(j1 + rand)));
+                gruppen.push(std::mem::take(&mut gruppe));
+                (i1, j1) = (i1.max(i2.saturating_sub(rand)), j1.max(j2.saturating_sub(rand)));
+            }
+            gruppe.push((art, i1, i2, j1, j2));
+        }
+        if !gruppe.is_empty() && !(gruppe.len() == 1 && gruppe[0].0 == 'e') {
+            gruppen.push(gruppe);
+        }
+        gruppen
+    }
+
+    fn bereich(start: usize, ende: usize) -> String {
+        let laenge = ende - start;
+        match laenge {
+            1 => (start + 1).to_string(),
+            0 => format!("{start},0"),
+            _ => format!("{},{laenge}", start + 1),
+        }
+    }
+
+    fn unterschied(vorher: &str, jetzt: &str, von: &str, nach: &str, rand: usize) -> String {
+        let alt = Tagebuch::zeilen(vorher);
+        let neu = Tagebuch::zeilen(jetzt);
+        let mut zeilen: Vec<String> = Vec::new();
+        for gruppe in Self::gruppen(&alt, &neu, rand) {
+            if zeilen.is_empty() {
+                zeilen.push(format!("--- {von}"));
+                zeilen.push(format!("+++ {nach}"));
+            }
+            let (erster, letzter) = (gruppe[0], gruppe[gruppe.len() - 1]);
+            zeilen.push(format!("@@ -{} +{} @@", Self::bereich(erster.1, letzter.2), Self::bereich(erster.3, letzter.4)));
+            for (art, i1, i2, j1, j2) in gruppe {
+                if art == 'e' {
+                    zeilen.extend(alt[i1..i2].iter().map(|zeile| format!(" {zeile}")));
+                    continue;
+                }
+                if matches!(art, 'r' | 'd') {
+                    zeilen.extend(alt[i1..i2].iter().map(|zeile| format!("-{zeile}")));
+                }
+                if matches!(art, 'r' | 'i') {
+                    zeilen.extend(neu[j1..j2].iter().map(|zeile| format!("+{zeile}")));
+                }
+            }
+        }
+        zeilen.join("\n")
+    }
+}
+
 struct Kiorte {
     pruef: PathBuf,
     berichte: PathBuf,
@@ -3621,7 +3789,7 @@ impl Kiorte {
     }
 }
 
-parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Benutzerdatenbank, Chown, Fassung, Aenderung, Eintrag, Archiv, Lokal, KiAntwort, Vorlage, Kiorte);
+parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Benutzerdatenbank, Chown, Fassung, Aenderung, Eintrag, Archiv, Lokal, KiAntwort, Vorlage, Zeilenvergleich, Kiorte);
 
 #[cfg(test)]
 struct Dice {
@@ -5298,8 +5466,686 @@ struct Momentaufnahme {
 impl Momentaufnahme {
     const VERBOTEN: &'static str = "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task";
 
+    const MODELL: &'static str = "moment";
+    const SPRACHEN: &'static [(&'static str, &'static str)] =
+        &[(".rs", "Rust"), (".js", "JavaScript"), (".mjs", "JavaScript"), (".ts", "TypeScript"), (".py", "Python"), (".html", "HTML"), (".css", "CSS"), (".toml", "TOML"), (".md", "Markdown")];
+    const AUSLASSEN: &'static [&'static str] = &["target", "node_modules", ".git", ".venv", "dist", "pkg", "__pycache__"];
+    const NEBENSACHEN: &'static [&'static str] = &["Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "uv.lock", "CHANGELOG.md"];
+    const DIFF: usize = 40_000;
+    const REGELDIFF: usize = 12_000;
+    const LESEZIEL: i64 = 8;
+    const RECHT: u32 = 0o644;
+    const VERLAUFZEILEN: usize = 500;
+    const FORMAT: &'static str = concat!(
+        "Schreibe auf Deutsch in sehr einfachen, kurzen Sätzen, ohne Fachwörter, wo es geht. Antworte am Ende genau ",
+        "mit diesem Block und sonst nichts danach:\n",
+        "<moment>{{\"kurz\": \"ein Satz: was das Projekt ist\", \"kann\": [\"3 bis 6 kurze Punkte: was es heute ",
+        "schon kann\"], \"teile\": [{{\"name\": \"Name eines Bausteins\", \"was\": \"ein kurzer Satz\"}}], ",
+        "\"stand\": \"ein bis zwei Sätze: wo das Projekt gerade steht\", \"offen\": [\"bis zu 4 kurze Punkte: was ",
+        "fehlt oder als Nächstes kommt\"]}}</moment>\nHöchstens 6 Teile. Nichts erfinden, was nicht im Code oder ",
+        "in der CLAUDE.md steht. Prüfläufe, Zeitpläne und Veröffentlichung macht der Tower, nicht das Projekt: ",
+        "nenne sie nicht als offen."
+    );
+    const VOLL: &'static str = concat!(
+        "Mach eine Momentaufnahme dieses Projekts für einen Menschen ohne Programmierkenntnisse. Lies zuerst die ",
+        "CLAUDE.md, dann README, Cargo.toml bzw. package.json und die wichtigsten Quelldateien. Ändere nichts. "
+    );
+    const NACHTRAG: &'static str = concat!(
+        "Du pflegst die Momentaufnahme dieses Projekts. Das ganze Projekt wurde schon gelesen, das Ergebnis steht ",
+        "unten. Lies es nicht noch einmal. Ändere nichts.\n\nBisherige Aufnahme:\n{bild}\n\n",
+        "Seitdem geänderte Dateien ({anzahl}):\n{dateien}\n\nÄnderungen im Code:\n{diff}\n\n",
+        "Änderungen an der CLAUDE.md:\n{regeln}\n\n",
+        "Öffne höchstens die geänderten Dateien, und nur, wenn die Änderungen oben nicht reichen. Behalte alles, ",
+        "was noch stimmt, und passe nur an, was die Änderungen betreffen. "
+    );
+
+    fn runden(modus: &str) -> &'static str {
+        match modus {
+            "voll" => "25",
+            "nachtrag" => "8",
+            _ => "2",
+        }
+    }
+
     fn lesen(ordner: &Path, kennung: &str) -> JsonWert {
-        fs::read(ordner.join(format!("{kennung}.json"))).ok().and_then(|inhalt| JsonLeser::lesen(&inhalt).ok()).unwrap_or(JsonWert::Tafel(Vec::new()))
+        let gelesen = fs::read(ordner.join(format!("{kennung}.json"))).ok().and_then(|inhalt| JsonLeser::lesen(&inhalt).ok());
+        gelesen.filter(|wert| matches!(wert, JsonWert::Tafel(_))).unwrap_or(JsonWert::Tafel(Vec::new()))
+    }
+
+    fn glatt(text: &str) -> &str {
+        text.trim_matches(Projektliste::leer)
+    }
+
+    fn mit(basis: &JsonWert, paare: Vec<(&str, JsonWert)>) -> JsonWert {
+        let mut aus = basis.clone();
+        for (name, wert) in paare {
+            aus.setzen(name, wert);
+        }
+        aus
+    }
+
+    fn ganz(wert: Option<&JsonWert>, sonst: i64) -> i64 {
+        match wert {
+            Some(JsonWert::Ganz(ziffern)) => ziffern.parse().unwrap_or(sonst),
+            Some(JsonWert::Komma(zahl)) if zahl.is_finite() => *zahl as i64,
+            Some(JsonWert::Wahrheit(wahr)) => i64::from(*wahr),
+            _ => sonst,
+        }
+    }
+
+    fn zahl(wert: i64) -> JsonWert {
+        JsonWert::Ganz(wert.to_string())
+    }
+
+    fn textliste(texte: Vec<String>) -> JsonWert {
+        JsonWert::Liste(texte.into_iter().map(JsonWert::Text).collect())
+    }
+
+    fn liste(wert: Option<&JsonWert>, anzahl: usize) -> JsonWert {
+        match wert {
+            Some(JsonWert::Liste(punkte)) => Self::textliste(punkte.iter().take(anzahl).map(|punkt| Vorlage::anfang(&Strom::wort(Some(punkt)), 240)).collect()),
+            _ => JsonWert::Liste(Vec::new()),
+        }
+    }
+
+    fn block<'a>(antwort: &'a str, marke: &str) -> Option<&'a str> {
+        let anfang = antwort.find(&format!("<{marke}>"))? + marke.len() + 2;
+        let ende = antwort[anfang..].find(&format!("</{marke}>"))?;
+        Some(&antwort[anfang..anfang + ende])
+    }
+
+    fn json_block(antwort: &str, marke: &str) -> Option<JsonWert> {
+        match JsonLeser::lesen(Self::block(antwort, marke)?.as_bytes()) {
+            Ok(wert @ JsonWert::Tafel(_)) => Some(wert),
+            _ => None,
+        }
+    }
+
+    fn ablegen(ziel: &Path, inhalt: &str) -> io::Result<()> {
+        let zwischen = ziel.with_extension("tmp");
+        fs::write(&zwischen, inhalt)?;
+        fs::set_permissions(&zwischen, fs::Permissions::from_mode(Self::RECHT))?;
+        fs::rename(&zwischen, ziel)
+    }
+
+    fn merken(&self, kennung: &str, daten: &JsonWert) -> io::Result<()> {
+        fs::create_dir_all(&self.ordner)?;
+        Self::ablegen(&self.ordner.join(format!("{kennung}.json")), &JsonSchreiber::ZEILE.text(daten))
+    }
+
+    fn verlaufdatei(&self, kennung: &str) -> PathBuf {
+        self.ordner.join(format!("{kennung}-verlauf.jsonl"))
+    }
+
+    fn regelkopie(&self, kennung: &str) -> PathBuf {
+        self.ordner.join(format!("{kennung}-regeln.md"))
+    }
+
+    fn vormerken(&self, kennung: &str, phase: &str, modus: &str, jetzt: f64) -> io::Result<()> {
+        let alt = Self::lesen(&self.ordner, kennung);
+        let gemerkt = Self::mit(
+            &alt,
+            vec![
+                ("status", Auswertung::wort("läuft")),
+                ("phase", Auswertung::wort(phase)),
+                ("modus", Auswertung::wort(modus)),
+                ("beginn", JsonWert::Komma(jetzt)),
+                ("gesamt", Self::zahl(1)),
+                ("grund", JsonWert::Nichts),
+            ],
+        );
+        self.merken(kennung, &gemerkt)
+    }
+
+    fn pakete(ordner: &Path) -> JsonWert {
+        let leer = JsonWert::Liste(Vec::new());
+        let (Ok(wurzel), Ok((_, manifeste))) = (Projekt::manifest(ordner, Path::new(Projekt::MANIFEST)), Projekt::pakete(ordner)) else { return leer };
+        let gemeinsam = wurzel.feld("workspace").and_then(|bereich| bereich.feld("package")).and_then(|paket| paket.feld("version"));
+        let mut liste = Vec::new();
+        for manifest in manifeste {
+            let Ok(inhalt) = Projekt::manifest(ordner, Path::new(&manifest)) else { continue };
+            let Some(paket) = inhalt.feld("package") else { continue };
+            let Some(name) = paket.feld("name").filter(|name| KiAntwort::wahr(Some(name))) else { continue };
+            let version = match paket.feld("version") {
+                Some(JsonWert::Tafel(_)) => gemeinsam,
+                eigen => eigen,
+            };
+            let version = if KiAntwort::wahr(version) { Strom::wort(version) } else { String::new() };
+            let privat = matches!(paket.feld("publish"), Some(JsonWert::Wahrheit(false)));
+            liste.push(Auswertung::tafel(vec![("name", name.clone()), ("version", JsonWert::Text(version)), ("privat", JsonWert::Wahrheit(privat))]));
+        }
+        JsonWert::Liste(liste)
+    }
+
+    fn endung(name: &str) -> &str {
+        match name.rfind('.') {
+            Some(stelle) if stelle > 0 && stelle + 1 < name.len() => &name[stelle..],
+            _ => "",
+        }
+    }
+
+    fn wortzeichen(zeichen: char) -> bool {
+        zeichen.is_alphanumeric() || zeichen == '_'
+    }
+
+    fn tests(text: &str) -> usize {
+        let zeichen: Vec<char> = text.chars().collect();
+        let (mut zahl, mut stelle) = (0, 0);
+        while stelle < zeichen.len() {
+            let ende = if zeichen[stelle] == '#' && zeichen.get(stelle + 1) == Some(&'[') { Self::attribut(&zeichen, stelle + 2) } else { None };
+            let ende = ende.or_else(|| if stelle == 0 || zeichen[stelle - 1] == '\n' { Self::testaufruf(&zeichen, stelle) } else { None });
+            match ende {
+                Some(ende) => {
+                    zahl += 1;
+                    stelle = ende;
+                }
+                None => stelle += 1,
+            }
+        }
+        zahl
+    }
+
+    fn attribut(zeichen: &[char], von: usize) -> Option<usize> {
+        let mut stelle = von;
+        loop {
+            let ende = stelle + zeichen[stelle..].iter().take_while(|eins| Self::wortzeichen(**eins)).count();
+            let wort: String = zeichen[stelle..ende].iter().collect();
+            if zeichen.get(ende) == Some(&']') && wort == "test" {
+                return Some(ende + 1);
+            }
+            if ende > stelle && zeichen.get(ende) == Some(&':') && zeichen.get(ende + 1) == Some(&':') {
+                stelle = ende + 2;
+                continue;
+            }
+            return None;
+        }
+    }
+
+    fn testaufruf(zeichen: &[char], von: usize) -> Option<usize> {
+        let stelle = von + zeichen[von..].iter().take_while(|eins| Projektliste::leer(**eins)).count();
+        ["test(", "it("].iter().find(|wort| zeichen[stelle..].iter().zip(wort.chars()).filter(|(ist, soll)| *ist == soll).count() == wort.chars().count()).map(|wort| stelle + wort.chars().count())
+    }
+
+    fn unsicher(text: &str) -> usize {
+        let zeichen: Vec<char> = text.chars().collect();
+        let (mut zahl, mut stelle) = (0, 0);
+        let wort: Vec<char> = "unsafe".chars().collect();
+        while stelle + wort.len() <= zeichen.len() {
+            if zeichen[stelle..stelle + wort.len()] != wort[..] || (stelle > 0 && Self::wortzeichen(zeichen[stelle - 1])) {
+                stelle += 1;
+                continue;
+            }
+            let leer = zeichen[stelle + wort.len()..].iter().take_while(|eins| Projektliste::leer(**eins)).count();
+            let danach = stelle + wort.len() + leer;
+            let passt = leer > 0
+                && (zeichen.get(danach) == Some(&'{')
+                    || ["fn", "impl", "trait", "extern"].iter().any(|schluessel| {
+                        let laenge = schluessel.chars().count();
+                        zeichen.len() >= danach + laenge
+                            && zeichen[danach..danach + laenge].iter().copied().eq(schluessel.chars())
+                            && !zeichen.get(danach + laenge).is_some_and(|eins| Self::wortzeichen(*eins))
+                    }));
+            if passt {
+                zahl += 1;
+                stelle = danach;
+            } else {
+                stelle += wort.len();
+            }
+        }
+        zahl
+    }
+
+    fn zaehlen(ordner: &Path, sprachen: &mut Vec<(&'static str, i64)>, summen: &mut [i64; 3]) {
+        let Ok(eintraege) = fs::read_dir(ordner) else { return };
+        let mut eintraege: Vec<_> = eintraege.filter_map(Result::ok).collect();
+        eintraege.sort_by_key(fs::DirEntry::file_name);
+        for eintrag in eintraege {
+            let name = eintrag.file_name().to_string_lossy().into_owned();
+            let pfad = eintrag.path();
+            let Ok(art) = eintrag.file_type() else { continue };
+            let ordnerlink = art.is_symlink() && pfad.is_dir();
+            if art.is_dir() || ordnerlink {
+                if !ordnerlink && !Self::AUSLASSEN.contains(&name.as_str()) && !name.starts_with('.') {
+                    Self::zaehlen(&pfad, sprachen, summen);
+                }
+                continue;
+            }
+            let Some(&(_, sprache)) = Self::SPRACHEN.iter().find(|(endung, _)| *endung == Self::endung(&name)) else { continue };
+            let Ok(roh) = fs::read(&pfad) else { continue };
+            let text = String::from_utf8_lossy(&roh).replace("\r\n", "\n").replace('\r', "\n");
+            summen[0] += 1;
+            let zeilen = Tagebuch::zeilen(&text).iter().filter(|zeile| !Self::glatt(zeile).is_empty()).count() as i64;
+            match sprachen.iter_mut().find(|(bekannt, _)| *bekannt == sprache) {
+                Some(paar) => paar.1 += zeilen,
+                None => sprachen.push((sprache, zeilen)),
+            }
+            if matches!(sprache, "Rust" | "JavaScript" | "TypeScript" | "Python") {
+                summen[1] += Self::tests(&text) as i64;
+            }
+            if sprache == "Rust" {
+                summen[2] += Self::unsicher(&text) as i64;
+            }
+        }
+    }
+
+    fn code(ordner: &Path) -> JsonWert {
+        let (mut sprachen, mut summen) = (Vec::new(), [0, 0, 0]);
+        Self::zaehlen(ordner, &mut sprachen, &mut summen);
+        sprachen.sort_by_key(|(_, zeilen)| -zeilen);
+        let sprachen = sprachen.into_iter().map(|(name, zeilen)| JsonWert::Liste(vec![Auswertung::wort(name), Self::zahl(zeilen)])).collect();
+        Auswertung::tafel(vec![("sprachen", JsonWert::Liste(sprachen)), ("dateien", Self::zahl(summen[0])), ("tests", Self::zahl(summen[1])), ("unsafe", Self::zahl(summen[2]))])
+    }
+
+    fn geschichte<K: Ki, P: Prozess + Clone>(ki: &KiHilfe<K, P>, ordner: &Path) -> JsonWert {
+        let git = ki.git(ordner);
+        let lesen = || -> Option<JsonWert> {
+            let zeile = git.aufruf(&["log", "-1", "--format=%H%x1f%h%x1f%ct%x1f%s"], None).ok()?;
+            let [voll, kurz, zeit, betreff] = zeile.splitn(4, '\x1f').collect::<Vec<_>>()[..] else { return None };
+            let zeit: i64 = zeit.parse().ok()?;
+            let commits = git.aufruf(&["rev-list", "--count", "HEAD"], None).ok()?;
+            let commits: i64 = if commits.is_empty() { 0 } else { commits.parse().ok()? };
+            Some(Auswertung::tafel(vec![
+                ("voll", Auswertung::wort(voll)),
+                ("sha", Auswertung::wort(kurz)),
+                ("zeit", Self::zahl(zeit)),
+                ("betreff", JsonWert::Text(Vorlage::anfang(betreff, 160))),
+                ("commits", Self::zahl(commits)),
+            ]))
+        };
+        lesen().unwrap_or(JsonWert::Tafel(Vec::new()))
+    }
+
+    fn ziffernende(zeichen: &[char], von: usize) -> usize {
+        von + zeichen.get(von..).unwrap_or_default().iter().take_while(|eins| eins.is_ascii_digit()).count()
+    }
+
+    fn dreiteilig(zeichen: &[char], von: usize) -> Option<usize> {
+        let mut stelle = von;
+        for teil in 0..3 {
+            let ende = Self::ziffernende(zeichen, stelle);
+            if ende == stelle {
+                return None;
+            }
+            stelle = ende;
+            if teil < 2 {
+                if zeichen.get(stelle) != Some(&'.') {
+                    return None;
+                }
+                stelle += 1;
+            }
+        }
+        Some(stelle)
+    }
+
+    fn versionswort(zeichen: &[char], von: usize) -> Option<usize> {
+        let ende = Self::dreiteilig(zeichen, von)?;
+        Some(ende + zeichen[ende..].iter().take_while(|eins| Self::wortzeichen(**eins) || matches!(**eins, '.' | '-')).count())
+    }
+
+    fn versionsanfang(zeichen: &[char], von: usize) -> Option<(usize, usize)> {
+        let ohne = von + usize::from(zeichen.get(von) == Some(&'['));
+        let kandidaten = if zeichen.get(ohne) == Some(&'v') { vec![ohne + 1, ohne] } else { vec![ohne] };
+        kandidaten.into_iter().find_map(|start| Self::versionswort(zeichen, start).map(|ende| (start, ende)))
+    }
+
+    fn versionszeile(betreff: &str) -> Option<(String, String)> {
+        let zeichen: Vec<char> = betreff.chars().collect();
+        for stelle in 1..zeichen.len() {
+            if !Projektliste::leer(zeichen[stelle]) {
+                continue;
+            }
+            let weiter = stelle + zeichen[stelle..].iter().take_while(|eins| Projektliste::leer(**eins)).count();
+            let kandidaten = if zeichen.get(weiter) == Some(&'v') { vec![weiter + 1, weiter] } else { vec![weiter] };
+            for start in kandidaten {
+                let Some(ende) = Self::versionswort(&zeichen, start).filter(|ende| zeichen.get(*ende) == Some(&':')) else { continue };
+                let rest = &zeichen[ende + 1..];
+                let leer = rest.iter().take_while(|eins| Projektliste::leer(**eins)).count();
+                let anfang = match (rest.len(), leer) {
+                    (0, _) => continue,
+                    (laenge, leer) if leer == laenge => laenge - 1,
+                    (_, leer) => leer,
+                };
+                return Some((zeichen[start..ende].iter().collect(), rest[anfang..].iter().collect()));
+            }
+        }
+        None
+    }
+
+    fn ohne_nummer(text: &str) -> String {
+        let zeichen: Vec<char> = text.chars().collect();
+        let Some(ende) = zeichen.len().checked_sub(1).filter(|ende| zeichen[*ende] == ')') else { return text.to_owned() };
+        let ziffern = zeichen[..ende].iter().rev().take_while(|eins| eins.is_ascii_digit()).count();
+        let Some(klammer) = ende.checked_sub(ziffern + 2).filter(|_| ziffern > 0) else { return text.to_owned() };
+        if zeichen[klammer] != '(' || zeichen[klammer + 1] != '#' {
+            return text.to_owned();
+        }
+        let leer = zeichen[..klammer].iter().rev().take_while(|eins| Projektliste::leer(**eins)).count();
+        zeichen[..klammer - leer].iter().collect()
+    }
+
+    fn abschnitt(zeile: &str) -> Option<Option<String>> {
+        let zeichen: Vec<char> = zeile.chars().collect();
+        if zeichen.len() < 3 || zeichen[..2] != ['#', '#'] || !Projektliste::leer(zeichen[2]) {
+            return None;
+        }
+        let weiter = 2 + zeichen[2..].iter().take_while(|eins| Projektliste::leer(**eins)).count();
+        Some(Self::versionsanfang(&zeichen, weiter).map(|(start, ende)| zeichen[start..ende].iter().collect()))
+    }
+
+    fn erste_version(zeile: &str) -> String {
+        let zeichen: Vec<char> = zeile.chars().collect();
+        (0..zeichen.len()).find_map(|stelle| Self::dreiteilig(&zeichen, stelle).map(|ende| zeichen[stelle..ende].iter().collect())).unwrap_or_default()
+    }
+
+    fn erstes_datum(zeile: &str) -> String {
+        let zeichen: Vec<char> = zeile.chars().collect();
+        let form = |fenster: &[char]| fenster.iter().enumerate().all(|(stelle, eins)| if matches!(stelle, 4 | 7) { *eins == '-' } else { eins.is_ascii_digit() });
+        zeichen.windows(10).find(|fenster| form(fenster)).map(|fenster| fenster.iter().collect()).unwrap_or_default()
+    }
+
+    fn eintrag(version: String, datum: String, punkte: Vec<String>) -> JsonWert {
+        Auswertung::tafel(vec![("version", JsonWert::Text(version)), ("datum", JsonWert::Text(datum)), ("punkte", Self::textliste(punkte))])
+    }
+
+    fn chronik<K: Ki, P: Prozess + Clone>(ki: &KiHilfe<K, P>, ordner: &Path) -> JsonWert {
+        let git = ki.git(ordner);
+        let datei = ordner.join("CHANGELOG.md");
+        let im_repo = git.aufruf(&["ls-files", "CHANGELOG.md"], None).is_ok_and(|ausgabe| !ausgabe.is_empty());
+        let mut eintraege: Vec<(String, String, Vec<String>)> = Vec::new();
+        if im_repo && datei.is_file() {
+            let text = String::from_utf8_lossy(&fs::read(&datei).unwrap_or_default()).replace("\r\n", "\n").replace('\r', "\n");
+            for zeile in Tagebuch::zeilen(&text) {
+                let glatt = Self::glatt(zeile);
+                if let Some(version) = Self::abschnitt(glatt) {
+                    eintraege.push((version.unwrap_or_else(|| Self::erste_version(zeile)), Self::erstes_datum(zeile), Vec::new()));
+                } else if let Some(letzter) = eintraege.last_mut().filter(|letzter| letzter.2.len() < 6 && (glatt.starts_with("- ") || glatt.starts_with("* "))) {
+                    letzter.2.push(Vorlage::anfang(Self::glatt(&glatt[2..]), 220));
+                }
+                if eintraege.len() > 12 {
+                    eintraege.pop();
+                    break;
+                }
+            }
+        } else {
+            let log = git.aufruf(&["log", "-200", "--format=%cs%x1f%s"], None).unwrap_or_default();
+            for zeile in Tagebuch::zeilen(&log) {
+                let (datum, betreff) = zeile.split_once('\x1f').unwrap_or((zeile, ""));
+                if let Some((version, rest)) = Self::versionszeile(Self::glatt(betreff)).filter(|_| eintraege.len() < 12) {
+                    eintraege.push((version, datum.to_owned(), vec![Vorlage::anfang(&Self::ohne_nummer(&rest), 220)]));
+                }
+            }
+        }
+        let eintraege = eintraege.into_iter().map(|(version, datum, punkte)| Self::eintrag(version, datum, punkte)).collect();
+        Auswertung::tafel(vec![("im_repo", JsonWert::Wahrheit(im_repo)), ("eintraege", JsonWert::Liste(eintraege))])
+    }
+
+    fn fakten<K: Ki, P: Prozess + Clone>(ki: &KiHilfe<K, P>, projekt: &Projekt) -> JsonWert {
+        Auswertung::tafel(vec![
+            ("pakete", Self::pakete(&projekt.ordner)),
+            ("code", Self::code(&projekt.ordner)),
+            ("git", Self::geschichte(ki, &projekt.ordner)),
+            ("chronik", Self::chronik(ki, &projekt.ordner)),
+        ])
+    }
+
+    fn stand(fakten: &JsonWert, regeln: &str) -> String {
+        let sha = Strom::wort(fakten.feld("git").and_then(|git| git.feld("sha")));
+        Secret::hex(&Sha256::digest(format!("{sha}\n{regeln}").as_bytes()))[..16].to_owned()
+    }
+
+    fn saeubern(antwort: &str) -> Option<JsonWert> {
+        let bild = Self::json_block(antwort, "moment")?;
+        if Self::glatt(&Strom::wort(bild.feld("kurz"))).is_empty() {
+            return None;
+        }
+        let teile: Vec<JsonWert> = match bild.feld("teile") {
+            Some(JsonWert::Liste(teile)) => teile
+                .iter()
+                .filter(|teil| matches!(teil, JsonWert::Tafel(_)))
+                .take(6)
+                .map(|teil| {
+                    Auswertung::tafel(vec![
+                        ("name", JsonWert::Text(Vorlage::anfang(&Strom::wort(teil.feld("name")), 60))),
+                        ("was", JsonWert::Text(Vorlage::anfang(&Strom::wort(teil.feld("was")), 200))),
+                    ])
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Some(Auswertung::tafel(vec![
+            ("kurz", JsonWert::Text(Vorlage::anfang(&Strom::wort(bild.feld("kurz")), 300))),
+            ("kann", Self::liste(bild.feld("kann"), 6)),
+            ("teile", JsonWert::Liste(teile)),
+            ("stand", JsonWert::Text(Vorlage::anfang(&Strom::wort(bild.feld("stand")), 400))),
+            ("offen", Self::liste(bild.feld("offen"), 4)),
+        ]))
+    }
+
+    fn unterschied<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, projekt: &Projekt, basis: &str, regeln: &str) -> Result<(Vec<String>, String, String), Fehlschlag> {
+        let git = ki.git(&projekt.ordner);
+        let bereich = format!("{basis}..HEAD");
+        let dateien = git.aufruf(&["diff", "--name-only", &bereich], None)?;
+        let wichtig: Vec<String> = Tagebuch::zeilen(&dateien)
+            .into_iter()
+            .filter(|pfad| !Self::glatt(pfad).is_empty())
+            .filter(|pfad| !Self::NEBENSACHEN.contains(&pfad.rsplit('/').next().unwrap_or(pfad)))
+            .map(str::to_owned)
+            .collect();
+        let mut diff = if wichtig.is_empty() {
+            String::new()
+        } else {
+            let mut argumente = vec!["diff", "--no-color", "--unified=2", bereich.as_str(), "--"];
+            argumente.extend(wichtig.iter().map(String::as_str));
+            git.aufruf(&argumente, None)?
+        };
+        if diff.chars().count() > Self::DIFF {
+            diff = format!("{}\n… gekürzt, öffne bei Bedarf die Datei selbst", Vorlage::anfang(&diff, Self::DIFF));
+        }
+        let vorher = fs::read(self.regelkopie(&projekt.kennung)).map(|roh| String::from_utf8_lossy(&roh).into_owned()).unwrap_or_default();
+        let regeldiff = Vorlage::anfang(&Zeilenvergleich::unterschied(&vorher, regeln, "vorher", "jetzt", 1), Self::REGELDIFF);
+        Ok((wichtig, diff, regeldiff))
+    }
+
+    fn aufnehmen<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, tagebuch: &Tagebuch, projekt: &Projekt, voll: bool, lage: &mut Kassenlage) -> Result<(), String> {
+        let beginn = Instant::now();
+        let ergebnis = self.aufnahme(ki, tagebuch, projekt, voll, lage);
+        let (kurz, kosten) = match &ergebnis {
+            Ok((kurz, kosten)) => (kurz.clone(), *kosten),
+            Err(grund) => (format!("nicht gespeichert: {grund}"), 0.0),
+        };
+        Auswertung::protokollieren::<Self>("aufnehmen", &projekt.kennung, beginn, kosten, &kurz);
+        ergebnis.map(|_| ()).map_err(|grund| format!("Momentaufnahme von {} nicht gespeichert: {grund}", projekt.kennung))
+    }
+
+    fn aufnahme<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, tagebuch: &Tagebuch, projekt: &Projekt, voll: bool, lage: &mut Kassenlage) -> io::Result<(String, f64)> {
+        let kennung = projekt.kennung.as_str();
+        let jetzt = (ki.jetzt)();
+        let alt = Self::lesen(&self.ordner, kennung);
+        let regeln = projekt.regeln_lesen();
+        let fakten = Self::fakten(ki, projekt);
+        let stand = Self::stand(&fakten, &regeln);
+        let sha = Strom::wort(fakten.feld("git").and_then(|git| git.feld("voll")));
+        let hat_bild = KiAntwort::wahr(alt.feld("bild"));
+        let mut ruhe = match &alt {
+            JsonWert::Tafel(paare) => JsonWert::Tafel(paare.iter().filter(|(name, _)| !matches!(name.as_str(), "phase" | "beginn" | "gesamt")).cloned().collect()),
+            _ => JsonWert::Tafel(Vec::new()),
+        };
+        ruhe.setzen("status", if hat_bild { Auswertung::wort("fertig") } else { alt.feld("status").cloned().unwrap_or_else(|| Auswertung::wort("leer")) });
+        if !voll && hat_bild && matches!(alt.feld("stand"), Some(JsonWert::Text(gemerkt)) if *gemerkt == stand) {
+            self.merken(kennung, &Self::mit(&ruhe, vec![("fakten", fakten), ("zeit", JsonWert::Komma(jetzt))]))?;
+            return Ok(("unverändert".to_owned(), 0.0));
+        }
+        let (mut modus, mut wichtig, mut diff, mut regeldiff) = ("voll", Vec::new(), String::new(), String::new());
+        let basis = alt.feld("basis").filter(|basis| KiAntwort::wahr(Some(basis)));
+        if let (false, true, Some(basis)) = (voll, hat_bild, basis)
+            && let Ok((dateien, aenderung, regelaenderung)) = self.unterschied(ki, projekt, &Strom::wort(Some(basis)), &regeln)
+        {
+            modus = if dateien.is_empty() { "regeln" } else { "nachtrag" };
+            (wichtig, diff, regeldiff) = (dateien, aenderung, regelaenderung);
+        }
+        if modus == "regeln" && regeldiff.is_empty() {
+            self.merken(kennung, &Self::mit(&ruhe, vec![("fakten", fakten), ("stand", Auswertung::wort(&stand)), ("basis", Auswertung::wort(&sha)), ("zeit", JsonWert::Komma(jetzt))]))?;
+            fs::write(self.regelkopie(kennung), &regeln)?;
+            return Ok(("Regeln unverändert".to_owned(), 0.0));
+        }
+        let schluessel = ki.schluessel(Some(kennung));
+        let sperre = match &schluessel {
+            Some(_) => lage.sperre(false),
+            None => Some("auf dem Tower fehlt der API-Schlüssel".to_owned()),
+        };
+        if let Some(sperre) = sperre {
+            self.merken(kennung, &Self::mit(&ruhe, vec![("status", Auswertung::wort("wartet")), ("grund", JsonWert::Text(sperre.clone())), ("fakten", fakten), ("zeit", JsonWert::Komma(jetzt))]))?;
+            return Ok((format!("wartet: {sperre}"), 0.0));
+        }
+        let schluessel = schluessel.unwrap_or_default();
+        let gesamt = if modus == "voll" { Self::ganz(fakten.feld("code").and_then(|code| code.feld("dateien")), 1).min(Self::LESEZIEL) } else { wichtig.len() as i64 };
+        let beginn = alt.feld("beginn").filter(|beginn| KiAntwort::wahr(Some(beginn))).cloned().unwrap_or(JsonWert::Komma(jetzt));
+        let laeuft = vec![
+            ("status", Auswertung::wort("läuft")),
+            ("phase", Auswertung::wort("lesen")),
+            ("modus", Auswertung::wort(modus)),
+            ("beginn", beginn),
+            ("gesamt", Self::zahl(gesamt.max(1))),
+            ("fakten", fakten.clone()),
+            ("grund", JsonWert::Nichts),
+        ];
+        self.merken(kennung, &Self::mit(&ruhe, laeuft))?;
+        let verlauf = self.verlaufdatei(kennung);
+        let _ = fs::remove_file(&verlauf);
+        let lesen = KiHilfe::<Claude>::LESEN;
+        let (auftrag, werkzeuge, verboten) = if modus == "voll" {
+            (format!("{}{}", Self::VOLL, Self::FORMAT), lesen, Self::VERBOTEN.to_owned())
+        } else {
+            let bild = JsonSchreiber::DATEI.text(alt.feld("bild").unwrap_or(&JsonWert::Nichts));
+            let vorlage = format!("{}{}", Self::NACHTRAG, Self::FORMAT);
+            let dateien = Vorlage::fuellen(
+                &vorlage,
+                &[
+                    ("bild", &bild),
+                    ("anzahl", &wichtig.len().to_string()),
+                    ("dateien", &Self::oder(wichtig.iter().take(200).cloned().collect::<Vec<_>>().join("\n"), "keine")),
+                    ("diff", &Self::oder(diff, "keine")),
+                    ("regeln", &Self::oder(regeldiff, "keine")),
+                ],
+            );
+            let verboten = if wichtig.is_empty() { format!("{},Read,Glob,Grep,TodoWrite", Self::VERBOTEN) } else { Self::VERBOTEN.to_owned() };
+            (dateien, if wichtig.is_empty() { "" } else { lesen }, verboten)
+        };
+        let frage = KiFrage::neu(Self::MODELL, Self::runden(modus), auftrag, &projekt.ordner).map(|frage| frage.mit_werkzeugen(werkzeuge, &verboten).mit_verlauf(&verlauf));
+        let antwort = ki.stellen(frage, &schluessel, lage, false);
+        let Some(bild) = Self::saeubern(&antwort.text) else {
+            let gescheitert = vec![("status", Auswertung::wort("gescheitert")), ("grund", Auswertung::wort("Sonnet hat keine Aufnahme geliefert.")), ("fakten", fakten)];
+            self.merken(kennung, &Self::mit(&ruhe, gescheitert))?;
+            if let Err(grund) = tagebuch.schreiben("moment", "Momentaufnahme ist nicht gelungen", kennung) {
+                Self::log("tagebuch", &[("projekt", kennung), ("ergebnis", &format!("Tagebuch nicht geschrieben: {grund}"))]);
+            }
+            return Ok(("keine Aufnahme geliefert".to_owned(), antwort.kosten));
+        };
+        fs::write(self.regelkopie(kennung), &regeln)?;
+        let bisher = [alt.feld("gesamtkosten"), alt.feld("kosten")].into_iter().flatten().find(|wert| KiAntwort::wahr(Some(wert))).and_then(Projektliste::zahl).unwrap_or(0.0);
+        let fertig = vec![
+            ("status", Auswertung::wort("fertig")),
+            ("bild", bild),
+            ("bild_zeit", JsonWert::Komma(jetzt)),
+            ("zeit", JsonWert::Komma(jetzt)),
+            ("fakten", fakten),
+            ("stand", Auswertung::wort(&stand)),
+            ("basis", Auswertung::wort(&sha)),
+            ("modus", Auswertung::wort(modus)),
+            ("kosten", JsonWert::Komma(Projektliste::runden_auf(antwort.kosten, 2))),
+            ("gesamtkosten", JsonWert::Komma(Projektliste::runden_auf(bisher + antwort.kosten, 2))),
+            ("dateien", Self::zahl(wichtig.len() as i64)),
+            ("grund", JsonWert::Nichts),
+        ];
+        self.merken(kennung, &Self::mit(&ruhe, fertig))?;
+        let was = match modus {
+            "voll" => "alles gelesen".to_owned(),
+            "nachtrag" => format!("{} geänderte Dateien nachgelesen", wichtig.len()),
+            _ => "neue Regeln eingearbeitet".to_owned(),
+        };
+        let text = format!("Momentaufnahme: {was} ({:.2} $)", antwort.kosten);
+        if let Err(grund) = tagebuch.schreiben("moment", &text, kennung) {
+            Self::log("tagebuch", &[("projekt", kennung), ("ergebnis", &format!("Tagebuch nicht geschrieben: {grund}"))]);
+        }
+        Ok((was, antwort.kosten))
+    }
+
+    fn entfernen_pfad(schritt: &str) -> String {
+        let zeichen: Vec<char> = schritt.chars().collect();
+        let (mut aus, mut stelle) = (String::new(), 0);
+        while stelle < zeichen.len() {
+            match Self::pfadende(&zeichen, stelle) {
+                Some(ende) => stelle = ende,
+                None => {
+                    aus.push(zeichen[stelle]);
+                    stelle += 1;
+                }
+            }
+        }
+        aus
+    }
+
+    fn pfadende(zeichen: &[char], von: usize) -> Option<usize> {
+        if zeichen[von] != '/' {
+            return None;
+        }
+        let mut mitte = von + 1;
+        loop {
+            if zeichen.get(mitte) == Some(&'/') {
+                let rest: String = zeichen[mitte + 1..].iter().take(9).collect();
+                let name = ["projekte/", "ki/"].into_iter().find(|name| rest.starts_with(name));
+                if let Some(name) = name {
+                    let anfang = mitte + 1 + name.len();
+                    let laenge = zeichen[anfang..].iter().take_while(|eins| **eins != '/' && !Projektliste::leer(**eins)).count();
+                    if laenge > 0 && zeichen.get(anfang + laenge) == Some(&'/') {
+                        return Some(anfang + laenge + 1);
+                    }
+                }
+            }
+            if mitte >= zeichen.len() || Projektliste::leer(zeichen[mitte]) {
+                return None;
+            }
+            mitte += 1;
+        }
+    }
+
+    fn fortschritt(&self, kennung: &str, daten: &JsonWert, jetzt: f64) -> Option<JsonWert> {
+        if !matches!(daten.feld("status"), Some(JsonWert::Text(status)) if status == "läuft") {
+            return None;
+        }
+        let mut phase = daten.feld("phase").cloned().unwrap_or_else(|| Auswertung::wort("lesen"));
+        let (mut gelesen, mut schritt): (Vec<String>, String) = (Vec::new(), String::new());
+        let text = fs::read(self.verlaufdatei(kennung)).map(|roh| String::from_utf8_lossy(&roh).into_owned()).unwrap_or_default();
+        let zeilen = Tagebuch::zeilen(&text);
+        for zeile in &zeilen[zeilen.len().saturating_sub(Self::VERLAUFZEILEN)..] {
+            let Ok(eintrag @ JsonWert::Tafel(_)) = JsonLeser::lesen(zeile.as_bytes()) else { continue };
+            match eintrag.feld("art") {
+                Some(JsonWert::Text(art)) if art == "tut" => {
+                    schritt = Self::entfernen_pfad(&Strom::wort(eintrag.feld("text")));
+                    if let Some(datei) = schritt.strip_prefix("liest ").filter(|datei| !gelesen.iter().any(|bekannt| bekannt == datei)) {
+                        gelesen.push(datei.to_owned());
+                    }
+                }
+                Some(JsonWert::Text(art)) if art == "ende" => phase = Auswertung::wort("schreiben"),
+                _ => {}
+            }
+        }
+        let gesamt = Self::ganz(daten.feld("gesamt").filter(|gesamt| KiAntwort::wahr(Some(gesamt))), 1).max(1);
+        let prozent = match &phase {
+            JsonWert::Text(phase) if phase == "holen" => 3,
+            JsonWert::Text(phase) if phase == "zählen" => 8,
+            JsonWert::Text(phase) if phase == "schreiben" => 97,
+            _ => 10 + ((82.0 * gelesen.len() as f64 / gesamt as f64).round_ties_even() as i64).min(82),
+        };
+        let beginn = daten.feld("beginn").filter(|beginn| KiAntwort::wahr(Some(beginn))).and_then(Projektliste::zahl).unwrap_or(jetzt);
+        Some(Auswertung::tafel(vec![
+            ("phase", phase),
+            ("prozent", Self::zahl(prozent)),
+            ("gelesen", Self::zahl(gelesen.len() as i64)),
+            ("gesamt", Self::zahl(gesamt)),
+            ("schritt", JsonWert::Text(Vorlage::anfang(&schritt, 140))),
+            ("sekunden", Self::zahl((jetzt - beginn).round_ties_even() as i64)),
+        ]))
     }
 
     fn punkte(wert: Option<&JsonWert>, zeile: impl Fn(&JsonWert) -> String) -> String {
@@ -5336,6 +6182,193 @@ struct Roadmap {
 
 #[cfg_attr(not(test), expect(dead_code))]
 impl Roadmap {
+    const MODELL: &'static str = "roadmap";
+    const AUFTRAG: &'static str = concat!(
+        "Du führst die Roadmap eines Softwareprojekts für einen Menschen ohne Programmierkenntnisse. Du hast keine ",
+        "Werkzeuge, alles Nötige steht hier.\n\nMomentaufnahme:\n{bild}\n\nZahlen: {zahlen}\n\nVersionen:\n{chronik}",
+        "\n\nAufträge bisher:\n{auftraege}\n\nRegeln (CLAUDE.md, gekürzt):\n{regeln}\n\nBisherige Roadmap:\n{alt}\n\n",
+        "Behalte, was noch stimmt, und passe an, was sich geändert hat. Antworte auf Deutsch in einfachen, kurzen ",
+        "Sätzen, am Ende genau mit diesem Block:\n",
+        "<roadmap>{{\"einschaetzung\": \"zwei bis drei Sätze: wo das Projekt steht und wie gut es ist\", \"reife\": ",
+        "Zahl von 0 bis 100, \"staerken\": [\"bis 4 Punkte\"], \"schwaechen\": [\"bis 4 Punkte\"], \"gabelungen\": ",
+        "[{{\"titel\": \"Richtung in 2 bis 5 Wörtern\", \"weg\": \"ein Satz: wohin es geht\", \"dafuer\": \"ein ",
+        "Satz\", \"dagegen\": \"ein Satz\", \"auftrag\": \"erster konkreter Auftrag in ein bis zwei Sätzen\"}}], ",
+        "\"naechste\": [\"bis 5 nächste Schritte in sinnvoller Reihenfolge\"]}}</roadmap>\nZwei bis drei Gabelungen, ",
+        "echte Alternativen, die zu den Regeln passen. Prüfläufe und Veröffentlichung macht der Tower. Nichts ",
+        "erfinden."
+    );
+    const WEGE: &'static [&'static str] = &["titel", "weg", "dafuer", "dagegen", "auftrag"];
+
+    fn merken(&self, kennung: &str, daten: &JsonWert) -> io::Result<()> {
+        fs::create_dir_all(&self.ordner)?;
+        Momentaufnahme::ablegen(&self.ordner.join(format!("{kennung}.json")), &JsonSchreiber::ZEILE.text(daten))?;
+        Momentaufnahme::ablegen(&self.ordner.join(format!("{kennung}.md")), &Self::markdown(daten))
+    }
+
+    fn markdown(daten: &JsonWert) -> String {
+        let Some(plan) = daten.feld("plan").filter(|plan| KiAntwort::wahr(Some(plan))) else { return "# Roadmap\n\nNoch keine Einschätzung.\n".to_owned() };
+        let eintraege = |name: &str| match plan.feld(name) {
+            Some(JsonWert::Liste(punkte)) => punkte.iter().map(|punkt| Strom::wort(Some(punkt))).collect(),
+            _ => Vec::new(),
+        };
+        let wege: Vec<String> = match plan.feld("gabelungen") {
+            Some(JsonWert::Liste(wege)) => wege
+                .iter()
+                .map(|weg| {
+                    let feld = |name: &str| Strom::wort(weg.feld(name));
+                    format!("### {}\n\n{}\n\n- Dafür: {}\n- Dagegen: {}\n- Erster Auftrag: {}\n", feld("titel"), feld("weg"), feld("dafuer"), feld("dagegen"), feld("auftrag"))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let teile = [
+            format!("# Roadmap\n\n## Einschätzung\n\n{}\n\nReife: {} von 100\n", Strom::wort(plan.feld("einschaetzung")), Strom::wort(plan.feld("reife"))),
+            format!("## Stärken\n\n{}", eintraege("staerken").iter().map(|punkt| format!("- {punkt}\n")).collect::<String>()),
+            format!("## Schwächen\n\n{}", eintraege("schwaechen").iter().map(|punkt| format!("- {punkt}\n")).collect::<String>()),
+            format!("## Gabelungen\n\n{}", wege.join("\n")),
+            format!("## Nächste Schritte\n\n{}", eintraege("naechste").iter().enumerate().map(|(nummer, punkt)| format!("{}. {punkt}\n", nummer + 1)).collect::<String>()),
+        ];
+        teile.join("\n")
+    }
+
+    fn ganzzahl(wert: Option<&JsonWert>) -> i64 {
+        let ziffern = |text: &str| {
+            let (vorzeichen, rest) = match text.strip_prefix('-') {
+                Some(rest) => (-1, rest),
+                None => (1, text.strip_prefix('+').unwrap_or(text)),
+            };
+            let sauber = !rest.is_empty() && !rest.starts_with('_') && !rest.ends_with('_') && !rest.contains("__") && rest.chars().all(|zeichen| zeichen.is_ascii_digit() || zeichen == '_');
+            sauber.then(|| rest.replace('_', "").parse::<i64>().map_or(vorzeichen * i64::MAX, |zahl| vorzeichen * zahl))
+        };
+        match wert {
+            Some(JsonWert::Ganz(text)) => ziffern(text),
+            Some(JsonWert::Text(text)) => ziffern(Momentaufnahme::glatt(text)),
+            Some(JsonWert::Komma(zahl)) if zahl.is_finite() => Some(zahl.trunc() as i64),
+            Some(JsonWert::Wahrheit(wahr)) => Some(i64::from(*wahr)),
+            _ => None,
+        }
+        .unwrap_or(0)
+    }
+
+    fn saeubern(antwort: &str) -> Option<JsonWert> {
+        let plan = Momentaufnahme::json_block(antwort, "roadmap")?;
+        if Momentaufnahme::glatt(&Strom::wort(plan.feld("einschaetzung"))).is_empty() {
+            return None;
+        }
+        let reife = Self::ganzzahl(plan.feld("reife")).clamp(0, 100);
+        let gabelungen: Vec<JsonWert> = match plan.feld("gabelungen") {
+            Some(JsonWert::Liste(wege)) => wege
+                .iter()
+                .filter(|weg| matches!(weg, JsonWert::Tafel(_)) && weg.feld("titel").is_some_and(|titel| KiAntwort::wahr(Some(titel))))
+                .take(3)
+                .map(|weg| JsonWert::Tafel(Self::WEGE.iter().map(|name| ((*name).to_owned(), JsonWert::Text(Vorlage::anfang(&Strom::wort(weg.feld(name)), 300)))).collect()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        Some(Auswertung::tafel(vec![
+            ("einschaetzung", JsonWert::Text(Vorlage::anfang(&Strom::wort(plan.feld("einschaetzung")), 600))),
+            ("reife", Momentaufnahme::zahl(reife)),
+            ("staerken", Momentaufnahme::liste(plan.feld("staerken"), 4)),
+            ("schwaechen", Momentaufnahme::liste(plan.feld("schwaechen"), 4)),
+            ("gabelungen", JsonWert::Liste(gabelungen)),
+            ("naechste", Momentaufnahme::liste(plan.feld("naechste"), 5)),
+        ]))
+    }
+
+    fn pflegen<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, tagebuch: &Tagebuch, zustand: &Zustand, projekt: &Projekt, erzwingen: bool, lage: &mut Kassenlage) -> Result<(), String> {
+        let beginn = Instant::now();
+        let ergebnis = self.pflege(ki, tagebuch, zustand, projekt, erzwingen, lage);
+        let (kurz, kosten) = match &ergebnis {
+            Ok((kurz, kosten)) => (kurz.clone(), *kosten),
+            Err(grund) => (format!("nicht gespeichert: {grund}"), 0.0),
+        };
+        Auswertung::protokollieren::<Self>("pflegen", &projekt.kennung, beginn, kosten, &kurz);
+        ergebnis.map(|_| ()).map_err(|grund| format!("Roadmap von {} nicht gespeichert: {grund}", projekt.kennung))
+    }
+
+    fn pflege<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, tagebuch: &Tagebuch, zustand: &Zustand, projekt: &Projekt, erzwingen: bool, lage: &mut Kassenlage) -> io::Result<(String, f64)> {
+        let kennung = projekt.kennung.as_str();
+        let moment = Momentaufnahme::lesen(&ki.orte.moment, kennung);
+        let Some(bild) = moment.feld("bild").filter(|bild| KiAntwort::wahr(Some(bild))) else { return Ok(("keine Momentaufnahme".to_owned(), 0.0)) };
+        let projekt_zustand = JsonWert::Tafel(zustand.projekt(kennung));
+        let erledigt: Vec<&JsonWert> = match projekt_zustand.feld("erledigt") {
+            Some(JsonWert::Liste(auftraege)) => {
+                auftraege.iter().filter(|auftrag| matches!(auftrag, JsonWert::Tafel(_)) && !matches!(auftrag.feld("status"), Some(JsonWert::Text(status)) if status == "verworfen")).collect()
+            }
+            _ => Vec::new(),
+        };
+        let kennungen: Vec<String> = erledigt.iter().map(|auftrag| Auswertung::python_text(auftrag.feld("id"))).collect();
+        let quelle = format!("{}|{}", Auswertung::python_text(moment.feld("stand")), kennungen.join(","));
+        let basis = Secret::hex(&Sha256::digest(quelle.as_bytes()))[..16].to_owned();
+        let alt = Momentaufnahme::lesen(&self.ordner, kennung);
+        if !erzwingen && matches!(alt.feld("basis"), Some(JsonWert::Text(gemerkt)) if *gemerkt == basis) && KiAntwort::wahr(alt.feld("plan")) {
+            return Ok(("unverändert".to_owned(), 0.0));
+        }
+        let schluessel = ki.schluessel(Some(kennung));
+        let sperre = match &schluessel {
+            Some(_) => lage.sperre(false),
+            None => Some("auf dem Tower fehlt der API-Schlüssel".to_owned()),
+        };
+        let ruhe = match &alt {
+            JsonWert::Tafel(paare) => JsonWert::Tafel(paare.iter().filter(|(name, _)| !matches!(name.as_str(), "status" | "grund")).cloned().collect()),
+            _ => JsonWert::Tafel(Vec::new()),
+        };
+        if let Some(sperre) = sperre {
+            self.merken(kennung, &Momentaufnahme::mit(&ruhe, vec![("status", Auswertung::wort("wartet")), ("grund", JsonWert::Text(sperre.clone()))]))?;
+            return Ok((format!("wartet: {sperre}"), 0.0));
+        }
+        let schluessel = schluessel.unwrap_or_default();
+        self.merken(kennung, &Momentaufnahme::mit(&ruhe, vec![("status", Auswertung::wort("läuft")), ("beginn", JsonWert::Komma((ki.jetzt)()))]))?;
+        let fakten = moment.feld("fakten").cloned().unwrap_or(JsonWert::Tafel(Vec::new()));
+        let versionen: Vec<String> = match fakten.feld("chronik").and_then(|chronik| chronik.feld("eintraege")) {
+            Some(JsonWert::Liste(eintraege)) => eintraege
+                .iter()
+                .take(8)
+                .map(|eintrag| {
+                    let punkte = match eintrag.feld("punkte") {
+                        Some(JsonWert::Liste(punkte)) => punkte.iter().map(|punkt| Strom::wort(Some(punkt))).collect::<Vec<_>>().join("; "),
+                        _ => String::new(),
+                    };
+                    format!("- {} ({}): {punkte}", Strom::wort(eintrag.feld("version")), Strom::wort(eintrag.feld("datum")))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let auftraege: Vec<String> =
+            erledigt.iter().take(8).map(|auftrag| format!("- {} ({})", Vorlage::anfang(&Strom::wort(auftrag.feld("text")), 300), Strom::wort(auftrag.feld("status")))).collect();
+        let regeln = Vorlage::anfang(&projekt.regeln_lesen(), 15_000);
+        let bisher = alt.feld("plan").filter(|plan| KiAntwort::wahr(Some(plan)));
+        let auftrag = Vorlage::fuellen(
+            Self::AUFTRAG,
+            &[
+                ("bild", &JsonSchreiber::ZEILE.text(bild)),
+                ("zahlen", &JsonSchreiber::ZEILE.text(fakten.feld("code").unwrap_or(&JsonWert::Tafel(Vec::new())))),
+                ("chronik", &Momentaufnahme::oder(versionen.join("\n"), "keine")),
+                ("auftraege", &Momentaufnahme::oder(auftraege.join("\n"), "keine")),
+                ("regeln", &Momentaufnahme::oder(regeln, "keine")),
+                ("alt", &bisher.map_or_else(|| "noch keine".to_owned(), |plan| JsonSchreiber::ZEILE.text(plan))),
+            ],
+        );
+        let frage = KiFrage::neu(Self::MODELL, "1", auftrag, &ki.orte.heim).map(|frage| frage.mit_werkzeugen("", Chronist::OHNE_WERKZEUGE));
+        let antwort = ki.stellen(frage, &schluessel, lage, false);
+        let Some(plan) = Self::saeubern(&antwort.text) else {
+            self.merken(kennung, &Momentaufnahme::mit(&ruhe, vec![("status", Auswertung::wort("gescheitert")), ("grund", Auswertung::wort("Die KI hat keine Roadmap geliefert."))]))?;
+            return Ok(("keine Roadmap geliefert".to_owned(), antwort.kosten));
+        };
+        let fertig = vec![
+            ("status", Auswertung::wort("fertig")),
+            ("plan", plan),
+            ("basis", Auswertung::wort(&basis)),
+            ("zeit", JsonWert::Komma((ki.jetzt)())),
+            ("kosten", JsonWert::Komma(Projektliste::runden_auf(antwort.kosten, 3))),
+        ];
+        self.merken(kennung, &Momentaufnahme::mit(&ruhe, fertig))?;
+        if let Err(grund) = tagebuch.schreiben("roadmap", &format!("Roadmap neu eingeschätzt ({:.2} $)", antwort.kosten), kennung) {
+            Self::log("tagebuch", &[("projekt", kennung), ("ergebnis", &format!("Tagebuch nicht geschrieben: {grund}"))]);
+        }
+        Ok(("neu eingeschätzt".to_owned(), antwort.kosten))
+    }
+
     fn kurz(&self, kennung: &str) -> String {
         let daten = Momentaufnahme::lesen(&self.ordner, kennung);
         let Some(plan) = daten.feld("plan").filter(|plan| KiAntwort::wahr(Some(plan))) else { return String::new() };
@@ -5363,7 +6396,16 @@ impl Chronist {
         "beginnt mit \"- \". Jede Zeile ist ein kurzer, klarer Satz auf Deutsch für Nutzer des Projekts: was neu ",
         "ist, was repariert wurde, was sich ändert. Nichts über den Tower, die KI oder Tests der Prüfstrecke."
     );
+    const ANFANG: &'static str = concat!(
+        "Schreibe den CHANGELOG.md eines Softwareprojekts aus seiner Git-Geschichte. Commits, neueste zuerst, je ",
+        "Zeile Datum und Betreff:\n{log}\n\nJede Version erkennst du an \"Name x.y.z:\" im Betreff. Schreibe je ",
+        "Version einen Abschnitt \"## x.y.z (JJJJ-MM-TT)\" mit 1 bis 4 Zeilen, die mit \"- \" beginnen, neueste ",
+        "Version oben. Commits ohne Version gehören zur nächsthöheren Version darüber; gibt es keine, kommen sie ",
+        "unter \"## Unveröffentlicht\" ganz oben. Erste Zeile genau \"# Changelog\". Kurze, klare Sätze auf ",
+        "Deutsch für Nutzer des Projekts. Antworte nur mit dem Markdown."
+    );
     const OHNE_WERKZEUGE: &'static str = "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Read,Glob,Grep,TodoWrite";
+    const LOG: usize = 30_000;
     const DATEIEN: usize = 60;
     const BERICHT: usize = 4000;
     const PUNKTE: usize = 4;
@@ -5382,6 +6424,27 @@ impl Chronist {
 
     fn punkte(antwort: &str) -> Vec<String> {
         antwort.lines().map(str::trim).filter(|zeile| zeile.starts_with("- ")).map(|zeile| Vorlage::anfang(zeile[2..].trim(), Self::PUNKT)).take(Self::PUNKTE).collect()
+    }
+
+    fn fragen<K: Ki, P: Prozess + Clone>(ki: &KiHilfe<K, P>, projekt: &Projekt, auftrag: String, lage: &mut Kassenlage) -> String {
+        let Some(schluessel) = ki.schluessel(Some(&projekt.kennung)) else { return String::new() };
+        if lage.sperre(false).is_some() {
+            return String::new();
+        }
+        let frage = KiHilfe::<Claude>::frage("chronik", KiHilfe::<Claude>::RUNDEN_CHRONIK, auftrag, &ki.orte.heim).map(|frage| frage.mit_werkzeugen("", Self::OHNE_WERKZEUGE));
+        ki.stellen(frage, &schluessel, lage, false).text
+    }
+
+    fn eintrag<K: Ki, P: Prozess + Clone>(ki: &KiHilfe<K, P>, projekt: &Projekt, titel: &str, unterschied: &str, bericht: &str, lage: &mut Kassenlage) -> Vec<String> {
+        Self::punkte(&Self::fragen(ki, projekt, Self::auftrag(titel, unterschied, bericht), lage))
+    }
+
+    fn anfang<K: Ki, P: Prozess + Clone>(ki: &KiHilfe<K, P>, projekt: &Projekt, lage: &mut Kassenlage) -> Result<String, String> {
+        let log = ki.git(&projekt.ordner).aufruf(&["log", "-300", "--format=%cs %s"], None).map_err(|grund| grund.to_string())?;
+        let auftrag = Vorlage::fuellen(Self::ANFANG, &[("log", &Vorlage::anfang(&log, Self::LOG))]);
+        let antwort = Self::fragen(ki, projekt, auftrag, lage);
+        let antwort = antwort.trim_matches(Projektliste::leer);
+        Ok(if antwort.starts_with("# Changelog") { format!("{antwort}\n") } else { String::new() })
     }
 }
 
@@ -6055,12 +7118,7 @@ impl<K: Ki, P: Prozess + Clone> KiHilfe<K, P> {
     }
 
     fn chronik(&self, projekt: &Projekt, titel: &str, unterschied: &str, bericht: &str, lage: &mut Kassenlage) -> Vec<String> {
-        let Some(schluessel) = self.schluessel(Some(&projekt.kennung)) else { return Vec::new() };
-        if lage.sperre(false).is_some() {
-            return Vec::new();
-        }
-        let frage = Self::frage("chronik", Self::RUNDEN_CHRONIK, Chronist::auftrag(titel, unterschied, bericht), &self.orte.heim).map(|frage| frage.mit_werkzeugen("", Chronist::OHNE_WERKZEUGE));
-        Chronist::punkte(&self.stellen(frage, &schluessel, lage, false).text)
+        Chronist::eintrag(self, projekt, titel, unterschied, bericht, lage)
     }
 
     fn abschliessen(&self, projekt: &Projekt, arbeit: Kiarbeit, bericht: &str, antwort: &str, titel: &str, lage: &mut Kassenlage) -> Result<Abschluss, String> {
@@ -16224,6 +17282,457 @@ mod tests {
             let mut aus = Vec::new();
             assert_eq!(Werft::ausfuehren(&["briefe".into(), leer.to_string_lossy().into_owned()], &mut aus).expect("Befehl"), Ok(0));
             assert_eq!(String::from_utf8(aus).expect("UTF-8"), format!("Keine Briefe in {}\n", leer.display()));
+        }
+
+        mod moment {
+            use std::{cell::RefCell, fs, path::Path, rc::Rc};
+
+            use super::super::{Kiattrappe, ordner};
+            use crate::{
+                Ausgabe, Auswertung, Befehl, Chronist, Dice, Fehlschlag, Foundation, JsonLeser, JsonSchreiber, JsonWert, Kassenlage, KiHilfe, KiKasse, Kiorte, Momentaufnahme, Part, Projekt,
+                Projektliste, Prozess, Roadmap, Tagebuch, Tier, Zeilenvergleich, Zustand,
+            };
+
+            const JETZT: f64 = 1_796_807_730.5;
+            const FAELLE: &[u8] = include_bytes!("../tests/beispiele/ki-moment/faelle.json");
+            const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            const SHB: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            const SCHLUESSEL: &str = "sk-ant-api03-MomentAttrappe0123456789";
+            const REGELN: &str = "# Regeln\n\n- Immer testen.\n";
+            const BILD: &str = concat!(
+                "Sicher.\n<moment>{\"kurz\": \"Ein Chat.\", \"kann\": [\"Senden\", \"Lesen\"], \"teile\": [{\"name\": \"Kern\", \"was\": \"Logik\"}, ",
+                "{\"name\": \"Seite\", \"was\": \"Oberfläche\"}], \"stand\": \"Läuft.\", \"offen\": [\"Gruppen\"]}</moment>"
+            );
+            const BILD2: &str = "<moment>{\"kurz\": \"Ein Chat mit Gruppen.\", \"kann\": [\"Senden\"], \"teile\": [], \"stand\": \"Besser.\", \"offen\": []}</moment>";
+            const PLAN: &str = concat!(
+                "<roadmap>{\"einschaetzung\": \"Gut.\", \"reife\": \"77\", \"staerken\": [\"Klar\"], \"schwaechen\": [\"Wenig Tests\"], ",
+                "\"gabelungen\": [{\"titel\": \"Gruppen\", \"weg\": \"Mehr\", \"dafuer\": \"Nutzen\", \"dagegen\": \"Aufwand\", \"auftrag\": \"Baue es.\"}, ",
+                "{\"titel\": \"Tests\", \"weg\": \"Absichern\", \"dafuer\": \"Ruhe\", \"dagegen\": \"Zeit\", \"auftrag\": \"Teste es.\"}], ",
+                "\"naechste\": [\"Testen\", \"Gruppen\"]}</roadmap>"
+            );
+            const DATEIEN: [(&str, &str); 9] = [
+                ("Cargo.toml", "[package]\nname = \"chat\"\nversion = \"0.3.1\"\nedition = \"2024\"\n"),
+                (
+                    "src/main.rs",
+                    "fn main() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn eins() {}\n\n    #[tokio::test]\n    async fn zwei() {}\n}\n\nunsafe fn roh() {}\nfn x() { unsafe { } }\n",
+                ),
+                ("app.js", "it(\"x\", () => {});\nconst a = 1;\n"),
+                ("styles.css", "a { color: red; }\n"),
+                ("README.md", "# Chat\n\nText.\n"),
+                ("CHANGELOG.md", "# Changelog\n\n## 0.3.1 (2026-12-01)\n\n- Neu: Nachrichten.\n- Repariert: Senden.\n\n## [0.3.0] - 2026-11-20\n\n- Erste Fassung.\n"),
+                ("target/x.rs", "fn nein() {}\n"),
+                (".versteckt/y.rs", "fn nein() {}\n"),
+                ("node_modules/z.js", "it('nein', () => {});\n"),
+            ];
+
+            type Gitantworten = Vec<(Vec<String>, String)>;
+
+            #[derive(Clone)]
+            struct Gitattrappe {
+                antworten: Rc<RefCell<Gitantworten>>,
+            }
+
+            impl Part for Gitattrappe {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Gitattrappe";
+            }
+
+            impl Foundation for Gitattrappe {}
+
+            impl Prozess for Gitattrappe {
+                fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+                    let argumente: Vec<String> = befehl.argumente.iter().skip(3).map(|teil| teil.to_string_lossy().into_owned()).collect();
+                    match self.antworten.borrow().iter().find(|(schluessel, _)| *schluessel == argumente) {
+                        Some((_, aus)) => Ok(Ausgabe { code: 0, aus: aus.clone(), fehler: String::new() }),
+                        None => Ok(Ausgabe { code: 128, aus: String::new(), fehler: format!("unbekannt: {argumente:?}") }),
+                    }
+                }
+            }
+
+            impl Gitattrappe {
+                fn setzen(&self, argumente: &[&str], aus: &str) {
+                    let schluessel: Vec<String> = argumente.iter().map(|teil| (*teil).to_owned()).collect();
+                    let mut antworten = self.antworten.borrow_mut();
+                    antworten.retain(|(bekannt, _)| *bekannt != schluessel);
+                    antworten.push((schluessel, aus.to_owned()));
+                }
+            }
+
+            struct Aufbau {
+                wurzel: std::path::PathBuf,
+                hilfe: KiHilfe<Kiattrappe, Gitattrappe>,
+                projekt: Projekt,
+                lage: Kassenlage,
+                git: Gitattrappe,
+                tagebuch: Tagebuch,
+                moment: Momentaufnahme,
+                roadmap: Roadmap,
+            }
+
+            fn aufbau(name: &str, antworten: &[(&str, f64)], mit_schluessel: bool) -> Aufbau {
+                let wurzel = ordner(name);
+                let projektordner = wurzel.join("projekte/chat");
+                for (datei, inhalt) in DATEIEN {
+                    fs::create_dir_all(projektordner.join(datei).parent().expect("Ordner")).expect("Ordner");
+                    fs::write(projektordner.join(datei), inhalt).expect("Datei");
+                }
+                fs::create_dir_all(wurzel.join("regeln")).expect("Regeln");
+                fs::write(wurzel.join("regeln/chat.md"), REGELN).expect("Regelwerk");
+                if mit_schluessel {
+                    fs::create_dir_all(wurzel.join(".config/pruef")).expect("Schlüsselordner");
+                    fs::write(wurzel.join(".config/pruef/anthropic-key"), format!("{SCHLUESSEL}\n")).expect("Schlüssel");
+                }
+                fs::write(
+                    wurzel.join("zustand.json"),
+                    "{\"chat\": {\"erledigt\": [{\"id\": 3, \"text\": \"Erster Auftrag\", \"status\": \"fertig\"}, {\"id\": 4, \"text\": \"Zweiter\", \"status\": \"verworfen\"}, {\"id\": 5, \"text\": \"Dritter\", \"status\": \"fertig\"}]}}",
+                )
+                .expect("Zustand");
+                let liste = Projektliste {
+                    datei: std::path::PathBuf::new(),
+                    daten: JsonLeser::lesen(b"{\"projekte\": {\"chat\": {\"titel\": \"Chat\", \"budget\": 1000}}, \"chat_budget\": 1000.0}").expect("Liste"),
+                };
+                let projekt = Projekt::aus(&liste, "chat", &wurzel.join("projekte"), &wurzel.join("regeln"), std::path::PathBuf::from("/x"));
+                let git = Gitattrappe { antworten: Rc::new(RefCell::new(Vec::new())) };
+                git.setzen(&["log", "-1", "--format=%H%x1f%h%x1f%ct%x1f%s"], &format!("{SHA}\x1faaaaaaa\x1f1796800000\x1fChat 0.3.1: Nachrichten (#7)"));
+                git.setzen(&["rev-list", "--count", "HEAD"], "42");
+                git.setzen(&["ls-files", "CHANGELOG.md"], "CHANGELOG.md");
+                git.setzen(&["diff", "--name-only", &format!("{SHA}..HEAD")], "src/main.rs\nCargo.lock\nCHANGELOG.md\nsub/uv.lock\n");
+                git.setzen(&["diff", "--no-color", "--unified=2", &format!("{SHA}..HEAD"), "--", "src/main.rs"], "diff --git a/src/main.rs b/src/main.rs\n+fn neu() {}");
+                let hilfe = KiHilfe::mit(Kiattrappe::mit(antworten), wurzel.join(".config/pruef/anthropic-key"), wurzel.join("anthropic-sperre.json"), || JETZT)
+                    .mit_werkstatt(git.clone(), Kiorte::unter(&wurzel));
+                let lage = Kassenlage { kasse: KiKasse::oeffnen(&wurzel.join("ki-kasse.json"), &[], "chat", JETZT as i64), liste, console: JsonWert::Text("keine Abfrage".into()) };
+                let tagebuch = Tagebuch { ziel: Some(wurzel.join("tagebuch.jsonl")), quellen: vec![wurzel.join("tagebuch.jsonl")] };
+                let moment = Momentaufnahme { ordner: wurzel.join("strecke/moment") };
+                let roadmap = Roadmap { ordner: wurzel.join("strecke/roadmap") };
+                Aufbau { wurzel, hilfe, projekt, lage, git, tagebuch, moment, roadmap }
+            }
+
+            fn beispiel(name: &str) -> String {
+                fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/beispiele/ki-moment").join(name)).expect("Beispiel")
+            }
+
+            fn json(text: &str) -> JsonWert {
+                JsonLeser::lesen(text.as_bytes()).expect("JSON")
+            }
+
+            fn zeile(wert: &JsonWert) -> String {
+                JsonSchreiber::ZEILE.text(wert)
+            }
+
+            fn feld(wert: &JsonWert, name: &str) -> String {
+                match wert.feld(name) {
+                    Some(JsonWert::Text(text)) => text.clone(),
+                    anders => format!("{anders:?}"),
+                }
+            }
+
+            fn tabelle(wert: &JsonWert) -> &[JsonWert] {
+                match wert {
+                    JsonWert::Liste(eintraege) => eintraege,
+                    _ => &[],
+                }
+            }
+
+            fn gelesen(a: &Aufbau, datei: &str) -> String {
+                fs::read_to_string(a.wurzel.join("strecke").join(datei)).expect("Datei")
+            }
+
+            #[test]
+            fn momentaufnahme_liest_einmal_alles_danach_nur_neues_byte_fuer_byte_wie_python() {
+                let mut a = aufbau("moment-kette", &[(BILD, 0.1234), (PLAN, 0.0456), (BILD2, 0.5), (BILD, 0.25), ("# Changelog\n\n## 0.3.2\n\n- Neu.\n", 0.01), ("- Eins.\n- Zwei.", 0.01)], true);
+                a.moment.aufnehmen(&a.hilfe, &a.tagebuch, &a.projekt, false, &mut a.lage).expect("voll");
+                assert_eq!(gelesen(&a, "moment/chat.json"), beispiel("moment-voll.json"), "erstes Mal: alles gelesen");
+                assert_eq!(a.hilfe.ki.fragen().len(), 1);
+                let gelesene_datei = gelesen(&a, "moment/chat.json");
+                a.moment.aufnehmen(&a.hilfe, &a.tagebuch, &a.projekt, false, &mut a.lage).expect("unverändert");
+                assert_eq!(a.hilfe.ki.fragen().len(), 1, "gleicher Stand: keine KI");
+                assert_eq!(gelesen(&a, "moment/chat.json"), gelesene_datei);
+                let verlauf = a.moment.verlaufdatei("chat");
+                fs::write(
+                    &verlauf,
+                    concat!(
+                        "{\"art\": \"start\", \"text\": \"Sonnet beginnt\"}\n{\"art\": \"tut\", \"text\": \"liest /srv/pruef/ki/chat-1/src/main.rs\"}\nkein Json\n",
+                        "{\"art\": \"tut\", \"text\": \"liest /srv/pruef/projekte/chat/README.md\"}\n{\"art\": \"tut\", \"text\": \"liest /srv/pruef/projekte/chat/README.md\"}\n{\"art\": \"tut\", \"text\": \"sucht x\"}\n"
+                    ),
+                )
+                .expect("Verlauf");
+                let daten = Momentaufnahme::lesen(&a.moment.ordner, "chat");
+                let mit = |paare: Vec<(&str, JsonWert)>| Momentaufnahme::mit(&daten, paare);
+                let fortschritte = JsonWert::Liste(vec![
+                    a.moment
+                        .fortschritt(
+                            "chat",
+                            &mit(vec![("status", Auswertung::wort("läuft")), ("phase", Auswertung::wort("lesen")), ("beginn", JsonWert::Komma(JETZT - 61.5)), ("gesamt", Momentaufnahme::zahl(4))]),
+                            JETZT,
+                        )
+                        .unwrap_or(JsonWert::Nichts),
+                    a.moment.fortschritt("chat", &mit(vec![("status", Auswertung::wort("läuft")), ("phase", Auswertung::wort("holen"))]), JETZT).unwrap_or(JsonWert::Nichts),
+                    a.moment.fortschritt("chat", &daten, JETZT).unwrap_or(JsonWert::Nichts),
+                ]);
+                assert_eq!(zeile(&fortschritte), zeile(&json(&beispiel("moment-fortschritt.json"))));
+                fs::remove_file(&verlauf).expect("Verlauf weg");
+                let zustand = Zustand::oeffnen(&a.wurzel.join("zustand.json"));
+                a.roadmap.pflegen(&a.hilfe, &a.tagebuch, &zustand, &a.projekt, false, &mut a.lage).expect("Roadmap");
+                assert_eq!(gelesen(&a, "roadmap/chat.json"), beispiel("roadmap.json"));
+                assert_eq!(gelesen(&a, "roadmap/chat.md"), beispiel("roadmap.md"));
+                a.roadmap.pflegen(&a.hilfe, &a.tagebuch, &zustand, &a.projekt, false, &mut a.lage).expect("Roadmap unverändert");
+                assert_eq!(a.hilfe.ki.fragen().len(), 2, "gleiche Basis: keine zweite Einschätzung");
+                assert_eq!(a.moment.ueberblick("chat"), beispiel("ueberblick.txt"));
+                assert_eq!(a.roadmap.kurz("chat"), beispiel("kurz.txt"));
+                a.git.setzen(&["log", "-1", "--format=%H%x1f%h%x1f%ct%x1f%s"], &format!("{SHB}\x1fbbbbbbb\x1f1796900000\x1fChat 0.3.2: Neu"));
+                a.moment.aufnehmen(&a.hilfe, &a.tagebuch, &a.projekt, false, &mut a.lage).expect("Nachtrag");
+                assert_eq!(gelesen(&a, "moment/chat.json"), beispiel("moment-nachtrag.json"), "danach nur Neues");
+                fs::write(a.wurzel.join("regeln/chat.md"), "# Regeln\n\n- Immer testen.\n- Nie raten.\n").expect("neue Regeln");
+                a.git.setzen(&["diff", "--name-only", &format!("{SHB}..HEAD")], "");
+                a.moment.aufnehmen(&a.hilfe, &a.tagebuch, &a.projekt, false, &mut a.lage).expect("Regeln");
+                assert_eq!(gelesen(&a, "moment/chat.json"), beispiel("moment-regeln.json"));
+                assert_eq!(gelesen(&a, "moment/chat-regeln.md"), beispiel("moment-regeln.md"));
+                a.git.setzen(&["log", "-300", "--format=%cs %s"], "2026-12-02 Chat 0.3.2: Neu\n2026-12-01 Chat 0.3.1: Alt");
+                let anfang = Chronist::anfang(&a.hilfe, &a.projekt, &mut a.lage).expect("Anfang");
+                let punkte = Chronist::eintrag(&a.hilfe, &a.projekt, "Titel", "diff --git a/a.rs b/a.rs\n", "Bericht", &mut a.lage);
+                let chronik = JsonWert::Liste(vec![JsonWert::Text(anfang), Momentaufnahme::textliste(punkte)]);
+                assert_eq!(zeile(&chronik), zeile(&json(&beispiel("chronist.json"))));
+                let erwartet = json(&beispiel("aufrufe.json"));
+                let (fragen, rechte) = (a.hilfe.ki.fragen(), a.hilfe.ki.rechte());
+                assert_eq!(fragen.len(), tabelle(&erwartet).len(), "gleiche Zahl KI-Aufrufe wie Python");
+                for (stelle, soll) in tabelle(&erwartet).iter().enumerate() {
+                    let (modell, runden, auftrag, schluessel) = &fragen[stelle];
+                    assert_eq!((modell.as_str(), runden.as_str(), auftrag.as_str()), (feld(soll, "modell").as_str(), feld(soll, "runden").as_str(), feld(soll, "auftrag").as_str()), "Aufruf {stelle}");
+                    assert_eq!((rechte[stelle].1.as_str(), rechte[stelle].2.as_str()), (feld(soll, "werkzeuge").as_str(), feld(soll, "verboten").as_str()), "Rechte {stelle}");
+                    assert_eq!(schluessel, SCHLUESSEL);
+                }
+                let erwartet = json(&beispiel("tagebuch.json"));
+                let eintraege: Vec<(String, String, String)> = a.tagebuch.lesen(0, None).iter().map(|eintrag| (feld(eintrag, "art"), feld(eintrag, "text"), feld(eintrag, "projekt"))).collect();
+                let soll: Vec<(String, String, String)> = tabelle(&erwartet)
+                    .iter()
+                    .map(|eintrag| match eintrag {
+                        JsonWert::Liste(teile) => (feld_text(&teile[0]), feld_text(&teile[1]), feld_text(&teile[2])),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                assert_eq!(eintraege, soll);
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            fn feld_text(wert: &JsonWert) -> String {
+                match wert {
+                    JsonWert::Text(text) => text.clone(),
+                    anders => format!("{anders:?}"),
+                }
+            }
+
+            #[test]
+            fn ohne_schluessel_und_bei_fehlschlag_wartet_oder_scheitert_die_aufnahme_ohne_ki() {
+                let mut a = aufbau("moment-wartet", &[], false);
+                a.moment.aufnehmen(&a.hilfe, &a.tagebuch, &a.projekt, false, &mut a.lage).expect("wartet");
+                let daten = Momentaufnahme::lesen(&a.moment.ordner, "chat");
+                assert_eq!((feld(&daten, "status"), feld(&daten, "grund")), ("wartet".to_owned(), "auf dem Tower fehlt der API-Schlüssel".to_owned()));
+                assert!(a.hilfe.ki.fragen().is_empty(), "ohne Schlüssel kein KI-Aufruf");
+                a.moment.vormerken("chat", "holen", "voll", JETZT).expect("vormerken");
+                let daten = Momentaufnahme::lesen(&a.moment.ordner, "chat");
+                assert_eq!(
+                    zeile(&Auswertung::tafel(["status", "phase", "modus", "beginn", "gesamt", "grund"].iter().map(|name| (*name, daten.feld(name).cloned().unwrap_or(JsonWert::Nichts))).collect())),
+                    "{\"status\": \"läuft\", \"phase\": \"holen\", \"modus\": \"voll\", \"beginn\": 1796807730.5, \"gesamt\": 1, \"grund\": null}"
+                );
+                a.roadmap.pflegen(&a.hilfe, &a.tagebuch, &Zustand::oeffnen(&a.wurzel.join("zustand.json")), &a.projekt, true, &mut a.lage).expect("ohne Aufnahme nichts zu tun");
+                assert!(!a.wurzel.join("strecke/roadmap/chat.json").exists(), "ohne Momentaufnahme keine Roadmap");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+                let mut b = aufbau("moment-gescheitert", &[("kein Block", 0.25), ("kein Plan", 0.5)], true);
+                b.moment.aufnehmen(&b.hilfe, &b.tagebuch, &b.projekt, false, &mut b.lage).expect("gescheitert");
+                let daten = Momentaufnahme::lesen(&b.moment.ordner, "chat");
+                assert_eq!((feld(&daten, "status"), feld(&daten, "grund")), ("gescheitert".to_owned(), "Sonnet hat keine Aufnahme geliefert.".to_owned()));
+                assert!(daten.feld("bild").is_none() && daten.feld("fakten").is_some());
+                assert_eq!(b.tagebuch.lesen(0, None).iter().map(|eintrag| feld(eintrag, "text")).collect::<Vec<_>>(), ["Momentaufnahme ist nicht gelungen"]);
+                assert!((b.lage.kasse.monat_kosten(Some("chat")) - 0.25).abs() < 1e-9, "auch ein gescheiterter Versuch kostet");
+                let mut daten = Momentaufnahme::lesen(&b.moment.ordner, "chat");
+                daten.setzen("bild", json("{\"kurz\": \"K\"}"));
+                b.moment.merken("chat", &daten).expect("merken");
+                b.roadmap.pflegen(&b.hilfe, &b.tagebuch, &Zustand::oeffnen(&b.wurzel.join("zustand.json")), &b.projekt, false, &mut b.lage).expect("Roadmap");
+                let plan = Momentaufnahme::lesen(&b.roadmap.ordner, "chat");
+                assert_eq!((feld(&plan, "status"), feld(&plan, "grund")), ("gescheitert".to_owned(), "Die KI hat keine Roadmap geliefert.".to_owned()));
+                assert_eq!(fs::read_to_string(b.wurzel.join("strecke/roadmap/chat.md")).expect("Markdown"), "# Roadmap\n\nNoch keine Einschätzung.\n");
+                fs::remove_dir_all(&b.wurzel).expect("aufräumen");
+            }
+
+            fn paar(wert: &JsonWert, stelle: usize) -> Option<&JsonWert> {
+                match wert {
+                    JsonWert::Liste(teile) => teile.get(stelle),
+                    _ => None,
+                }
+            }
+
+            fn text(wert: Option<&JsonWert>) -> Option<String> {
+                match wert {
+                    Some(JsonWert::Text(text)) => Some(text.clone()),
+                    _ => None,
+                }
+            }
+
+            #[test]
+            fn leser_und_zaehler_stimmen_mit_den_python_faellen_ueberein() {
+                let faelle = JsonLeser::lesen(FAELLE).expect("Fälle");
+                let gruppe = |name: &str| tabelle(faelle.feld(name).expect("Gruppe")).to_vec();
+                for fall in gruppe("version") {
+                    let eingabe = text(paar(&fall, 0)).expect("Eingabe");
+                    let ist = Momentaufnahme::versionszeile(Momentaufnahme::glatt(&eingabe)).map(|(version, rest)| (version, crate::Vorlage::anfang(&Momentaufnahme::ohne_nummer(&rest), 220)));
+                    let soll = paar(&fall, 1).and_then(|treffer| Some((text(paar(treffer, 0))?, text(paar(treffer, 1))?)));
+                    assert_eq!(ist, soll, "VERSION {eingabe:?}");
+                }
+                for fall in gruppe("abschnitt") {
+                    let eingabe = text(paar(&fall, 0)).expect("Eingabe");
+                    let ist = Momentaufnahme::abschnitt(Momentaufnahme::glatt(&eingabe))
+                        .map(|version| (version.unwrap_or_else(|| Momentaufnahme::erste_version(&eingabe)), Momentaufnahme::erstes_datum(&eingabe)));
+                    let soll = paar(&fall, 1).and_then(|treffer| Some((text(paar(treffer, 0))?, text(paar(treffer, 1))?)));
+                    assert_eq!(ist, soll, "ABSCHNITT {eingabe:?}");
+                }
+                for fall in gruppe("ohne") {
+                    let eingabe = text(paar(&fall, 0)).expect("Eingabe");
+                    assert_eq!(Some(Momentaufnahme::ohne_nummer(&eingabe)), text(paar(&fall, 1)), "Nummer {eingabe:?}");
+                }
+                for fall in gruppe("pfad") {
+                    let eingabe = text(paar(&fall, 0)).expect("Eingabe");
+                    assert_eq!(Some(Momentaufnahme::entfernen_pfad(&eingabe)), text(paar(&fall, 1)), "Pfad {eingabe:?}");
+                }
+                for (name, zaehler) in [("tests", Momentaufnahme::tests as fn(&str) -> usize), ("unsicher", Momentaufnahme::unsicher)] {
+                    for fall in gruppe(name) {
+                        let eingabe = text(paar(&fall, 0)).expect("Eingabe");
+                        let normal = eingabe.replace("\r\n", "\n").replace('\r', "\n");
+                        let soll = Momentaufnahme::ganz(paar(&fall, 1), -1);
+                        assert_eq!(zaehler(&normal) as i64, soll, "{name} {eingabe:?}");
+                    }
+                }
+                for fall in gruppe("diff") {
+                    let (alt, neu) = (text(paar(&fall, 0)).expect("alt"), text(paar(&fall, 1)).expect("neu"));
+                    assert_eq!(Some(Zeilenvergleich::unterschied(&alt, &neu, "vorher", "jetzt", 1)), text(paar(&fall, 2)), "Diff {alt:?} {neu:?}");
+                }
+                for fall in gruppe("moment") {
+                    let eingabe = text(paar(&fall, 0)).expect("Eingabe");
+                    let soll = paar(&fall, 1).map_or_else(|| "null".to_owned(), zeile);
+                    assert_eq!(Momentaufnahme::saeubern(&eingabe).map_or_else(|| "null".to_owned(), |bild| zeile(&bild)), soll, "Aufnahme {eingabe:?}");
+                }
+                for fall in gruppe("roadmap") {
+                    let eingabe = text(paar(&fall, 0)).expect("Eingabe");
+                    let soll = paar(&fall, 1).map_or_else(|| "null".to_owned(), zeile);
+                    assert_eq!(Roadmap::saeubern(&eingabe).map_or_else(|| "null".to_owned(), |plan| zeile(&plan)), soll, "Roadmap {eingabe:?}");
+                }
+                for fall in gruppe("markdown") {
+                    let daten = match paar(&fall, 0) {
+                        Some(JsonWert::Tafel(plan)) => Auswertung::tafel(vec![("plan", JsonWert::Tafel(plan.clone()))]),
+                        _ => JsonWert::Tafel(Vec::new()),
+                    };
+                    assert_eq!(Some(Roadmap::markdown(&daten)), text(paar(&fall, 1)));
+                }
+            }
+
+            #[test]
+            fn pakete_erben_die_version_des_arbeitsbereichs_und_kennen_private_pakete() {
+                let wurzel = ordner("moment-pakete");
+                for (datei, inhalt) in [
+                    ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\n[workspace.package]\nversion = \"1.2.3\"\n"),
+                    ("a/Cargo.toml", "[package]\nname = \"a\"\nversion.workspace = true\n"),
+                    ("b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\npublish = false\n"),
+                    ("c/Cargo.toml", "[lib]\n"),
+                ] {
+                    fs::create_dir_all(wurzel.join(datei).parent().expect("Ordner")).expect("Ordner");
+                    fs::write(wurzel.join(datei), inhalt).expect("Datei");
+                }
+                assert_eq!(zeile(&Momentaufnahme::pakete(&wurzel)), "[{\"name\": \"a\", \"version\": \"1.2.3\", \"privat\": false}, {\"name\": \"b\", \"version\": \"0.1.0\", \"privat\": true}]");
+                fs::write(wurzel.join("Cargo.toml"), "kaputt [").expect("kaputt");
+                assert_eq!(zeile(&Momentaufnahme::pakete(&wurzel)), "[]", "unlesbares Manifest ergibt keine Pakete");
+                fs::remove_file(wurzel.join("Cargo.toml")).expect("weg");
+                assert_eq!(zeile(&Momentaufnahme::pakete(&wurzel)), "[]", "fehlendes Manifest ergibt keine Pakete");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn chronik_ohne_changelog_im_repo_liest_die_versionen_aus_der_geschichte() {
+                let a = aufbau("moment-chronik", &[], true);
+                a.git.setzen(&["ls-files", "CHANGELOG.md"], "");
+                a.git.setzen(&["log", "-200", "--format=%cs%x1f%s"], "2026-12-02\x1fChat 0.3.2: Neu (#9)\n2026-12-01\x1fnur ein Betreff\n2026-11-30\x1fChat v0.3.1: Alt");
+                let chronik = Momentaufnahme::chronik(&a.hilfe, &a.projekt.ordner);
+                assert_eq!(
+                    zeile(&chronik),
+                    "{\"im_repo\": false, \"eintraege\": [{\"version\": \"0.3.2\", \"datum\": \"2026-12-02\", \"punkte\": [\"Neu\"]}, {\"version\": \"0.3.1\", \"datum\": \"2026-11-30\", \"punkte\": [\"Alt\"]}]}"
+                );
+                a.git.setzen(&["ls-files", "CHANGELOG.md"], "CHANGELOG.md");
+                let mut viele = String::from("# Changelog\n");
+                for nummer in 0..15 {
+                    viele.push_str(&format!("\n## 1.0.{nummer} (2026-01-{:02})\n\n- a\n- b\n- c\n- d\n- e\n- f\n- g\n- {}\n", nummer + 1, "ü".repeat(300)));
+                }
+                fs::write(a.projekt.ordner.join("CHANGELOG.md"), viele).expect("Changelog");
+                let chronik = Momentaufnahme::chronik(&a.hilfe, &a.projekt.ordner);
+                let eintraege = tabelle(chronik.feld("eintraege").expect("Einträge"));
+                assert_eq!(eintraege.len(), 12, "höchstens 12 Versionen");
+                assert_eq!(tabelle(eintraege[0].feld("punkte").expect("Punkte")).len(), 6, "höchstens 6 Punkte");
+                a.git.setzen(&["rev-list", "--count", "HEAD"], "keine Zahl");
+                assert_eq!(zeile(&Momentaufnahme::geschichte(&a.hilfe, &a.projekt.ordner)), "{}", "Git-Fehler ergeben eine leere Tafel");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn leser_der_dateien_und_saeubern_halten_zufall_und_grenzen_aus() {
+                const TEILE: [&str; 22] = [
+                    "{",
+                    "}",
+                    "[",
+                    "]",
+                    "\"",
+                    ":",
+                    ",",
+                    "null",
+                    "\"bild\"",
+                    "\"plan\"",
+                    "\"kurz\"",
+                    "<moment>",
+                    "</moment>",
+                    "<roadmap>",
+                    "</roadmap>",
+                    "\"einschaetzung\"",
+                    "\"reife\"",
+                    "9",
+                    "-1e999",
+                    "NaN",
+                    "ü",
+                    "\\u00",
+                ];
+                let wurzel = ordner("moment-fuzz");
+                let mut wuerfel = Dice::new(0x4d4f_4d45);
+                let moment = Momentaufnahme { ordner: wurzel.join("moment") };
+                let roadmap = Roadmap { ordner: wurzel.join("roadmap") };
+                fs::create_dir_all(&moment.ordner).expect("Ordner");
+                for runde in 0..Dice::rounds(300) {
+                    let inhalt: String = (0..wuerfel.bis(30)).map(|_| TEILE[wuerfel.bis(TEILE.len() as u64) as usize]).collect();
+                    fs::write(moment.ordner.join("x.json"), inhalt.as_bytes()).expect("Datei");
+                    let gelesen = Momentaufnahme::lesen(&moment.ordner, "x");
+                    assert!(matches!(gelesen, JsonWert::Tafel(_)), "Runde {runde}: lesen liefert immer eine Tafel");
+                    let _ = (moment.ueberblick("x"), roadmap.kurz("x"), Roadmap::markdown(&gelesen), moment.fortschritt("x", &gelesen, JETZT));
+                    if let Some(bild) = Momentaufnahme::saeubern(&inhalt) {
+                        assert!(laenge(&bild, "kurz") <= 300 && tabelle(bild.feld("teile").expect("teile")).len() <= 6, "Runde {runde}: Grenzen der Aufnahme");
+                    }
+                    if let Some(plan) = Roadmap::saeubern(&inhalt) {
+                        let reife = Momentaufnahme::ganz(plan.feld("reife"), -1);
+                        assert!((0..=100).contains(&reife) && tabelle(plan.feld("gabelungen").expect("Gabelungen")).len() <= 3, "Runde {runde}: Grenzen der Roadmap");
+                    }
+                    let (alt, neu): (String, String) = (
+                        (0..wuerfel.bis(8)).map(|_| ["a\n", "b\n", "\n", "c"][wuerfel.bis(4) as usize]).collect(),
+                        (0..wuerfel.bis(8)).map(|_| ["a\n", "b\n", "\n", "c"][wuerfel.bis(4) as usize]).collect(),
+                    );
+                    assert_eq!(Zeilenvergleich::unterschied(&alt, &alt, "v", "j", 1), "", "gleicher Text: kein Unterschied");
+                    let _ = (
+                        Zeilenvergleich::unterschied(&alt, &neu, "v", "j", 1),
+                        Momentaufnahme::tests(&inhalt),
+                        Momentaufnahme::unsicher(&inhalt),
+                        Momentaufnahme::entfernen_pfad(&inhalt),
+                        Momentaufnahme::versionszeile(&inhalt),
+                        Momentaufnahme::abschnitt(&inhalt),
+                    );
+                }
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            fn laenge(wert: &JsonWert, name: &str) -> usize {
+                feld(wert, name).chars().count()
+            }
         }
 
         mod ki {

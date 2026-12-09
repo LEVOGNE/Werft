@@ -1,0 +1,10 @@
+
+
+Überblick über das Projekt (Momentaufnahme, Code-Stand aaaaaaa): Ein Chat.
+Bausteine:
+- Kern: Logik
+- Seite: Oberfläche
+Stand: Läuft.
+Offen:
+- Gruppen
+Nutze diesen Überblick, statt das ganze Projekt zu erkunden. Lies nur, was du für die Aufgabe brauchst.
