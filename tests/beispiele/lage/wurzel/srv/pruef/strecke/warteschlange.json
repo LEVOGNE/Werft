@@ -1,0 +1,18 @@
+{
+ "beispiel": [
+  {
+   "text": "Dann noch das Impressum bitte",
+   "zeit": 1796813900.0,
+   "ziel": {
+    "name": "start",
+    "abschnitt": 2,
+    "von": 3,
+    "titel": "Weiter"
+   }
+  },
+  {
+   "text": "ohne Ziel",
+   "zeit": 1796813950.0
+  }
+ ]
+}

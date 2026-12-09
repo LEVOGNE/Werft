@@ -1,0 +1,15 @@
+{
+ "status": "fertig",
+ "zeit": 1796813300.0,
+ "bild_zeit": 1796813350.0,
+ "bild": {
+  "kurz": "Ein Beispiel"
+ },
+ "fakten": {
+  "git": {
+   "sha": "abc1234",
+   "zeit": 1796813400.0
+  },
+  "dateien": 7
+ }
+}

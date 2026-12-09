@@ -1,0 +1,10 @@
+{
+ "beispiel": {
+  "port": 9001,
+  "zustand": "läuft",
+  "meldung": "",
+  "zeit": 1796813700.0,
+  "sha": "abc1234"
+ },
+ "oelmuehle": {}
+}

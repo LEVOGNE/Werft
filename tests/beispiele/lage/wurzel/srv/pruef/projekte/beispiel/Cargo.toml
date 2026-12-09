@@ -1,0 +1,4 @@
+[package]
+name = "werft-lage-beispiel-nicht-vorhanden"
+version = "0.2.1"
+edition = "2024"

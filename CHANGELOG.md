@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.29 (2026-12-09)
+
+- Neu: Die Rust-Version des Servers beantwortet `GET /api/status` mit der Lage. Aufbau und Zahlenformate entsprechen der Python-Version.
+- Behoben: Das Feld `woche` der KI-Kasse wird jetzt als ganze Zahl ausgegeben, nicht als Kommazahl.
+- Behoben: Der Wert `zeit` der crates.io-Einträge in der Lage ist korrigiert.
+- Hinweis: Die Rust-Version liefert in `/api/status` bisher nur die Lage. Die übrigen Teile folgen noch.
+
 ## 0.1.28 (2026-12-09)
 
 - Neu: Das Kostenbuch gibt es jetzt auch in Rust. Es liest dieselben Dateien wie bisher und liefert Gesamt- und Projektberichte sowie Hochrechnungen je Projekt und Auftrag.
@@ -9,6 +16,8 @@
 
 ## Unveröffentlicht
 
+- Die Seite in Rust beantwortet `GET /api/status` mit der Lage (`Lage`, Schicht Schnittstelle): Tower-Zahlen und Dienste, je Projekt Einrichtung mit crates.io, Kasse, Hochrechnung, Kostenbuch, Ergebnis, Prüfungen, Auftrag, Regeln, Momentaufnahme, Roadmap, Sprache, Veröffentlichung, Vorschau, Gründung, Erledigtes und Warteschlange, dazu Freigaben und der KI-Block, mit Schlüsselreihenfolge und Zahlenformat wie `json.dumps(ensure_ascii=False)`. Neue Umgebungsvariable `WERFT_WURZEL` (nur für Tests). Tests: `tests::server` gegen ein von Python erzeugtes Beispiel (`tests/beispiele/lage`), `tests/vergleich.test.mjs` vergleicht beide Seiten. Python läuft unverändert weiter.
+- Behoben: `KiKasse.lage` liefert `woche` wie Python als `0` (Ganzzahl), wenn in der Woche kein Tag gebucht ist; der Test erwartet das Python-Format jetzt ohne Umschreiben.
 - Das Kostenbuch gibt es jetzt auch in Rust (`Kostenbuch`, Schicht Speicher). Es liest dieselben Dateien wie Python, merkt sich jede Datei, bis sich Größe oder Zeit ändern, und rechnet `bericht` (gesamt und je Projekt) und `hochrechnung` (je Projekt und Auftrag) mit denselben Zahlen wie Python. Kaputte oder fremde Zeilen werden übersprungen, nie ein Absturz. Python läuft unverändert weiter.
 
 ## 0.1.27 (2026-12-09)

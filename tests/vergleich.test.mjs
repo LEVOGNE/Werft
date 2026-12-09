@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -20,6 +20,19 @@ class Vergleich {
     'modul = importlib.util.module_from_spec(spec)',
     'sys.modules["strecke"] = modul',
     'spec.loader.exec_module(modul)',
+    'wurzel = pathlib.Path(sys.argv[3])',
+    'def verschieben(pfad):',
+    '    return wurzel / str(pfad).lstrip("/") if isinstance(pfad, pathlib.Path) and str(pfad).startswith(("/srv", "/etc", "/usr", "/run")) else pfad',
+    'for name, wert in list(vars(modul.Ort).items()):',
+    '    if name in ("CODE", "SEITE"):',
+    '        continue',
+    '    if isinstance(wert, pathlib.Path):',
+    '        setattr(modul.Ort, name, verschieben(wert))',
+    '    elif isinstance(wert, dict):',
+    '        setattr(modul.Ort, name, {verschieben(schluessel): verschieben(inhalt) for schluessel, inhalt in wert.items()})',
+    'modul.KiKasse.DATEI = modul.Ort.KASSEN[modul.Ort.PRUEF]',
+    'modul.Server.GEPLANT = verschieben(modul.Server.GEPLANT)',
+    'modul.Server.NOETIG = verschieben(modul.Server.NOETIG)',
     'ordner = pathlib.Path(sys.argv[2])',
     'modul.Ort.TLS = ordner',
     'modul.Zertifikat.ORDNER = ordner',
@@ -33,6 +46,8 @@ class Vergleich {
     this.count = 0;
     this.children = [];
     this.temp = mkdtempSync(join(tmpdir(), 'werft-vergleich-'));
+    this.wurzel = join(this.temp, 'wurzel');
+    cpSync(join(Vergleich.root, 'tests', 'beispiele', 'lage', 'wurzel'), this.wurzel, { recursive: true });
   }
 
   check(name, ok, detail = '') {
@@ -77,7 +92,7 @@ class Vergleich {
     const wrapper = join(this.temp, 'python-start.py');
     writeFileSync(wrapper, Vergleich.wrapper);
     mkdirSync(join(this.temp, 'python-tls'));
-    return this.start('python3', ['-B', wrapper, join(Vergleich.root, 'strecke', 'strecke.py'), join(this.temp, 'python-tls')], { WERFT_PORT: String(Vergleich.pythonPort) }, 'Python-Seite');
+    return this.start('python3', ['-B', wrapper, join(Vergleich.root, 'strecke', 'strecke.py'), join(this.temp, 'python-tls'), this.wurzel], { WERFT_PORT: String(Vergleich.pythonPort) }, 'Python-Seite');
   }
 
   startRust(program) {
@@ -87,7 +102,7 @@ class Vergleich {
     try { linkSync(program, copy); } catch { copyFileSync(program, copy); }
     symlinkSync(join(Vergleich.root, 'strecke', 'seite'), join(folder, 'seite'));
     mkdirSync(join(this.temp, 'rust-tls'));
-    return this.start(copy, ['seite'], { WERFT_PORT: String(Vergleich.rustPort), WERFT_TLS: join(this.temp, 'rust-tls') }, 'Rust-Seite');
+    return this.start(copy, ['seite'], { WERFT_PORT: String(Vergleich.rustPort), WERFT_TLS: join(this.temp, 'rust-tls'), WERFT_WURZEL: this.wurzel }, 'Rust-Seite');
   }
 
   paths() {
@@ -177,6 +192,46 @@ class Vergleich {
     return rust;
   }
 
+  static volatileTower = ['laeuft', 'last', 'ram', 'daten', 'ssd'];
+
+  parse(body) {
+    return JSON.parse(body.toString(), (key, value, context) => (typeof value === 'number' ? `Zahl:${context.source}` : value));
+  }
+
+  unify(status) {
+    const copy = structuredClone(status);
+    copy.stand = '~';
+    for (const name of Vergleich.volatileTower) copy.tower[name] = '~';
+    copy.tower.messung = '~';
+    copy.tower.dienste = copy.tower.dienste.map((dienst) => dienst.titel);
+    copy.ki.arbeitet_gerade = '~';
+    return copy;
+  }
+
+  async status() {
+    const python = await this.fetch(Vergleich.pythonPort, true, 'GET', '/api/status');
+    const rust = await this.fetch(Vergleich.rustPort, true, 'GET', '/api/status');
+    this.check('/api/status: beide Seiten antworten mit 200', python.status === 200 && rust.status === 200, `Python ${python.status} ${python.body.toString().slice(0, 300)}, Rust ${rust.status} ${rust.body.toString().slice(0, 300)}`);
+    if (python.status !== 200 || rust.status !== 200) return;
+    for (const name of ['content-type', 'cache-control', 'content-security-policy', 'x-frame-options']) this.check(`/api/status: Kopf ${name}`, python.headers[name] === rust.headers[name], `Python ${python.headers[name]}, Rust ${rust.headers[name]}`);
+    const links = this.parse(python.body);
+    delete links.ki.verlauf;
+    const rechts = this.parse(rust.body);
+    const keys = Object.keys(rechts);
+    this.check('/api/status: Rust liefert die Schlüssel der Lage in der Reihenfolge von Python', JSON.stringify(keys) === JSON.stringify(Object.keys(links).filter((name) => keys.includes(name))) && keys.length === 5, `${keys}`);
+    const left = this.unify(Object.fromEntries(keys.map((name) => [name, links[name]])));
+    const right = this.unify(rechts);
+    for (const name of keys) {
+      const eins = JSON.stringify(left[name]);
+      const zwei = JSON.stringify(right[name]);
+      this.check(`/api/status: ${name}`, eins === zwei, `\n  Python ${eins.slice(0, 1500)}\n  Rust   ${zwei.slice(0, 1500)}`);
+    }
+    const zahlen = JSON.stringify(right.projekte);
+    this.check('/api/status: Zahlenformat bleibt erhalten (Ganzzahl und Kommazahl)', zahlen.includes('"Zahl:0.0"') && zahlen.includes('"Zahl:7"'));
+    const head = await this.fetch(Vergleich.rustPort, true, 'HEAD', '/api/status');
+    this.check('/api/status: HEAD ohne Inhalt, Länge wie GET', head.status === 200 && head.body.length === 0 && Number(head.headers['content-length']) === rust.body.length);
+  }
+
   contract() {
     return new Promise((done) => {
       const child = spawn(process.execPath, [join(Vergleich.root, 'tests', 'vertrag.test.mjs'), `https://127.0.0.1:${Vergleich.rustPort}`, 'seite'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, VERTRAG_SPUR: '1', NODE_TLS_REJECT_UNAUTHORIZED: '0' } });
@@ -197,6 +252,7 @@ class Vergleich {
       await this.transport();
       const paths = this.paths();
       for (const path of paths) for (const method of ['GET', 'HEAD']) await this.compare(path, method);
+      await this.status();
       const vertrag = await this.contract();
       this.check('Vertragstest, Teil Seite, gegen die Rust-Seite', vertrag.status === 0, vertrag.output.split('\n').slice(-12).join('\n'));
       const index = await this.fetch(Vergleich.rustPort, true, 'GET', '/');
