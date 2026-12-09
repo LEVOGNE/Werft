@@ -4401,7 +4401,11 @@ class Seite(Interface):
         "/favicon.svg": ("favicon.svg", "image/svg+xml"),
         "/sprache/rust.svg": ("sprache/rust.svg", "image/svg+xml"),
         "/sprache/python.svg": ("sprache/python.svg", "image/svg+xml"),
-        "/app-icon.png": ("app-icon.png", "image/png"),
+        "/favicon.ico": ("icons/favicon.ico", "image/x-icon"),
+        "/icons/apple-touch-icon.png": ("icons/apple-touch-icon.png", "image/png"),
+        "/icons/android-chrome-192x192.png": ("icons/android-chrome-192x192.png", "image/png"),
+        "/icons/android-chrome-512x512.png": ("icons/android-chrome-512x512.png", "image/png"),
+        "/icons/maskable-icon-512x512.png": ("icons/maskable-icon-512x512.png", "image/png"),
         "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
         "/tower-ca.crt": (str(Ort.TLS / "ca.crt"), "application/x-x509-ca-cert"),
     }
