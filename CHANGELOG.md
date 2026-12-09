@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.19 (2026-12-09)
+
+- Die KI-Hilfe ruft Claude jetzt wie die Python-Version auf: Die Ausgabe wird laufend gelesen, und der Verlauf (Start, Denken, Tun, Ende) wird in `strom.jsonl` festgehalten.
+- Bei Überschreitung der Zeit- oder Rundengrenze werden jetzt alle Unterprozesse mit beendet, nicht nur der Hauptprozess.
+- Die Kosten jedes KI-Aufrufs werden in der Kasse gebucht, auch wenn der Aufruf abgebrochen wird. Der Zugangsschlüssel landet nie im Protokoll.
+- Meldet Anthropic das Nutzungslimit, pausiert die KI-Hilfe einen Tag und versucht es danach erneut. Fehlt ein Regelwerk, erscheint ein klarer Hinweis.
+
 ## 0.1.18 (2026-12-09)
 
 - Neu: Eine Modelltafel legt fest, welches Claude-Modell für welche Aufgabe läuft: kleine Aufgaben mit Haiku, mittlere mit Sonnet, Bauen mit Opus. Unbekannte Aufgaben werden abgewiesen.

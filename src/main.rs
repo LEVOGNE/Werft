@@ -776,6 +776,7 @@ impl Ort {
     const MOMENT: &'static str = "/srv/pruef/strecke/moment";
     const ROADMAP: &'static str = "/srv/pruef/strecke/roadmap";
     const SPERRE: &'static str = "/srv/pruef/strecke/lauf.lock";
+    const ANTHROPIC_SPERRE: &'static str = "/srv/pruef/strecke/anthropic-sperre.json";
     const TLS: &'static str = "/srv/seite/tls";
     const ANWEISUNGEN: &'static str = "/srv/seite/anweisungen.json";
     const VORSCHLAEGE: &'static str = "/srv/auftrag/vorschlag";
@@ -2198,6 +2199,12 @@ impl std::fmt::Display for Fehlschlag {
 
 trait Prozess: Foundation {
     fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag>;
+
+    fn stroemen(&self, befehl: &Befehl, zeile: &mut dyn FnMut(&str)) -> Result<Ausgabe, Fehlschlag> {
+        let ausgabe = self.starten(befehl)?;
+        ausgabe.aus.lines().for_each(&mut *zeile);
+        Ok(ausgabe)
+    }
 }
 
 struct Befehl {
@@ -2291,6 +2298,14 @@ impl Befehl {
     }
 
     fn roh(&self, prozess: &impl Prozess) -> Result<Ausgabe, Fehlschlag> {
+        self.gefuehrt(|| prozess.starten(self))
+    }
+
+    fn strom(&self, prozess: &impl Prozess, zeile: &mut dyn FnMut(&str)) -> Result<Ausgabe, Fehlschlag> {
+        self.gefuehrt(|| prozess.stroemen(self, zeile))
+    }
+
+    fn gefuehrt(&self, lauf: impl FnOnce() -> Result<Ausgabe, Fehlschlag>) -> Result<Ausgabe, Fehlschlag> {
         let gebrochen = self.broken();
         if !gebrochen.is_empty() {
             let fehlschlag = Fehlschlag::Start { kopf: self.kopf(), grund: gebrochen.join("; ") };
@@ -2298,7 +2313,7 @@ impl Befehl {
             return Err(fehlschlag);
         }
         let beginn = Instant::now();
-        let ergebnis = prozess.starten(self);
+        let ergebnis = lauf();
         let dauer = format!("{:.1} s", beginn.elapsed().as_secs_f64());
         let bericht = match &ergebnis {
             Ok(ausgabe) => format!("Code {}", ausgabe.code),
@@ -2332,21 +2347,106 @@ impl Prozesse {
         let _ = kind.kill();
         let _ = kind.wait();
     }
-}
 
-impl Prozess for Prozesse {
-    fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
-        use std::process::Stdio;
-        let start = |grund: String| Fehlschlag::Start { kopf: befehl.kopf(), grund };
-        let (programm, argumente) = befehl.argumente.split_first().ok_or_else(|| start("kein Programm".to_string()))?;
+    const GNADENFRIST: Duration = Duration::from_secs(2);
+    const ABWARTEN: Duration = Duration::from_secs(10);
+    const NACHLESEN: Duration = Duration::from_secs(15);
+
+    fn vorbereiten(befehl: &Befehl) -> Result<std::process::Command, Fehlschlag> {
+        let (programm, argumente) = befehl.argumente.split_first().ok_or_else(|| Fehlschlag::Start { kopf: befehl.kopf(), grund: "kein Programm".to_string() })?;
         let mut aufruf = std::process::Command::new(programm);
-        aufruf.args(argumente).stdin(if befehl.eingabe.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        aufruf.args(argumente);
         if let Some(ordner) = &befehl.ordner {
             aufruf.current_dir(ordner);
         }
         if let Some(umgebung) = &befehl.umgebung {
             aufruf.env_clear().envs(umgebung.iter().map(|(name, wert)| (name, wert)));
         }
+        Ok(aufruf)
+    }
+
+    fn gruppe_beenden(kind: &mut std::process::Child) {
+        let gruppe = format!("-{}", kind.id());
+        let senden = |signal: &str| Befehl::neu(["kill", signal, "--", &gruppe]).mit_zeit(Self::ABWARTEN).roh(&Prozesse).is_ok_and(|ausgabe| ausgabe.code == 0);
+        if senden("-TERM") {
+            std::thread::sleep(Self::GNADENFRIST);
+            senden("-KILL");
+        }
+        let ende = Instant::now() + Self::ABWARTEN;
+        while matches!(kind.try_wait(), Ok(None)) && Instant::now() < ende {
+            std::thread::sleep(Self::TAKT);
+        }
+    }
+
+    fn zeilen(rohr: impl io::Read + Send + 'static, sender: std::sync::mpsc::Sender<String>) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut rohr = io::BufReader::new(rohr);
+            let mut puffer = Vec::new();
+            loop {
+                puffer.clear();
+                match rohr.read_until(b'\n', &mut puffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if sender.send(String::from_utf8_lossy(&puffer).into_owned()).is_err() => break,
+                    Ok(_) => {}
+                }
+            }
+        })
+    }
+}
+
+impl Prozess for Prozesse {
+    fn stroemen(&self, befehl: &Befehl, zeile: &mut dyn FnMut(&str)) -> Result<Ausgabe, Fehlschlag> {
+        use std::{os::unix::process::CommandExt as _, process::Stdio, sync::mpsc};
+        let start = |grund: String| Fehlschlag::Start { kopf: befehl.kopf(), grund };
+        let mut aufruf = Self::vorbereiten(befehl)?;
+        aufruf.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
+        let mut kind = aufruf.spawn().map_err(|fehler| start(fehler.to_string()))?;
+        let (sender, empfaenger) = mpsc::channel();
+        let mut leser = kind.stdout.take().map(|rohr| Self::zeilen(rohr, sender));
+        let ende = Instant::now() + befehl.zeit;
+        let status = loop {
+            match kind.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() >= ende => break None,
+                Ok(None) => {}
+                Err(grund) => {
+                    Self::gruppe_beenden(&mut kind);
+                    return Err(start(grund.to_string()));
+                }
+            }
+            let warten = Self::TAKT.min(ende.saturating_duration_since(Instant::now()));
+            match empfaenger.recv_timeout(warten) {
+                Ok(text) => zeile(&text),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(warten),
+            }
+        };
+        Self::gruppe_beenden(&mut kind);
+        let frist = Instant::now() + Self::NACHLESEN;
+        let mut fertig = false;
+        while !fertig {
+            match empfaenger.recv_timeout(frist.saturating_duration_since(Instant::now())) {
+                Ok(text) => zeile(&text),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(leser) = leser.take() {
+                        let _ = leser.join();
+                    }
+                    fertig = true;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => fertig = true,
+            }
+        }
+        match status {
+            Some(status) => Ok(Ausgabe { code: Self::code(status), aus: String::new(), fehler: String::new() }),
+            None => Err(Fehlschlag::Zeit { kopf: befehl.kopf(), wo: befehl.wo(), sekunden: befehl.zeit.as_secs() }),
+        }
+    }
+
+    fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+        use std::process::Stdio;
+        let start = |grund: String| Fehlschlag::Start { kopf: befehl.kopf(), grund };
+        let mut aufruf = Self::vorbereiten(befehl)?;
+        aufruf.stdin(if befehl.eingabe.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut kind = aufruf.spawn().map_err(|fehler| start(fehler.to_string()))?;
         let schreiber = kind.stdin.take().zip(befehl.eingabe.clone()).map(|(mut rohr, text)| {
             std::thread::spawn(move || {
@@ -3059,6 +3159,7 @@ struct KiFrage {
     ordner: PathBuf,
     werkzeuge: String,
     verboten: String,
+    verlauf: Option<PathBuf>,
 }
 
 impl Part for KiFrage {
@@ -3076,13 +3177,214 @@ impl Foundation for KiFrage {}
 #[cfg_attr(not(test), expect(dead_code))]
 impl KiFrage {
     fn neu(aufgabe: &str, runden: &str, auftrag: impl Into<String>, ordner: impl Into<PathBuf>) -> Result<Self, String> {
-        Ok(Self { modell: Modelltafel::fuer(aufgabe)?, runden: runden.to_owned(), auftrag: auftrag.into(), ordner: ordner.into(), werkzeuge: String::new(), verboten: String::new() })
+        Ok(Self { modell: Modelltafel::fuer(aufgabe)?, runden: runden.to_owned(), auftrag: auftrag.into(), ordner: ordner.into(), werkzeuge: String::new(), verboten: String::new(), verlauf: None })
     }
 
     fn mit_werkzeugen(mut self, werkzeuge: &str, verboten: &str) -> Self {
         werkzeuge.clone_into(&mut self.werkzeuge);
         verboten.clone_into(&mut self.verboten);
         self
+    }
+
+    fn mit_verlauf(mut self, verlauf: impl Into<PathBuf>) -> Self {
+        self.verlauf = Some(verlauf.into());
+        self
+    }
+}
+
+struct Strom {
+    modell: &'static str,
+    verlauf: Option<PathBuf>,
+    roh: Option<PathBuf>,
+    ergebnis: Option<JsonWert>,
+}
+
+impl Part for Strom {
+    type Level = Tier<1>;
+    const NAME: &'static str = "Strom";
+}
+
+impl Foundation for Strom {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Strom {
+    const ROH: &'static str = "strom.jsonl";
+    const DENKT: usize = 700;
+    const SCHRITT: usize = 300;
+    const KI_ORDNER: &'static str = "/srv/pruef/ki/";
+    const WOERTER: &'static [(&'static str, &'static str)] =
+        &[("Read", "liest"), ("Edit", "ändert"), ("MultiEdit", "ändert"), ("Write", "schreibt"), ("Bash", "führt aus"), ("Grep", "sucht"), ("Glob", "sucht Dateien"), ("TodoWrite", "plant")];
+    const ZIELE: &'static [&'static str] = &["file_path", "command", "pattern", "path"];
+    const LIMIT: &'static [&'static str] = &["usage limit", "spend limit", "spending limit", "credit balance", "regain access"];
+    const KNAPP: &'static str = "insufficient";
+    const GUTHABEN: &'static str = "credit";
+    const ABSTAND: usize = 20;
+
+    fn neu(modell: &'static str, verlauf: Option<&Path>) -> Self {
+        let roh = verlauf.map(|verlauf| verlauf.with_file_name(Self::ROH)).filter(|roh| match fs::OpenOptions::new().create(true).append(true).open(roh) {
+            Ok(_) => true,
+            Err(grund) => {
+                Self::log("rohprotokoll", &[("wo", &roh.to_string_lossy()), ("ergebnis", &format!("Rohprotokoll nicht anlegbar: {grund}"))]);
+                false
+            }
+        });
+        Self { modell, verlauf: verlauf.map(Path::to_path_buf), roh, ergebnis: None }
+    }
+
+    fn tafel(paare: Vec<(&str, JsonWert)>) -> JsonWert {
+        JsonWert::Tafel(paare.into_iter().map(|(name, wert)| (name.to_owned(), wert)).collect())
+    }
+
+    fn zeile(&mut self, zeile: &str) {
+        let ereignis = JsonLeser::lesen(zeile.as_bytes()).ok();
+        if let Some(roh) = &self.roh {
+            let inhalt = ereignis.clone().unwrap_or_else(|| Self::tafel(vec![("roh", JsonWert::Text(zeile.trim_end_matches('\n').to_owned()))]));
+            let eintrag = Self::tafel(vec![("zeit", JsonWert::Komma(Uhr::jetzt())), ("modell", JsonWert::Text(self.modell.to_owned())), ("ereignis", inhalt)]);
+            if let Err(grund) = JsonSchreiber::anhaengen(roh, &eintrag) {
+                Self::log("rohprotokoll", &[("wo", &roh.to_string_lossy()), ("ergebnis", &format!("Rohprotokoll unterbrochen: {grund}"))]);
+                self.roh = None;
+            }
+        }
+        let Some(ereignis) = ereignis else { return };
+        match ereignis.feld("type") {
+            Some(JsonWert::Text(art)) if art == "result" => self.ergebnis = Some(ereignis),
+            Some(JsonWert::Text(art)) if art == "assistant" && self.verlauf.is_some() => self.bloecke(&ereignis),
+            _ => {}
+        }
+    }
+
+    fn bloecke(&self, ereignis: &JsonWert) {
+        let nachricht = ereignis.feld("message").filter(|nachricht| KiAntwort::wahr(Some(nachricht)));
+        let Some(JsonWert::Liste(bloecke)) = nachricht.and_then(|nachricht| nachricht.feld("content")) else { return };
+        for block in bloecke {
+            match block.feld("type") {
+                Some(JsonWert::Text(art)) if art == "text" => {
+                    let text = Self::wort(block.feld("text"));
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        self.notieren("denkt", &Self::anfang(text, Self::DENKT));
+                    }
+                }
+                Some(JsonWert::Text(art)) if art == "tool_use" => self.notieren("tut", &Self::schritt(&Self::wort(block.feld("name")), block.feld("input"))),
+                _ => {}
+            }
+        }
+    }
+
+    fn wort(wert: Option<&JsonWert>) -> String {
+        match wert {
+            None => String::new(),
+            Some(JsonWert::Nichts) => "None".into(),
+            Some(JsonWert::Wahrheit(wahr)) => (if *wahr { "True" } else { "False" }).into(),
+            Some(JsonWert::Text(text)) => text.clone(),
+            Some(anders) => JsonSchreiber::ZEILE.text(anders),
+        }
+    }
+
+    fn anfang(text: &str, zeichen: usize) -> String {
+        text.chars().take(zeichen).collect()
+    }
+
+    fn schritt(name: &str, eingabe: Option<&JsonWert>) -> String {
+        let leer = JsonWert::Tafel(Vec::new());
+        let eingabe = eingabe.filter(|eingabe| KiAntwort::wahr(Some(eingabe))).unwrap_or(&leer);
+        if name == "TodoWrite" {
+            let aufgaben: Vec<String> = match eingabe.feld("todos") {
+                Some(JsonWert::Liste(eintraege)) => eintraege.iter().map(|eintrag| Self::wort(eintrag.feld("content"))).collect(),
+                _ => Vec::new(),
+            };
+            return format!("plant: {}", Self::anfang(&aufgaben.join("; "), Self::SCHRITT));
+        }
+        let ziel = Self::ZIELE.iter().find_map(|feld| eingabe.feld(feld).filter(|wert| KiAntwort::wahr(Some(wert)))).map(|wert| Self::wort(Some(wert))).unwrap_or_default();
+        let wort = Self::WOERTER.iter().find(|(werkzeug, _)| *werkzeug == name).map_or(name, |(_, wort)| wort);
+        Self::anfang(&format!("{wort} {}", Self::ohne_ki_ordner(&ziel)), Self::SCHRITT)
+    }
+
+    fn ohne_ki_ordner(text: &str) -> String {
+        let mut aus = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(stelle) = rest.find(Self::KI_ORDNER) {
+            let nach = &rest[stelle + Self::KI_ORDNER.len()..];
+            let lauf = nach.find(|zeichen: char| zeichen == '/' || zeichen.is_whitespace()).unwrap_or(nach.len());
+            if lauf > 0 && nach[lauf..].starts_with('/') {
+                aus.push_str(&rest[..stelle]);
+                rest = &nach[lauf + 1..];
+            } else {
+                let weiter = stelle + Self::KI_ORDNER.chars().next().map_or(1, char::len_utf8);
+                aus.push_str(&rest[..weiter]);
+                rest = &rest[weiter..];
+            }
+        }
+        aus.push_str(rest);
+        aus
+    }
+
+    fn notieren(&self, art: &str, text: &str) {
+        if let Some(verlauf) = &self.verlauf {
+            let eintrag = Self::tafel(vec![
+                ("zeit", JsonWert::Komma(Uhr::jetzt())),
+                ("modell", JsonWert::Text(self.modell.to_owned())),
+                ("art", JsonWert::Text(art.to_owned())),
+                ("text", JsonWert::Text(text.to_owned())),
+            ]);
+            let _ = JsonSchreiber::anhaengen(verlauf, &eintrag);
+        }
+    }
+
+    fn feld(&self, name: &str) -> Option<&JsonWert> {
+        self.ergebnis.as_ref().and_then(|ereignis| ereignis.feld(name))
+    }
+
+    fn text(&self) -> String {
+        match self.feld("result") {
+            Some(JsonWert::Text(text)) => text.clone(),
+            Some(zahl @ (JsonWert::Ganz(_) | JsonWert::Komma(_))) if KiAntwort::wahr(Some(zahl)) => JsonSchreiber::ZEILE.text(zahl),
+            _ => String::new(),
+        }
+    }
+
+    fn kosten(&self) -> f64 {
+        let kosten = match self.feld("total_cost_usd") {
+            Some(JsonWert::Komma(zahl)) => *zahl,
+            Some(JsonWert::Ganz(ziffern) | JsonWert::Text(ziffern)) => ziffern.trim().parse().unwrap_or(0.0),
+            _ => 0.0,
+        };
+        if kosten.is_finite() { kosten } else { 0.0 }
+    }
+
+    fn limit(text: &str) -> bool {
+        let klein: Vec<char> = text.chars().map(|zeichen| zeichen.to_lowercase().next().unwrap_or(zeichen)).collect();
+        let ab = |stelle: usize, muster: &str| muster.chars().enumerate().all(|(weiter, zeichen)| klein.get(stelle + weiter) == Some(&zeichen));
+        let knapp = Self::KNAPP.chars().count();
+        (0..klein.len()).any(|stelle| {
+            Self::LIMIT.iter().any(|muster| ab(stelle, muster))
+                || (ab(stelle, Self::KNAPP)
+                    && (0..=Self::ABSTAND)
+                        .take_while(|abstand| *abstand == 0 || klein.get(stelle + knapp + abstand - 1).is_some_and(|zeichen| *zeichen != '\n'))
+                        .any(|abstand| ab(stelle + knapp + abstand, Self::GUTHABEN)))
+        })
+    }
+
+    fn antwort(&self, code: Option<i32>, frage: &KiFrage) -> KiAntwort {
+        let text = self.text();
+        let fehler = KiAntwort::wahr(self.feld("is_error"));
+        let gescheitert = fehler || code != Some(0);
+        let limit = (gescheitert && Self::limit(&text)).then(|| text.clone());
+        let rundenlimit = matches!(self.feld("subtype"), Some(JsonWert::Text(art)) if art == KiAntwort::RUNDENLIMIT);
+        let text = match code {
+            None => format!(
+                "{} hat das Zeitlimit von {} Minuten überschritten. Alles, was die KI gestartet hatte, wurde beendet. Ihre Änderungen bis dahin bleiben erhalten.",
+                frage.modell,
+                KiAntwort::ZEIT.as_secs() / 60
+            ),
+            Some(_) if text.is_empty() && rundenlimit => format!(
+                "{} hat das Rundenlimit von {} Schritten erreicht, bevor die Arbeit fertig war. Die Änderungen bis dahin sind gesichert, der nächste Versuch macht dort weiter.",
+                frage.modell, frage.runden
+            ),
+            Some(code) if text.is_empty() => format!("Keine Antwort (Claude Code endete mit Code {code})."),
+            Some(_) => text,
+        };
+        KiAntwort { text, kosten: self.kosten(), gescheitert, limit }
     }
 }
 
@@ -3093,48 +3395,22 @@ struct KiAntwort {
     text: String,
     kosten: f64,
     gescheitert: bool,
+    limit: Option<String>,
 }
 
 #[cfg_attr(not(test), expect(dead_code))]
 impl KiAntwort {
     const RUNDENLIMIT: &'static str = "error_max_turns";
+    const ZEIT: Duration = Duration::from_secs(45 * 60);
 
     fn gescheitert(text: String) -> Self {
-        Self { text, kosten: 0.0, gescheitert: true }
+        Self { text, kosten: 0.0, gescheitert: true, limit: None }
     }
 
     fn strom(aus: &str, code: i32, frage: &KiFrage) -> Self {
-        let mut ergebnis = None;
-        for zeile in aus.lines() {
-            let Ok(ereignis) = JsonLeser::lesen(zeile.as_bytes()) else { continue };
-            if matches!(ereignis.feld("type"), Some(JsonWert::Text(art)) if art == "result") {
-                ergebnis = Some(ereignis);
-            }
-        }
-        let feld = |name: &str| ergebnis.as_ref().and_then(|ereignis| ereignis.feld(name));
-        let text = match feld("result") {
-            Some(JsonWert::Text(text)) => text.clone(),
-            Some(zahl @ (JsonWert::Ganz(_) | JsonWert::Komma(_))) if Self::wahr(Some(zahl)) => JsonSchreiber::ZEILE.text(zahl),
-            _ => String::new(),
-        };
-        let kosten = match feld("total_cost_usd") {
-            Some(JsonWert::Komma(zahl)) => *zahl,
-            Some(JsonWert::Ganz(ziffern) | JsonWert::Text(ziffern)) => ziffern.trim().parse().unwrap_or(0.0),
-            _ => 0.0,
-        };
-        let fehler = Self::wahr(feld("is_error"));
-        let rundenlimit = matches!(feld("subtype"), Some(JsonWert::Text(art)) if art == Self::RUNDENLIMIT);
-        let text = if text.is_empty() && rundenlimit {
-            format!(
-                "{} hat das Rundenlimit von {} Schritten erreicht, bevor die Arbeit fertig war. Die Änderungen bis dahin sind gesichert, der nächste Versuch macht dort weiter.",
-                frage.modell, frage.runden
-            )
-        } else if text.is_empty() {
-            format!("Keine Antwort (Claude Code endete mit Code {code}).")
-        } else {
-            text
-        };
-        Self { text, kosten: if kosten.is_finite() { kosten } else { 0.0 }, gescheitert: fehler || code != 0 }
+        let mut strom = Strom::neu(frage.modell, None);
+        aus.lines().for_each(|zeile| strom.zeile(zeile));
+        strom.antwort(Some(code), frage)
     }
 
     fn wahr(wert: Option<&JsonWert>) -> bool {
@@ -3177,7 +3453,7 @@ impl Claude {
 
 #[cfg_attr(not(test), expect(dead_code))]
 impl<P: Prozess> Claude<P> {
-    const ZEIT: Duration = Duration::from_secs(45 * 60);
+    const ZEIT: Duration = KiAntwort::ZEIT;
     const SCHLUESSEL: &'static str = "ANTHROPIC_API_KEY";
     const STILL: &'static [(&'static str, &'static str)] = &[("DISABLE_AUTOUPDATER", "1"), ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")];
 
@@ -3190,7 +3466,7 @@ impl<P: Prozess> Claude<P> {
         let mut umgebung: Vec<(OsString, OsString)> = umgebung.into_iter().filter(|(name, _)| !eigen(name)).collect();
         umgebung.push((Self::SCHLUESSEL.into(), schluessel.into()));
         umgebung.extend(Self::STILL.iter().map(|(name, wert)| (OsString::from(name), OsString::from(wert))));
-        let mut argumente: Vec<OsString> = vec![self.programm.clone().into()];
+        let mut argumente: Vec<OsString> = vec![self.programm.clone().into(), "-p".into(), format!("{}{}", Sprache::vorspann(&frage.ordner), frage.auftrag).into()];
         argumente.extend(["--model", frage.modell, "--max-turns", &frage.runden, "--output-format", "stream-json", "--verbose"].map(OsString::from));
         if !frage.werkzeuge.is_empty() {
             argumente.extend(["--allowedTools", &frage.werkzeuge].map(OsString::from));
@@ -3198,8 +3474,36 @@ impl<P: Prozess> Claude<P> {
         if !frage.verboten.is_empty() {
             argumente.extend(["--disallowedTools", &frage.verboten].map(OsString::from));
         }
-        argumente.extend([OsString::from("-p"), format!("{}{}", Sprache::vorspann(&frage.ordner), frage.auftrag).into()]);
         Befehl::neu(argumente).im(&frage.ordner).mit_umgebung(umgebung).mit_zeit(Self::ZEIT)
+    }
+
+    fn gross(modell: &str) -> String {
+        let mut zeichen = modell.chars();
+        zeichen.next().map(|erstes| erstes.to_uppercase().chain(zeichen.flat_map(char::to_lowercase)).collect()).unwrap_or_default()
+    }
+
+    fn mitlesen(&self, frage: &KiFrage, schluessel: &str) -> KiAntwort {
+        let mut strom = Strom::neu(frage.modell, frage.verlauf.as_deref());
+        let gross = Self::gross(frage.modell);
+        let mut begonnen = false;
+        let ergebnis = self.befehl(frage, schluessel, env::vars_os()).strom(&self.prozess, &mut |zeile| {
+            if !begonnen {
+                strom.notieren("start", &format!("{gross} beginnt"));
+                begonnen = true;
+            }
+            strom.zeile(zeile);
+        });
+        let (antwort, zeitlimit) = match ergebnis {
+            Ok(ausgabe) => (strom.antwort(Some(ausgabe.code), frage), ""),
+            Err(Fehlschlag::Zeit { .. }) => (strom.antwort(None, frage), ", Zeitlimit erreicht"),
+            Err(Fehlschlag::Start { grund, .. }) => return KiAntwort::gescheitert(format!("Claude Code ließ sich nicht starten: {grund}")),
+            Err(anders) => return KiAntwort::gescheitert(anders.to_string()),
+        };
+        if !begonnen {
+            strom.notieren("start", &format!("{gross} beginnt"));
+        }
+        strom.notieren("ende", &format!("{gross} ist fertig ({:.2} $){zeitlimit}", antwort.kosten));
+        antwort
     }
 }
 
@@ -3209,16 +3513,7 @@ impl<P: Prozess> Ki for Claude<P> {
         let gebrochen = frage.broken();
         let antwort = if gebrochen.is_empty() {
             Log::verbergen(schluessel);
-            match self.befehl(frage, schluessel, env::vars_os()).roh(&self.prozess) {
-                Ok(ausgabe) => KiAntwort::strom(&ausgabe.aus, ausgabe.code, frage),
-                Err(Fehlschlag::Zeit { .. }) => KiAntwort::gescheitert(format!(
-                    "{} hat das Zeitlimit von {} Minuten überschritten. Alles, was die KI gestartet hatte, wurde beendet. Ihre Änderungen bis dahin bleiben erhalten.",
-                    frage.modell,
-                    Self::ZEIT.as_secs() / 60
-                )),
-                Err(Fehlschlag::Start { grund, .. }) => KiAntwort::gescheitert(format!("Claude Code ließ sich nicht starten: {grund}")),
-                Err(anders) => KiAntwort::gescheitert(anders.to_string()),
-            }
+            self.mitlesen(frage, schluessel)
         } else {
             KiAntwort::gescheitert(format!("Auftrag an die KI abgelehnt: {}", gebrochen.join("; ")))
         };
@@ -4904,6 +5199,125 @@ impl Projekt {
                 }
             }
         }
+    }
+}
+
+struct KiHilfe<K: Ki = Claude> {
+    ki: K,
+    schluessel: PathBuf,
+    sperre: PathBuf,
+    jetzt: fn() -> f64,
+}
+
+impl<K: Ki> Part for KiHilfe<K> {
+    type Level = Tier<3>;
+    const NAME: &'static str = "KiHilfe";
+}
+
+impl<K: Ki> Domain for KiHilfe<K> {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl KiHilfe {
+    fn neu(ort: &Ort) -> Self {
+        Self::mit(Claude::neu(), ort.schluessel(), PathBuf::from(Ort::ANTHROPIC_SPERRE), Uhr::jetzt)
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<K: Ki> KiHilfe<K> {
+    const NEUER_TAG: f64 = 86_400.0;
+    const WERKZEUGE: &'static str = "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*)";
+    const SCHLUESSELDATEI: &'static str = "anthropic-key";
+    const PROJEKTE: &'static str = "projekte";
+    const MELDUNG: usize = 500;
+    const KURZ: usize = 300;
+    const RECHT: u32 = 0o644;
+
+    fn mit(ki: K, schluessel: PathBuf, sperre: PathBuf, jetzt: fn() -> f64) -> Self {
+        Self { ki, schluessel, sperre, jetzt }
+    }
+
+    fn schluessel(&self, kennung: Option<&str>) -> Option<String> {
+        let eigen = kennung.and_then(|kennung| self.schluessel.parent().map(|ordner| ordner.join(Self::PROJEKTE).join(kennung).join(Self::SCHLUESSELDATEI)));
+        eigen.into_iter().chain([self.schluessel.clone()]).find_map(|pfad| fs::read_to_string(pfad).ok()).map(|text| text.trim().to_owned())
+    }
+
+    fn fragen(&self, frage: &KiFrage, schluessel: &str, kasse: &mut KiKasse, reparatur: bool) -> KiAntwort {
+        let beginn = Instant::now();
+        Log::verbergen(schluessel);
+        let antwort = self.ki.fragen(frage, schluessel);
+        if let Some(meldung) = &antwort.limit {
+            self.anthropic_sperren(meldung);
+        }
+        let buchung = match kasse.buchen(antwort.kosten, reparatur) {
+            Ok(()) => "gebucht".to_owned(),
+            Err(grund) => format!("nicht gebucht: {grund}"),
+        };
+        Self::log(
+            "fragen",
+            &[
+                ("modell", frage.modell),
+                ("runden", &frage.runden),
+                ("wo", &frage.ordner.to_string_lossy()),
+                ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())),
+                ("kosten", &format!("{:.4} $", antwort.kosten)),
+                ("kasse", &buchung),
+                ("reparatur", if reparatur { "ja" } else { "nein" }),
+                ("ergebnis", if antwort.gescheitert { "gescheitert" } else { "fertig" }),
+            ],
+        );
+        antwort
+    }
+
+    fn anfang(text: &str, zeichen: usize) -> String {
+        text.chars().take(zeichen).collect()
+    }
+
+    fn anthropic_sperren(&self, meldung: &str) -> String {
+        let bis = (self.jetzt)() + Self::NEUER_TAG;
+        let inhalt = JsonWert::Tafel(vec![("bis".to_owned(), JsonWert::Komma(bis)), ("meldung".to_owned(), JsonWert::Text(Self::anfang(meldung, Self::MELDUNG)))]);
+        let zwischen = self.sperre.with_extension("tmp");
+        let abgelegt = fs::write(&zwischen, JsonSchreiber::ZEILE.text(&inhalt))
+            .and_then(|()| fs::set_permissions(&zwischen, fs::Permissions::from_mode(Self::RECHT)))
+            .and_then(|()| fs::rename(&zwischen, &self.sperre));
+        if let Err(grund) = abgelegt {
+            Self::log("anthropic_sperre", &[("wo", &self.sperre.to_string_lossy()), ("ergebnis", &format!("Anthropic-Sperre nicht gespeichert: {grund}"))]);
+        }
+        let text = format!(
+            "Anthropic lehnt ab, das Limit in der Claude Console ist erreicht: {} Die Werft pausiert und versucht es jeden Tag einmal neu, nächster Versuch {}.",
+            Self::anfang(meldung, Self::KURZ),
+            Uhr::text(bis)
+        );
+        Self::log("anthropic_gesperrt", &[("wo", &self.sperre.to_string_lossy()), ("ergebnis", &text)]);
+        text
+    }
+
+    fn bis(wert: Option<&JsonWert>) -> f64 {
+        match wert {
+            Some(JsonWert::Komma(zahl)) => *zahl,
+            Some(JsonWert::Ganz(ziffern) | JsonWert::Text(ziffern)) => ziffern.trim().parse().unwrap_or(0.0),
+            Some(JsonWert::Wahrheit(true)) => 1.0,
+            _ => 0.0,
+        }
+    }
+
+    fn anthropic_gesperrt(&self) -> Option<String> {
+        let sperre = JsonLeser::lesen(&fs::read(&self.sperre).ok()?).ok()?;
+        let bis = Self::bis(sperre.feld("bis"));
+        if bis <= (self.jetzt)() {
+            return None;
+        }
+        Some(format!("Das Limit in der Claude Console ist erreicht. Die Werft versucht es jeden Tag einmal neu, nächster Versuch {}.", Uhr::text(bis)))
+    }
+
+    fn hindernis(&self, projekt: &Projekt, kasse: &KiKasse, liste: &Projektliste, console: &JsonWert) -> Option<String> {
+        if !projekt.regeln_sichern() {
+            return Some(format!(
+                "Für {} gibt es kein Regelwerk (CLAUDE.md auf dem Tower). Ohne Regeln arbeitet die KI nicht. Lege es in der Karte Regeln an, danach geht es von selbst weiter.",
+                projekt.titel()
+            ));
+        }
+        self.anthropic_gesperrt().or_else(|| kasse.sperre(liste, console, true))
     }
 }
 
@@ -10731,6 +11145,32 @@ mod tests {
         }
 
         #[test]
+        fn befehl_stroemt_zeilen_und_beendet_die_ganze_gruppe() {
+            let prozesse = Prozesse;
+            let mut gesehen = Vec::new();
+            let fertig = Befehl::neu(["sh", "-c", "echo eins; echo zwei >&2; printf 'drei'; exit 4"]).strom(&prozesse, &mut |zeile| gesehen.push(zeile.to_owned()));
+            assert_eq!(fertig.map(|ausgabe| ausgabe.code).ok(), Some(4));
+            assert_eq!(gesehen, ["eins\n", "drei"], "Zeilen wie Pythons stdout-Iteration, stderr verworfen");
+            let mut gesehen = Vec::new();
+            let beginn = Instant::now();
+            let zeit = Befehl::neu(["sh", "-c", "sleep 60 & echo $!; wait"]).mit_zeit(Duration::from_millis(300)).strom(&prozesse, &mut |zeile| gesehen.push(zeile.trim().to_owned()));
+            assert!(matches!(zeit, Err(Fehlschlag::Zeit { .. })), "Zeitgrenze gemeldet");
+            assert!(beginn.elapsed() < Duration::from_secs(20));
+            let enkel: u32 = gesehen.first().and_then(|zeile| zeile.parse().ok()).expect("Prozessnummer des Enkels");
+            let lebt = || fs::read_to_string(format!("/proc/{enkel}/stat")).is_ok_and(|stat| !stat.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')));
+            let frist = Instant::now() + Duration::from_secs(5);
+            while lebt() && Instant::now() < frist {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!lebt(), "auch der Enkel der Prozessgruppe ist beendet wie os.killpg");
+            let start = Befehl::neu(["werft-gibt-es-nicht"]).strom(&prozesse, &mut |_| {});
+            assert!(matches!(start, Err(Fehlschlag::Start { .. })));
+            let mut attrappe_zeilen = Vec::new();
+            assert!(Befehl::neu(["x"]).strom(&attrappe(0), &mut |zeile| attrappe_zeilen.push(zeile.to_owned())).is_ok());
+            assert_eq!(attrappe_zeilen, [" fertig "], "Attrappen strömen ihre Ausgabe zeilenweise");
+        }
+
+        #[test]
         fn befehl_protokolliert_was_wo_dauer_ergebnis() {
             let (ergebnis, text) = mitschreiben(|| Befehl::neu(["git", "-C", "/srv/x", "status"]).im("/srv/x").ausfuehren(&attrappe(0)));
             assert_eq!(ergebnis.ok().as_deref(), Some("fertig"));
@@ -11112,7 +11552,7 @@ mod tests {
 
     impl Kiattrappe {
         fn mit(antworten: &[(&str, f64)]) -> Self {
-            let antworten = antworten.iter().map(|(text, kosten)| crate::KiAntwort { text: (*text).to_owned(), kosten: *kosten, gescheitert: false }).collect();
+            let antworten = antworten.iter().map(|(text, kosten)| crate::KiAntwort { text: (*text).to_owned(), kosten: *kosten, gescheitert: false, limit: None }).collect();
             Self { antworten: std::sync::Mutex::new(antworten), fragen: std::sync::Mutex::new(Vec::new()) }
         }
 
@@ -12439,6 +12879,87 @@ mod tests {
                 if code != 0 {
                     assert!(antwort.gescheitert, "Runde {runde}");
                 }
+            }
+        }
+
+        #[test]
+        fn ki_strom_schreibt_rohprotokoll_und_verlauf_fuer_zufaellige_zeilen() {
+            let wurzel = crate::tests::ordner("leser-ki-strom");
+            let frage = crate::KiFrage::neu("bauen", "100", "Bau.", "/tmp").expect("Frage");
+            let mut dice = Dice::new(0x5EED_57A0);
+            for runde in 0..Dice::rounds(150) {
+                let verlauf = wurzel.join(format!("{runde}")).join("verlauf.jsonl");
+                fs::create_dir_all(verlauf.parent().expect("Ordner")).expect("Ordner");
+                let mut strom = crate::Strom::neu("opus", Some(&verlauf));
+                let zeilen: Vec<String> = (0..dice.bis(8))
+                    .map(|_| match dice.bis(5) {
+                        0 => zufallstext(&mut dice, 60),
+                        1 => format!("{{\"type\": \"assistant\", \"message\": {{\"content\": [{{\"type\": \"text\", \"text\": {}}}]}}}}", zufallswert(&mut dice)),
+                        2 => format!(
+                            "{{\"type\": \"assistant\", \"message\": {{\"content\": [{{\"type\": \"tool_use\", \"name\": {}, \"input\": {{\"file_path\": {}, \"todos\": {}}}}}]}}}}",
+                            zufallswert(&mut dice),
+                            zufallswert(&mut dice),
+                            zufallswert(&mut dice)
+                        ),
+                        3 => format!("{{\"type\": \"assistant\", \"message\": {}}}", zufallswert(&mut dice)),
+                        _ => format!("{{\"type\": \"result\", \"result\": {}, \"total_cost_usd\": {}, \"is_error\": {}}}", zufallswert(&mut dice), zufallswert(&mut dice), zufallswert(&mut dice)),
+                    })
+                    .collect::<Vec<String>>()
+                    .into_iter()
+                    .map(|zeile| String::from_utf8_lossy(&verderben(&mut dice, zeile.into_bytes())).replace(['\n', '\r'], " "))
+                    .collect();
+                for zeile in &zeilen {
+                    strom.zeile(&format!("{zeile}\n"));
+                }
+                let roh = fs::read_to_string(verlauf.with_file_name("strom.jsonl")).expect("strom.jsonl");
+                assert_eq!(roh.lines().count(), zeilen.len(), "Runde {runde}: eine Zeile je Ereignis wie Python");
+                for (eintrag, zeile) in roh.lines().zip(&zeilen) {
+                    let eintrag = JsonLeser::lesen(eintrag.as_bytes()).expect("gültiges JSON");
+                    assert!(matches!(eintrag.feld("zeit"), Some(JsonWert::Komma(_))), "Runde {runde}");
+                    assert_eq!(eintrag.feld("modell"), Some(&JsonWert::Text("opus".into())), "Runde {runde}");
+                    match JsonLeser::lesen(zeile.as_bytes()) {
+                        Ok(ereignis) => assert_eq!(eintrag.feld("ereignis"), Some(&ereignis), "Runde {runde}"),
+                        Err(_) => assert_eq!(eintrag.feld("ereignis").and_then(|roh| roh.feld("roh")), Some(&JsonWert::Text(zeile.clone())), "Runde {runde}"),
+                    }
+                }
+                for eintrag in fs::read_to_string(&verlauf).unwrap_or_default().lines() {
+                    let eintrag = JsonLeser::lesen(eintrag.as_bytes()).expect("Verlauf ist JSON");
+                    let Some(JsonWert::Text(text)) = eintrag.feld("text") else { panic!("Runde {runde}: Text im Verlauf") };
+                    assert!(text.chars().count() <= 700, "Runde {runde}: höchstens 700 Zeichen");
+                    assert!(matches!(eintrag.feld("art"), Some(JsonWert::Text(art)) if art == "denkt" || art == "tut"), "Runde {runde}");
+                }
+                let antwort = strom.antwort(Some(dice.bis(2) as i32), &frage);
+                assert!(!antwort.text.is_empty() && antwort.kosten.is_finite(), "Runde {runde}");
+                assert!(antwort.limit.is_none() || antwort.gescheitert, "Runde {runde}: Sperre nur bei Fehler");
+                assert!(strom.antwort(None, &frage).gescheitert, "Runde {runde}: Zeitgrenze ist immer gescheitert");
+            }
+            fs::remove_dir_all(&wurzel).expect("aufräumen");
+        }
+
+        #[test]
+        fn ki_limit_muster_wie_python_auf_zufaelligen_texten() {
+            for (text, erwartet) in [
+                ("Your credit balance is too low", true),
+                ("USAGE LIMIT reached", true),
+                ("spend limit", true),
+                ("Spending Limit", true),
+                ("You will regain access at 5pm", true),
+                ("insufficientcredit", true),
+                ("insufficient API credit", true),
+                (&format!("insufficient{}credit", "x".repeat(20)), true),
+                (&format!("insufficient{}credit", "x".repeat(21)), false),
+                ("insufficient\ncredit", false),
+                ("usage  limit", false),
+                ("alles grün", false),
+            ] {
+                assert_eq!(crate::Strom::limit(text), erwartet, "{text:?}");
+            }
+            let mut dice = Dice::new(0x5EED_1131);
+            for _ in 0..Dice::rounds(2_000) {
+                let text = zufallstext(&mut dice, 80);
+                let mit = format!("{text}usage limit{text}");
+                assert!(crate::Strom::limit(&mit), "{mit:?}");
+                let _ = crate::Strom::limit(&text);
             }
         }
 
@@ -14061,12 +14582,13 @@ mod tests {
                 cell::RefCell,
                 ffi::OsString,
                 fs,
+                os::unix::fs::PermissionsExt as _,
                 path::{Path, PathBuf},
                 time::Duration,
             };
 
             use crate::{
-                Anweisungen, Ausgabe, Befehl, Claude, Console, ConsoleBefehl, Fehlschlag, Foundation, Ki, KiAntwort, KiFrage, Modelltafel, Part, Prozess, Tier, Warteschlange, Werft,
+                Anweisungen, Ausgabe, Befehl, Claude, Console, ConsoleBefehl, Fehlschlag, Foundation, Ki, KiAntwort, KiFrage, KiHilfe, KiKasse, Modelltafel, Part, Prozess, Tier, Warteschlange, Werft,
                 tests::{Kiattrappe, Netzattrappe, fundament::mitschreiben},
             };
 
@@ -14124,6 +14646,11 @@ mod tests {
                 assert_eq!(Anweisungen::neu().datei, Path::new("/srv/seite/anweisungen.json"));
                 assert_eq!(Warteschlange::neu().datei, Path::new("/srv/pruef/strecke/warteschlange.json"));
                 assert_eq!(Claude::neu().programm, Path::new("/usr/local/lib/strecke/claude"));
+                let ort = crate::Ort::aus(Some("/srv/pruef".into()), None, PathBuf::from("/opt/strecke")).expect("Ort");
+                let hilfe = KiHilfe::neu(&ort);
+                assert_eq!(hilfe.sperre, Path::new("/srv/pruef/strecke/anthropic-sperre.json"), "Ort.ANTHROPIC_SPERRE");
+                assert_eq!(hilfe.schluessel, Path::new("/srv/pruef/.config/pruef/anthropic-key"), "Ort.SCHLUESSEL");
+                assert_eq!(hilfe.ki.programm, Path::new("/usr/local/lib/strecke/claude"));
             }
 
             fn ueber_ki(ki: &impl Ki, frage: &KiFrage) -> KiAntwort {
@@ -14135,8 +14662,8 @@ mod tests {
                 let ki = Kiattrappe::mit(&[("erste", 0.25), ("zweite", 1.5)]);
                 let frage = |aufgabe: &str| KiFrage::neu(aufgabe, "3", format!("Frage für {aufgabe}"), "/tmp").expect("Frage");
                 let fragen = |ki: &Kiattrappe, aufgabe: &str| ueber_ki(ki, &frage(aufgabe));
-                assert_eq!(fragen(&ki, "sichten"), KiAntwort { text: "erste".into(), kosten: 0.25, gescheitert: false });
-                assert_eq!(fragen(&ki, "bauen"), KiAntwort { text: "zweite".into(), kosten: 1.5, gescheitert: false });
+                assert_eq!(fragen(&ki, "sichten"), KiAntwort { text: "erste".into(), kosten: 0.25, gescheitert: false, limit: None });
+                assert_eq!(fragen(&ki, "bauen"), KiAntwort { text: "zweite".into(), kosten: 1.5, gescheitert: false, limit: None });
                 assert!(fragen(&ki, "moment").gescheitert, "ohne vorbereitete Antwort gescheitert, nie ein echter Aufruf");
                 let modelle: Vec<String> = ki.fragen().into_iter().map(|(modell, _, auftrag, _)| format!("{modell}:{auftrag}")).collect();
                 assert_eq!(modelle, ["haiku:Frage für sichten", "opus:Frage für bauen", "sonnet:Frage für moment"]);
@@ -14187,13 +14714,15 @@ mod tests {
                 let ki = claude(Ok((0, STROM.into())));
                 let frage = KiFrage::neu("bauen", "100", "Bau den Teil.", &ordner).expect("Frage").mit_werkzeugen("Read,Edit", "Bash(git push:*)");
                 let (antwort, protokoll) = mitschreiben(|| ki.fragen(&frage, SCHLUESSEL));
-                assert_eq!(antwort, KiAntwort { text: "Fertig.\nERGEBNIS: GRÜN".into(), kosten: 1.2345, gescheitert: false });
+                assert_eq!(antwort, KiAntwort { text: "Fertig.\nERGEBNIS: GRÜN".into(), kosten: 1.2345, gescheitert: false, limit: None });
                 let aufrufe = ki.prozess.aufrufe.borrow();
                 let (argumente, umgebung, wo, zeit) = &aufrufe[0];
                 let vorspann = crate::Sprache::vorspann(&ordner);
                 assert!(vorspann.starts_with("Projektsprache: Rust."), "{vorspann}");
                 let erwartet = [
                     "/usr/local/lib/strecke/claude",
+                    "-p",
+                    &format!("{vorspann}Bau den Teil."),
                     "--model",
                     "opus",
                     "--max-turns",
@@ -14205,8 +14734,6 @@ mod tests {
                     "Read,Edit",
                     "--disallowedTools",
                     "Bash(git push:*)",
-                    "-p",
-                    &format!("{vorspann}Bau den Teil."),
                 ];
                 assert_eq!(argumente, &erwartet);
                 assert_eq!(wo.as_deref(), Some(ordner.as_path()));
@@ -14241,7 +14768,7 @@ mod tests {
                 );
                 assert!(antwort.gescheitert && antwort.kosten == 0.5);
                 let leer = claude(Ok((3, "Müll\n".into()))).fragen(&frage, SCHLUESSEL);
-                assert_eq!(leer, KiAntwort { text: "Keine Antwort (Claude Code endete mit Code 3).".into(), kosten: 0.0, gescheitert: true });
+                assert_eq!(leer, KiAntwort { text: "Keine Antwort (Claude Code endete mit Code 3).".into(), kosten: 0.0, gescheitert: true, limit: None });
                 let zeit = claude(Err("zeit")).fragen(&frage, SCHLUESSEL);
                 assert_eq!(zeit.text, "sonnet hat das Zeitlimit von 45 Minuten überschritten. Alles, was die KI gestartet hatte, wurde beendet. Ihre Änderungen bis dahin bleiben erhalten.");
                 assert!(zeit.gescheitert);
@@ -14254,6 +14781,218 @@ mod tests {
                 let gesperrt = claude(Ok((0, STROM.into())));
                 assert!(gesperrt.fragen(&kaputt, SCHLUESSEL).text.starts_with("Auftrag an die KI abgelehnt: Die Rundenzahl"));
                 assert!(gesperrt.prozess.aufrufe.borrow().is_empty(), "gebrochene Frage startet nichts");
+            }
+
+            const JETZT_HILFE: f64 = 1_796_807_730.5;
+
+            fn hilfe(wurzel: &Path, antwort: Result<(i32, String), &'static str>) -> KiHilfe<Claude<Kiprozess>> {
+                KiHilfe::mit(claude(antwort), wurzel.join(".config/pruef/anthropic-key"), wurzel.join("anthropic-sperre.json"), || JETZT_HILFE)
+            }
+
+            fn kasse(wurzel: &Path) -> KiKasse {
+                KiKasse::oeffnen(&wurzel.join("ki-kasse.json"), &[], "beispiel", JETZT_HILFE as i64)
+            }
+
+            fn zeilen(datei: &Path) -> Vec<crate::JsonWert> {
+                fs::read_to_string(datei).unwrap_or_default().lines().map(|zeile| crate::JsonLeser::lesen(zeile.as_bytes()).expect("JSON-Zeile")).collect()
+            }
+
+            fn feld(eintrag: &crate::JsonWert, name: &str) -> String {
+                match eintrag.feld(name) {
+                    Some(crate::JsonWert::Text(text)) => text.clone(),
+                    anders => format!("{anders:?}"),
+                }
+            }
+
+            #[test]
+            fn kihilfe_ruft_claude_wie_python_auf() {
+                let python = include_str!("../strecke/strecke.py");
+                for stelle in [
+                    "umgebung = dict(os.environ, ANTHROPIC_API_KEY=schluessel, DISABLE_AUTOUPDATER=\"1\",\n                        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=\"1\")",
+                    "befehl = [str(Ort.CLAUDE), \"-p\", Sprache.vorspann(ordner) + auftrag, \"--model\", modell, \"--max-turns\", runden,\n                  \"--output-format\", \"stream-json\", \"--verbose\"] \\\n            + ([\"--allowedTools\", werkzeuge] if werkzeuge else []) \\\n            + ([\"--disallowedTools\", verboten] if verboten else [])",
+                    "ZEIT = 45 * 60",
+                    "start_new_session=True",
+                    "os.killpg(prozess.pid, 15)\n            time.sleep(2)\n            os.killpg(prozess.pid, 9)",
+                ] {
+                    assert!(python.contains(stelle), "Python hat sich geändert: {stelle}");
+                }
+                assert_eq!((crate::Prozesse::GNADENFRIST, crate::Prozesse::ABWARTEN, crate::Prozesse::NACHLESEN), (Duration::from_secs(2), Duration::from_secs(10), Duration::from_secs(15)));
+                let wurzel = crate::tests::ordner("ki-hilfe-aufruf");
+                fs::write(wurzel.join("Cargo.toml"), "[package]\nname = \"x\"\n").expect("Cargo.toml");
+                let verlauf = wurzel.join("bericht/verlauf.jsonl");
+                fs::create_dir_all(verlauf.parent().expect("Ordner")).expect("Ordner");
+                let strom = format!(
+                    "{STROM}{}\n",
+                    "{\"type\": \"assistant\", \"message\": {\"content\": [{\"type\": \"tool_use\", \"name\": \"Read\", \"input\": {\"file_path\": \"/srv/pruef/ki/werft-1/src/main.rs\"}}, {\"type\": \"tool_use\", \"name\": \"TodoWrite\", \"input\": {\"todos\": [{\"content\": \"eins\"}, {\"content\": \"zwei\"}]}}]}}"
+                );
+                let ki = hilfe(&wurzel, Ok((0, strom)));
+                let mut kasse = kasse(&wurzel);
+                let frage = KiFrage::neu("bauen", "100", "Bau den Teil.", &wurzel).expect("Frage").mit_werkzeugen(crate::KiHilfe::<Claude>::WERKZEUGE, "Bash(git push:*)").mit_verlauf(&verlauf);
+                let (antwort, protokoll) = mitschreiben(|| ki.fragen(&frage, SCHLUESSEL, &mut kasse, true));
+                assert_eq!(antwort, KiAntwort { text: "Fertig.\nERGEBNIS: GRÜN".into(), kosten: 1.2345, gescheitert: false, limit: None });
+                let aufrufe = ki.ki.prozess.aufrufe.borrow();
+                let (argumente, umgebung, wo, zeit) = &aufrufe[0];
+                let vorspann = crate::Sprache::vorspann(&wurzel);
+                let erwartet = [
+                    "/usr/local/lib/strecke/claude",
+                    "-p",
+                    &format!("{vorspann}Bau den Teil."),
+                    "--model",
+                    "opus",
+                    "--max-turns",
+                    "100",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--allowedTools",
+                    "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*)",
+                    "--disallowedTools",
+                    "Bash(git push:*)",
+                ];
+                assert_eq!(argumente, &erwartet);
+                assert!(python.contains("WERKZEUGE = \"Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*)\""));
+                assert_eq!((wo.as_deref(), *zeit), (Some(wurzel.as_path()), Duration::from_secs(45 * 60)));
+                let wert = |name: &str| umgebung.iter().filter(|(eigen, _)| eigen == name).map(|(_, wert)| wert.as_str()).collect::<Vec<_>>();
+                assert_eq!((wert("ANTHROPIC_API_KEY"), wert("DISABLE_AUTOUPDATER"), wert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")), (vec![SCHLUESSEL], vec!["1"], vec!["1"]));
+                assert!((kasse.monat_kosten(Some("beispiel")) - 1.2345).abs() < 1e-9, "Kosten in KiKasse gebucht");
+                assert!((kasse.heute_reparaturen() - 1.0).abs() < 1e-9, "als Reparatur gebucht");
+                assert!(!protokoll.contains(SCHLUESSEL), "kein Schlüssel im Protokoll: {protokoll}");
+                assert!(
+                    protokoll.contains("KiHilfe fragen")
+                        && protokoll.contains("modell=opus")
+                        && protokoll.contains("kosten=1.2345 $")
+                        && protokoll.contains("kasse=gebucht")
+                        && protokoll.contains("dauer=")
+                        && protokoll.contains("ergebnis=fertig"),
+                    "{protokoll}"
+                );
+                let roh = crate::Log::roh("KiHilfe", "fragen", &[("wo", SCHLUESSEL)]);
+                assert!(!roh.broken().is_empty(), "Gegenprobe: ungereinigter Eintrag mit Schlüssel bricht die Regel");
+                let strom = zeilen(&wurzel.join("bericht/strom.jsonl"));
+                assert_eq!(strom.len(), 5, "jede Zeile im Rohprotokoll");
+                assert_eq!(strom[1].feld("ereignis").and_then(|ereignis| ereignis.feld("roh")), Some(&crate::JsonWert::Text("kein JSON".into())));
+                let notizen: Vec<(String, String)> = zeilen(&verlauf).iter().map(|eintrag| (feld(eintrag, "art"), feld(eintrag, "text"))).collect();
+                let erwartet: Vec<(String, String)> = [("start", "Opus beginnt"), ("denkt", "denke"), ("tut", "liest src/main.rs"), ("tut", "plant: eins; zwei"), ("ende", "Opus ist fertig (1.23 $)")]
+                    .iter()
+                    .map(|(art, text)| ((*art).to_owned(), (*text).to_owned()))
+                    .collect();
+                assert_eq!(notizen, erwartet);
+                assert!(zeilen(&verlauf).iter().all(|eintrag| feld(eintrag, "modell") == "opus"));
+                drop(aufrufe);
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn kihilfe_meldet_grenzen_wortgleich_und_bucht_trotzdem() {
+                let wurzel = crate::tests::ordner("ki-hilfe-grenzen");
+                let verlauf = wurzel.join("verlauf.jsonl");
+                let frage = KiFrage::neu("reparatur", "40", "Repariere.", &wurzel).expect("Frage").mit_verlauf(&verlauf);
+                let mut kasse = kasse(&wurzel);
+                let zeit = hilfe(&wurzel, Err("zeit")).fragen(&frage, SCHLUESSEL, &mut kasse, false);
+                assert_eq!(zeit.text, "sonnet hat das Zeitlimit von 45 Minuten überschritten. Alles, was die KI gestartet hatte, wurde beendet. Ihre Änderungen bis dahin bleiben erhalten.");
+                assert!(zeit.gescheitert && zeit.limit.is_none());
+                assert_eq!(zeilen(&verlauf).iter().map(|eintrag| feld(eintrag, "text")).collect::<Vec<_>>(), ["Sonnet beginnt", "Sonnet ist fertig (0.00 $), Zeitlimit erreicht"]);
+                let runden = "{\"type\": \"result\", \"subtype\": \"error_max_turns\", \"is_error\": true, \"total_cost_usd\": 0.5}\n";
+                let antwort = hilfe(&wurzel, Ok((1, runden.into()))).fragen(&frage, SCHLUESSEL, &mut kasse, false);
+                assert_eq!(
+                    antwort.text,
+                    "sonnet hat das Rundenlimit von 40 Schritten erreicht, bevor die Arbeit fertig war. Die Änderungen bis dahin sind gesichert, der nächste Versuch macht dort weiter."
+                );
+                assert!((kasse.monat_kosten(Some("beispiel")) - 0.5).abs() < 1e-9, "auch gescheiterte Läufe buchen ihre Kosten");
+                assert!(kasse.heute_reparaturen().abs() < 1e-9, "ohne Reparatur keine Reparatur gezählt");
+                fs::remove_file(&verlauf).expect("Verlauf");
+                let start = hilfe(&wurzel, Err("No such file or directory (os error 2)")).fragen(&frage, SCHLUESSEL, &mut kasse, false);
+                assert_eq!(start, KiAntwort { text: "Claude Code ließ sich nicht starten: No such file or directory (os error 2)".into(), kosten: 0.0, gescheitert: true, limit: None });
+                assert!(!verlauf.exists(), "ohne Start kein Eintrag im Verlauf wie Python");
+                assert!(!wurzel.join("anthropic-sperre.json").exists());
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn kihilfe_sperrt_anthropic_einen_tag_mit_gegenprobe() {
+                let wurzel = crate::tests::ordner("ki-hilfe-sperre");
+                let frage = KiFrage::neu("sichten", "2", "Sortiere.", &wurzel).expect("Frage");
+                let mut kasse = kasse(&wurzel);
+                let erlaubt = "{\"type\": \"result\", \"is_error\": false, \"result\": \"Über das usage limit reden wir später.\"}\n";
+                let ruhig = hilfe(&wurzel, Ok((0, erlaubt.into())));
+                assert!(ruhig.fragen(&frage, SCHLUESSEL, &mut kasse, false).limit.is_none());
+                assert!(!wurzel.join("anthropic-sperre.json").exists(), "Gegenprobe: ohne Fehler keine Sperre wie Python");
+                assert_eq!(ruhig.anthropic_gesperrt(), None);
+                let abgelehnt = "{\"type\": \"result\", \"is_error\": true, \"result\": \"Your credit balance is too low to access the Anthropic API.\"}\n";
+                let ki = hilfe(&wurzel, Ok((1, abgelehnt.into())));
+                let (antwort, protokoll) = mitschreiben(|| ki.fragen(&frage, SCHLUESSEL, &mut kasse, false));
+                assert_eq!(antwort.limit.as_deref(), Some("Your credit balance is too low to access the Anthropic API."));
+                let sperre = wurzel.join("anthropic-sperre.json");
+                assert_eq!(fs::read_to_string(&sperre).expect("Sperre"), "{\"bis\": 1796894130.5, \"meldung\": \"Your credit balance is too low to access the Anthropic API.\"}");
+                assert_eq!(fs::metadata(&sperre).expect("Recht").permissions().mode() & 0o777, 0o644);
+                assert!(!wurzel.join("anthropic-sperre.tmp").exists());
+                let bis = crate::Uhr::text(JETZT_HILFE + 86_400.0);
+                assert!(
+                    protokoll.contains("KiHilfe anthropic_gesperrt") && protokoll.contains("ergebnis=Anthropic lehnt ab, das Limit in der Claude Console ist erreicht: Your credit balance"),
+                    "{protokoll}"
+                );
+                assert_eq!(
+                    ki.anthropic_sperren("Your credit balance is too low to access the Anthropic API."),
+                    format!(
+                        "Anthropic lehnt ab, das Limit in der Claude Console ist erreicht: Your credit balance is too low to access the Anthropic API. Die Werft pausiert und versucht es jeden Tag einmal neu, nächster Versuch {bis}."
+                    )
+                );
+                assert_eq!(ki.anthropic_gesperrt(), Some(format!("Das Limit in der Claude Console ist erreicht. Die Werft versucht es jeden Tag einmal neu, nächster Versuch {bis}.")));
+                let morgen = KiHilfe::mit(claude(Err("zeit")), wurzel.join("schluessel"), sperre.clone(), || JETZT_HILFE + 86_400.0);
+                assert_eq!(morgen.anthropic_gesperrt(), None, "nach einem Tag neuer Versuch");
+                for kaputt in ["", "[]", "{\"bis\": \"x\"}", "{\"bis\": null}"] {
+                    fs::write(&sperre, kaputt).expect("Sperre");
+                    assert_eq!(ki.anthropic_gesperrt(), None, "{kaputt:?}");
+                }
+                let lang = "usage limit ".repeat(80);
+                ki.anthropic_sperren(&lang);
+                let gelesen = crate::JsonLeser::lesen(&fs::read(&sperre).expect("Sperre")).expect("JSON");
+                assert_eq!(feld(&gelesen, "meldung").chars().count(), 500, "Meldung auf 500 Zeichen gekürzt");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn kihilfe_nimmt_schluessel_des_projekts_vor_dem_allgemeinen() {
+                let wurzel = crate::tests::ordner("ki-hilfe-schluessel");
+                let ki = hilfe(&wurzel, Err("zeit"));
+                assert_eq!(ki.schluessel(Some("chat")), None);
+                fs::create_dir_all(wurzel.join(".config/pruef/projekte/chat")).expect("Ordner");
+                fs::write(wurzel.join(".config/pruef/anthropic-key"), " allgemein\n").expect("Schlüssel");
+                assert_eq!(ki.schluessel(Some("chat")).as_deref(), Some("allgemein"));
+                assert_eq!(ki.schluessel(None).as_deref(), Some("allgemein"));
+                fs::write(wurzel.join(".config/pruef/projekte/chat/anthropic-key"), "eigen\n").expect("Schlüssel");
+                assert_eq!(ki.schluessel(Some("chat")).as_deref(), Some("eigen"));
+                assert_eq!(ki.schluessel(Some("anderes")).as_deref(), Some("allgemein"));
+                assert_eq!(ki.schluessel(None).as_deref(), Some("allgemein"));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn kihilfe_hindernis_ohne_regelwerk_sperre_und_kasse() {
+                let wurzel = crate::tests::ordner("ki-hilfe-hindernis");
+                let liste = crate::Projektliste {
+                    datei: PathBuf::new(),
+                    daten: crate::JsonLeser::lesen(b"{\"projekte\": {\"chat\": {\"titel\": \"Chat\", \"budget\": 50}}, \"chat_budget\": 10.0}").expect("Liste"),
+                };
+                let projekt = crate::Projekt::aus(&liste, "chat", &wurzel.join("projekte"), &wurzel.join("regeln"), PathBuf::from("/x"));
+                let ki = hilfe(&wurzel, Err("zeit"));
+                let kasse = KiKasse::oeffnen(&wurzel.join("ki-kasse.json"), &[], "chat", JETZT_HILFE as i64);
+                let ruhig = crate::JsonWert::Text("keine Abfrage".into());
+                assert_eq!(
+                    ki.hindernis(&projekt, &kasse, &liste, &ruhig).as_deref(),
+                    Some("Für Chat gibt es kein Regelwerk (CLAUDE.md auf dem Tower). Ohne Regeln arbeitet die KI nicht. Lege es in der Karte Regeln an, danach geht es von selbst weiter.")
+                );
+                fs::create_dir_all(wurzel.join("regeln")).expect("Regeln");
+                fs::write(wurzel.join("regeln/chat.md"), "# Regeln\n\n- Immer testen.\n").expect("Regelwerk");
+                assert_eq!(ki.hindernis(&projekt, &kasse, &liste, &ruhig), None);
+                ki.anthropic_sperren("usage limit");
+                assert!(ki.hindernis(&projekt, &kasse, &liste, &ruhig).is_some_and(|grund| grund.starts_with("Das Limit in der Claude Console ist erreicht.")));
+                fs::remove_file(wurzel.join("anthropic-sperre.json")).expect("Sperre");
+                let teuer = crate::JsonLeser::lesen(b"{\"monat\": \"2026-12\", \"tower\": {\"kosten\": 500.0}}").expect("Console");
+                let erwartet = kasse.sperre(&liste, &teuer, true);
+                assert!(erwartet.is_some());
+                assert_eq!(ki.hindernis(&projekt, &kasse, &liste, &teuer), erwartet, "danach die Grenzen der KiKasse wie kasse.sperre()");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
             }
 
             #[test]
