@@ -1,0 +1,33 @@
+[Unit]
+Description=Werft: Vorschau von %i
+After=network-online.target
+
+[Service]
+User=vorschau
+Group=vorschau
+Environment=HOME=/srv/vorschau
+Environment=LANG=C.UTF-8
+Environment=TMPDIR=/tmp
+Environment=PATH=/srv/vorschau/.cargo/bin:/srv/vorschau/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -B /opt/strecke/strecke.py zeigen %i
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/srv/vorschau
+InaccessiblePaths=/srv/pruef /srv/freigabe /srv/seite /srv/auftrag -/srv/geheim -/home/zweiter rechner
+ReadOnlyPaths=/srv/vorschau/werft
+MemoryMax=8G
+TasksMax=1024
+CPUQuota=800%
+
+[Install]
+WantedBy=multi-user.target

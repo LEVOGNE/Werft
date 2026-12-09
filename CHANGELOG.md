@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.15 (2026-12-09)
+
+- Die Vorschau läuft jetzt in Rust: `werft vorschau` startet sie, und `werft zeigen` öffnet eine laufende Vorschau.
+- Statische Seiten werden in der Vorschau mit `python3 -m http.server` ausgeliefert.
+- Beim Zurücksetzen auf die alte Fassung zeigen Art und Programm im Stand wieder auf die alte Fassung.
+- Ein Fehler beim Entfernen einer Vorschau bricht das Aufräumen der übrigen nicht mehr ab, und Kennungen mit Zeilenende werden abgelehnt.
+
 ## 0.1.14 (2026-12-09)
 
 - Neu: `werft startpaket` kopiert das Startpaket in ein Projekt, ohne die WEG-Muster, mit korrekten Dateirechten und erhaltenen Zeitstempeln.
@@ -23,6 +30,9 @@
 
 ## Unveröffentlicht
 
+- Neu in Rust: `Vorschau` mit `werft vorschau` und `werft zeigen`: Einheit `werft-vorschau@.service` und Standdatei `/srv/vorschau/werft/stand.json` Byte für Byte wie Python, Portwahl 9001 bis 9020, Bauen als `vorschau` über `systemd-run` mit Zeitgrenze, Warten auf Antwort über `Anfrage`, Einspielen mit Rückfall auf den alten Stand, Entfernen. Abweichungen von Python: Beim Rückfall zeigen `art` und `programm` im Stand wieder auf die alte Fassung (Python ließ dort die neue stehen); eine Kennung mit Zeilenende am Ende wird abgelehnt; ein Fehler beim Entfernen bricht die übrigen Briefe nicht mehr ab; ohne schreibbare Einheit bleiben die Briefe liegen (Rückgabe 1). Statische Seiten startet `werft zeigen` mit `python3 -m http.server`.
+- `Gesuch` erlaubt zusätzlich genau `http://127.0.0.1:<Port>/…` (für die Antwortprüfung der Vorschau). Alle anderen Adressen brauchen weiter `https://`; die Gegenproben (fremder Rechner, Benutzerteil mit `@`, Port 0 und über 65535) stehen im Test.
+- `Befehl::ersetzen` ersetzt den laufenden Prozess (für `werft zeigen`, wie `os.execvpe`), ohne `unsafe`.
 - Neu in Rust: `Console` fragt die Kosten bei Anthropic seitenweise ab, summiert nach Schlüssel, Modell und Arbeitsbereich, rechnet die Monatsgrenzen nach Berliner Zeit (`Uhr::mitternacht`, `Uhr::utc_text`) und schreibt `console.json` Byte für Byte wie Python. Fehlt bei weiteren Seiten `next_page` oder `last_id`, endet die Abfrage mit Fehler statt in einer Endlosschleife.
 - Neu in Rust: `Startpaket` und der Unterbefehl `werft startpaket`: kopiert ohne die WEG-Muster, ersetzt die Herkunftspfade, setzt die Rechte, tauscht den Ordner aus und schreibt TOWER-Vorspann und Riegel (`settings.json` Byte für Byte wie Python). Verweise im Paket werden nicht kopiert (Python folgte ihnen). Die root-Prüfung liest die effektive Benutzerkennung aus `/proc/self/status`, ohne `unsafe`.
 - Neu in Rust: `Tower` liest Speicher, Platten (über `df`), Temperatur, Dienste (feste Liste plus `dienste` aus den Einstellungen), Arbeit und nächsten Lauf. Kaputte Eingaben führen zu Fehlern statt zu Abstürzen.
