@@ -1,0 +1,4 @@
+{"zeit": 1796800050.0, "zeitraum": "2026-12", "konto": "werft", "modell": "claude-sonnet-5-5", "aufgabe": "bauen", "betrag": 0.8, "auftrag": "a1", "titel": "Kostenbuch bauen", "teil": 1, "ziel": "Werft", "abschnitt": 2}
+{"zeit": 1796800700.0, "zeitraum": "2026-12", "konto": "beta", "modell": "claude-haiku-5-5", "aufgabe": "gespraech", "betrag": 0.015, "auftrag": "", "titel": "x"}
+{"zeit": 1796800800.0, "zeitraum": "2026-12", "konto": "beta", "modell": "claude-haiku-5-5", "aufgabe": "gespraech", "betrag": 0.045, "titel": "äöü"}
+{"zeit": 1796800900.0, "zeitraum": "2026-12", "konto": "werft", "modell": "claude-opus-5-5", "betrag": 1.005, "art": "vorher", "ziel": "Werft"}

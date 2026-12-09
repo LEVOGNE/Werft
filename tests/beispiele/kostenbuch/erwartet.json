@@ -1,0 +1,311 @@
+{
+ "gesamt": {
+  "gesamt": 29.0,
+  "seit": null,
+  "buchungen": 16,
+  "projekte": {
+   "werft": 19.85,
+   "alpha": 9.08,
+   "beta": 0.06
+  },
+  "modelle": {
+   "unbekannt": 16.75,
+   "claude-sonnet-5-5": 7.3,
+   "claude-opus-5-5": 4.44,
+   "claude-fable-5-2": 0.4,
+   "claude-haiku-5-5": 0.11
+  },
+  "ziele": {
+   "Werft": 19.45,
+   "unbekannt": 9.54
+  },
+  "zeitraeume": {
+   "2026-11": 17.0,
+   "2026-12": 7.75,
+   "unbekannt": 4.0,
+   "5": 0.25
+  },
+  "posten": [
+   {
+    "titel": "ohne Auftrag (Roadmap, Momentaufnahme, Gespräch, Reparatur)",
+    "abschnitt": null,
+    "ziel": null,
+    "betrag": 4.71,
+    "teile": []
+   },
+   {
+    "titel": "Abschnitt 1",
+    "abschnitt": 1,
+    "ziel": "Werft",
+    "betrag": 13.5,
+    "teile": []
+   },
+   {
+    "titel": "Alpha Anfang",
+    "abschnitt": null,
+    "ziel": null,
+    "betrag": 4.83,
+    "teile": [
+     [
+      1,
+      2.0
+     ],
+     [
+      2,
+      2.83
+     ]
+    ]
+   },
+   {
+    "titel": "Kostenbuch bauen",
+    "abschnitt": 2,
+    "ziel": "Werft",
+    "betrag": 5.95,
+    "teile": [
+     [
+      1,
+      4.33
+     ],
+     [
+      2,
+      1.57
+     ],
+     [
+      3,
+      0.05
+     ]
+    ]
+   }
+  ]
+ },
+ "projekte": {
+  "werft": {
+   "gesamt": 19.85,
+   "seit": 1796000000.0,
+   "buchungen": 8,
+   "projekte": {
+    "werft": 19.85
+   },
+   "modelle": {
+    "unbekannt": 12.5,
+    "claude-opus-5-5": 4.11,
+    "claude-sonnet-5-5": 2.8,
+    "claude-fable-5-2": 0.4,
+    "claude-haiku-5-5": 0.05
+   },
+   "ziele": {
+    "Werft": 19.45,
+    "unbekannt": 0.4
+   },
+   "zeitraeume": {
+    "2026-11": 12.5,
+    "2026-12": 7.35
+   },
+   "posten": [
+    {
+     "titel": "Abschnitt 1",
+     "abschnitt": 1,
+     "ziel": "Werft",
+     "betrag": 13.5,
+     "teile": []
+    },
+    {
+     "titel": "ohne Auftrag (Roadmap, Momentaufnahme, Gespräch, Reparatur)",
+     "abschnitt": null,
+     "ziel": null,
+     "betrag": 0.4,
+     "teile": []
+    },
+    {
+     "titel": "Kostenbuch bauen",
+     "abschnitt": 2,
+     "ziel": "Werft",
+     "betrag": 5.95,
+     "teile": [
+      [
+       1,
+       4.33
+      ],
+      [
+       2,
+       1.57
+      ],
+      [
+       3,
+       0.05
+      ]
+     ]
+    }
+   ]
+  },
+  "alpha": {
+   "gesamt": 9.08,
+   "seit": null,
+   "buchungen": 6,
+   "projekte": {
+    "alpha": 9.08
+   },
+   "modelle": {
+    "claude-sonnet-5-5": 4.5,
+    "unbekannt": 4.25,
+    "claude-opus-5-5": 0.33
+   },
+   "ziele": {
+    "unbekannt": 9.08
+   },
+   "zeitraeume": {
+    "2026-11": 4.5,
+    "unbekannt": 4.0,
+    "2026-12": 0.33,
+    "5": 0.25
+   },
+   "posten": [
+    {
+     "titel": "ohne Auftrag (Roadmap, Momentaufnahme, Gespräch, Reparatur)",
+     "abschnitt": null,
+     "ziel": null,
+     "betrag": 4.25,
+     "teile": []
+    },
+    {
+     "titel": "Alpha Anfang",
+     "abschnitt": null,
+     "ziel": null,
+     "betrag": 4.83,
+     "teile": [
+      [
+       1,
+       2.0
+      ],
+      [
+       2,
+       2.83
+      ]
+     ]
+    }
+   ]
+  },
+  "beta": {
+   "gesamt": 0.06,
+   "seit": 1796800700.0,
+   "buchungen": 2,
+   "projekte": {
+    "beta": 0.06
+   },
+   "modelle": {
+    "claude-haiku-5-5": 0.06
+   },
+   "ziele": {
+    "unbekannt": 0.06
+   },
+   "zeitraeume": {
+    "2026-12": 0.06
+   },
+   "posten": [
+    {
+     "titel": "ohne Auftrag (Roadmap, Momentaufnahme, Gespräch, Reparatur)",
+     "abschnitt": null,
+     "ziel": null,
+     "betrag": 0.06,
+     "teile": []
+    }
+   ]
+  },
+  "gibtesnicht": {
+   "gesamt": 0,
+   "seit": null,
+   "buchungen": 0,
+   "projekte": {},
+   "modelle": {},
+   "ziele": {},
+   "zeitraeume": {},
+   "posten": []
+  }
+ },
+ "hochrechnung": {
+  "mitziel": {
+   "bisher": 5.95,
+   "fertig": 2,
+   "teile": 4,
+   "je_teil": 2.95,
+   "gesamt": 11.85,
+   "ziel": {
+    "name": "Werft",
+    "bisher": 19.45,
+    "je_abschnitt": 12.97,
+    "gesamt": 64.85,
+    "rest": 45.39,
+    "geschafft": 1.5,
+    "abschnitt": 2,
+    "von": 5
+   }
+  },
+  "ohneziel": {
+   "bisher": 4.83,
+   "fertig": 1,
+   "teile": 2,
+   "je_teil": 2.0,
+   "gesamt": 6.83,
+   "ziel": null
+  },
+  "ohneteile": {
+   "bisher": 4.83,
+   "fertig": 0,
+   "teile": 0,
+   "je_teil": null,
+   "gesamt": null,
+   "ziel": null
+  },
+  "keinebuchung": {
+   "bisher": 0,
+   "fertig": 0,
+   "teile": 1,
+   "je_teil": null,
+   "gesamt": null,
+   "ziel": null
+  },
+  "nurziel": {
+   "bisher": 0,
+   "fertig": 0,
+   "teile": 1,
+   "je_teil": null,
+   "gesamt": 9.73,
+   "ziel": {
+    "name": "Werft",
+    "bisher": 19.45,
+    "je_abschnitt": 9.73,
+    "gesamt": 38.91,
+    "rest": 19.45,
+    "geschafft": 2.0,
+    "abschnitt": 3,
+    "von": 4
+   }
+  },
+  "ziel-erster-abschnitt": {
+   "bisher": 0,
+   "fertig": 0,
+   "teile": 0,
+   "je_teil": null,
+   "gesamt": null,
+   "ziel": null
+  },
+  "ziel-ohne-von": {
+   "bisher": 5.95,
+   "fertig": 1,
+   "teile": 1,
+   "je_teil": 4.33,
+   "gesamt": 5.95,
+   "ziel": null
+  },
+  "fremdes-projekt": {
+   "bisher": 0,
+   "fertig": 1,
+   "teile": 1,
+   "je_teil": null,
+   "gesamt": null,
+   "ziel": null
+  },
+  "ohne-id": null,
+  "kein-auftrag": null
+ }
+}

@@ -1,0 +1,16 @@
+{"zeit": 1796800000.5, "zeitraum": "2026-12", "konto": "werft", "modell": "claude-sonnet-5-5", "aufgabe": "bauen", "betrag": 1.234567, "auftrag": "a1", "titel": "Kostenbuch bauen", "teil": 0, "ziel": "Werft", "abschnitt": 2}
+{"zeit": 1796800100.25, "zeitraum": "2026-12", "konto": "werft", "modell": "claude-opus-5-5", "aufgabe": "bauen", "betrag": 3.1, "auftrag": "a1", "titel": "Kostenbuch bauen", "teil": 0, "ziel": "Werft", "abschnitt": 2}
+nicht json
+{"zeit": 1796800200.0, "zeitraum": "2026-12", "konto": "werft", "modell": "claude-sonnet-5-5", "aufgabe": "bauen", "betrag": 0.7654321, "auftrag": "a1", "titel": "Kostenbuch bauen", "teil": 1, "ziel": "Werft", "abschnitt": 2}
+
+{"zeit": 1796790000.0, "zeitraum": "2026-12", "konto": "werft", "modell": "claude-fable-5-2", "aufgabe": "planen", "betrag": 0.4}
+{"zeit": 1796800300.0, "zeitraum": "2026-12", "konto": "werft", "modell": "claude-haiku-5-5", "aufgabe": "bauen", "betrag": 0.05, "auftrag": "a1", "titel": "Kostenbuch bauen", "teil": 2, "ziel": "Werft", "abschnitt": 2}
+[1, 2, 3]
+{"betrag": "7.5", "konto": "werft"}
+{"zeit": 1796000000.0, "zeitraum": "2026-11", "konto": "werft", "modell": "", "aufgabe": "vorher", "betrag": 12.5, "art": "vorher", "titel": "Abschnitt 1", "ziel": "Werft", "abschnitt": 1}
+{"zeit": 1796000001.0, "zeitraum": "2026-11", "konto": "alpha", "modell": "claude-sonnet-5-5", "aufgabe": "bauen", "betrag": 2.0, "auftrag": "b7", "titel": "Alpha Anfang", "teil": 0}
+{"zeit": 1796000002.0, "zeitraum": "2026-11", "konto": "alpha", "modell": "claude-sonnet-5-5", "aufgabe": "bauen", "betrag": 2.5, "auftrag": "b7", "titel": "Alpha Anfang", "teil": 1}
+{"betrag": 0.25, "konto": "alpha", "modell": null, "zeitraum": 5}
+{"zeit": 1796800400.0, "zeitraum": "2026-12", "konto": "alpha", "modell": "claude-opus-5-5", "aufgabe": "reparieren", "betrag": 0.333333, "auftrag": "b7", "titel": "Alpha Anfang", "teil": true}
+{"zeit": 1796800500.0, "konto": "alpha", "betrag": true}
+{"zeit": 1796800600.0, "konto": "alpha", "betrag": 3}
