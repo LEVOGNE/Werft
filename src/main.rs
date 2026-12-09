@@ -3585,6 +3585,7 @@ struct Kiorte {
     moment: PathBuf,
     roadmap: PathBuf,
     anweisungen: PathBuf,
+    stand: PathBuf,
     strecke: PathBuf,
     heim: PathBuf,
 }
@@ -3599,6 +3600,7 @@ impl Kiorte {
             moment: PathBuf::from(Ort::MOMENT),
             roadmap: PathBuf::from(Ort::ROADMAP),
             anweisungen: PathBuf::from(Ort::ANWEISUNGEN),
+            stand: PathBuf::from(Ort::STAND),
             strecke: PathBuf::from(Ort::STRECKE),
             heim: heim.to_path_buf(),
         }
@@ -3612,6 +3614,7 @@ impl Kiorte {
             moment: wurzel.join("strecke/moment"),
             roadmap: wurzel.join("strecke/roadmap"),
             anweisungen: wurzel.join("anweisungen.json"),
+            stand: wurzel.join("stand.json"),
             strecke: wurzel.join("strecke"),
             heim: wurzel.to_path_buf(),
         }
@@ -5293,6 +5296,8 @@ struct Momentaufnahme {
 
 #[cfg_attr(not(test), expect(dead_code))]
 impl Momentaufnahme {
+    const VERBOTEN: &'static str = "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task";
+
     fn lesen(ordner: &Path, kennung: &str) -> JsonWert {
         fs::read(ordner.join(format!("{kennung}.json"))).ok().and_then(|inhalt| JsonLeser::lesen(&inhalt).ok()).unwrap_or(JsonWert::Tafel(Vec::new()))
     }
@@ -6157,6 +6162,677 @@ impl Kiergebnis {
             Self::Vorschlag { aenderungen, kosten, .. } => format!("Vorschlag mit {} Änderungen ({kosten:.2} $)", aenderungen.len()),
             Self::Gescheitert { grund, kosten } => format!("gescheitert ({kosten:.2} $): {grund}"),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Art {
+    Anfang,
+    Ende,
+    Text(&'static str),
+    Zeichen(fn(char) -> bool),
+}
+
+struct Teil {
+    art: Art,
+    min: usize,
+    gierig: bool,
+    gruppe: Option<usize>,
+}
+
+struct Treffer {
+    von: usize,
+    bis: usize,
+    gruppen: Vec<(usize, usize)>,
+}
+
+struct Muster {
+    teile: Vec<Teil>,
+    gruppen: usize,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Teil {
+    fn einmal(art: Art) -> Self {
+        Self { art, min: 1, gierig: true, gruppe: None }
+    }
+
+    fn mehr(ist: fn(char) -> bool, min: usize, gierig: bool, gruppe: Option<usize>) -> Self {
+        Self { art: Art::Zeichen(ist), min, gierig, gruppe }
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Muster {
+    fn leer(zeichen: char) -> bool {
+        Projektliste::leer(zeichen)
+    }
+
+    fn zeilenrest(zeichen: char) -> bool {
+        zeichen != '\n'
+    }
+
+    fn klein(zeichen: char) -> bool {
+        zeichen.is_ascii_lowercase()
+    }
+
+    fn kennung(zeichen: char) -> bool {
+        zeichen.is_ascii_lowercase() || zeichen.is_ascii_digit() || zeichen == '-'
+    }
+
+    fn ohne_strich(zeichen: char) -> bool {
+        zeichen != '|'
+    }
+
+    fn zeilenanfang(marke: &'static str) -> Vec<Teil> {
+        vec![Teil::einmal(Art::Anfang), Teil::mehr(Self::leer, 0, true, None), Teil::einmal(Art::Text(marke))]
+    }
+
+    fn anweisung() -> Self {
+        let mut teile = Self::zeilenanfang("ANWEISUNG:");
+        teile.extend([Teil::mehr(Self::leer, 0, true, None), Teil::mehr(Self::zeilenrest, 1, false, Some(0)), Teil::mehr(Self::leer, 0, true, None), Teil::einmal(Art::Ende)]);
+        Self { teile, gruppen: 1 }
+    }
+
+    fn aktion() -> Self {
+        let mut teile = Self::zeilenanfang("AKTION:");
+        teile.extend([
+            Teil::mehr(Self::leer, 0, true, None),
+            Teil::mehr(Self::klein, 1, true, Some(0)),
+            Teil::mehr(Self::leer, 1, true, None),
+            Teil::mehr(Self::kennung, 1, true, Some(1)),
+            Teil::mehr(Self::leer, 0, true, None),
+            Teil::einmal(Art::Ende),
+        ]);
+        Self { teile, gruppen: 2 }
+    }
+
+    fn baustein() -> Self {
+        let mut teile = Self::zeilenanfang("BAUSTEIN:");
+        teile.extend([
+            Teil::mehr(Self::leer, 0, true, None),
+            Teil::mehr(Self::ohne_strich, 1, false, Some(0)),
+            Teil::mehr(Self::leer, 0, true, None),
+            Teil::einmal(Art::Text("|")),
+            Teil::mehr(Self::leer, 0, true, None),
+            Teil::mehr(Self::zeilenrest, 1, false, Some(1)),
+            Teil::mehr(Self::leer, 0, true, None),
+            Teil::einmal(Art::Ende),
+        ]);
+        Self { teile, gruppen: 2 }
+    }
+
+    fn weiter(&self, zeichen: &[char], nummer: usize, stelle: usize, gruppen: &mut [(usize, usize)]) -> Option<usize> {
+        let Some(teil) = self.teile.get(nummer) else { return Some(stelle) };
+        match teil.art {
+            Art::Anfang => (stelle == 0 || zeichen[stelle - 1] == '\n').then(|| self.weiter(zeichen, nummer + 1, stelle, gruppen)).flatten(),
+            Art::Ende => (stelle == zeichen.len() || zeichen[stelle] == '\n').then(|| self.weiter(zeichen, nummer + 1, stelle, gruppen)).flatten(),
+            Art::Text(text) => {
+                let laenge = text.chars().count();
+                let passt = zeichen.len() - stelle >= laenge && text.chars().zip(&zeichen[stelle..]).all(|(soll, ist)| soll == *ist);
+                passt.then(|| self.weiter(zeichen, nummer + 1, stelle + laenge, gruppen)).flatten()
+            }
+            Art::Zeichen(ist) => {
+                let moeglich = zeichen[stelle..].iter().take_while(|eins| ist(**eins)).count();
+                if moeglich < teil.min {
+                    return None;
+                }
+                for schritt in 0..=moeglich - teil.min {
+                    let laenge = if teil.gierig { moeglich - schritt } else { teil.min + schritt };
+                    if let Some(gruppe) = teil.gruppe {
+                        gruppen[gruppe] = (stelle, stelle + laenge);
+                    }
+                    if let Some(ende) = self.weiter(zeichen, nummer + 1, stelle + laenge, gruppen) {
+                        return Some(ende);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn suchen(&self, zeichen: &[char], ab: usize) -> Option<Treffer> {
+        (ab..=zeichen.len()).find_map(|von| {
+            let mut gruppen = vec![(0, 0); self.gruppen];
+            self.weiter(zeichen, 0, von, &mut gruppen).map(|bis| Treffer { von, bis, gruppen })
+        })
+    }
+
+    fn alle(&self, zeichen: &[char]) -> Vec<Treffer> {
+        let mut treffer = Vec::new();
+        let mut ab = 0;
+        while let Some(gefunden) = self.suchen(zeichen, ab) {
+            ab = gefunden.bis.max(gefunden.von + 1);
+            treffer.push(gefunden);
+        }
+        treffer
+    }
+
+    fn gruppe(zeichen: &[char], treffer: &Treffer, nummer: usize) -> String {
+        let (von, bis) = treffer.gruppen[nummer];
+        zeichen[von..bis].iter().collect()
+    }
+
+    fn entfernen(&self, text: &str) -> String {
+        let zeichen: Vec<char> = text.chars().collect();
+        let mut aus = String::with_capacity(text.len());
+        let mut stelle = 0;
+        for treffer in self.alle(&zeichen) {
+            aus.extend(&zeichen[stelle..treffer.von]);
+            stelle = treffer.bis;
+        }
+        aus.extend(&zeichen[stelle..]);
+        aus
+    }
+}
+
+struct Auswertung;
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Auswertung {
+    const KI_TEIL: &'static str = "## KI";
+
+    fn tafel(paare: Vec<(&str, JsonWert)>) -> JsonWert {
+        JsonWert::Tafel(paare.into_iter().map(|(name, wert)| (name.to_owned(), wert)).collect())
+    }
+
+    fn wort(text: &str) -> JsonWert {
+        JsonWert::Text(text.to_owned())
+    }
+
+    fn python_text(wert: Option<&JsonWert>) -> String {
+        match wert {
+            None => "None".to_owned(),
+            wert => Strom::wort(wert),
+        }
+    }
+
+    fn gerundet(kosten: f64, stellen: usize) -> f64 {
+        format!("{kosten:.stellen$}").parse().unwrap_or(0.0)
+    }
+
+    fn ki_teil(bericht: &str, grenze: usize) -> String {
+        Vorlage::ende(bericht.find(Self::KI_TEIL).map_or(bericht, |stelle| &bericht[stelle..]), grenze)
+    }
+
+    fn gestrichen(text: &str) -> String {
+        text.trim_matches(Projektliste::leer).to_owned()
+    }
+
+    fn protokollieren<T: Part>(was: &str, projekt: &str, beginn: Instant, kosten: f64, ergebnis: &str) {
+        T::log(was, &[("projekt", projekt), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("kosten", &format!("{kosten:.4} $")), ("ergebnis", ergebnis)]);
+    }
+}
+
+struct Gespraechsfrage {
+    text: String,
+}
+
+impl Part for Gespraechsfrage {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Gespraechsfrage";
+    const RULES: &'static [Rule<Self>] = &[Rule { text: "Die Frage ist 1 bis 2000 Zeichen lang", holds: |frage| (1..=2000).contains(&Auswertung::gestrichen(&frage.text).chars().count()) }];
+}
+
+impl Domain for Gespraechsfrage {}
+
+struct Regelfrage {
+    text: String,
+}
+
+impl Part for Regelfrage {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Regelfrage";
+    const RULES: &'static [Rule<Self>] = &[Rule { text: "Die Nachricht ist 1 bis 1000 Zeichen lang", holds: |frage| (1..=1000).contains(&Auswertung::gestrichen(&frage.text).chars().count()) }];
+}
+
+impl Domain for Regelfrage {}
+
+struct Gespraech {
+    tagebuch: Tagebuch,
+    jetzt: fn() -> f64,
+}
+
+struct RegelHelfer;
+
+struct Einschaetzung;
+
+struct Meldung {
+    tagebuch: Tagebuch,
+}
+
+parts!(Domain = 3: Art, Teil, Treffer, Muster, Auswertung, Gespraech, RegelHelfer, Einschaetzung, Meldung);
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Gespraech {
+    const MODELL: &'static str = "gespraech";
+    const RUNDEN: &'static str = "8";
+    const LESEN: &'static str = "Read,Glob,Grep";
+    const AUFTRAG: &'static str = concat!(
+        "Du bist die KI der Prüfstrecke auf dem Tower des Nutzers und sprichst mit ihm über die Statusseite.\n\n",
+        "So arbeitet der Tower: Alle 2 Stunden holt er jedes Projekt frisch von GitHub und prüft es mit seiner ",
+        "eigenen Teststeuerung (Format, Clippy, Tests, Miri, Fuzzing). Bei neuem Rot sichtet Haiku, Sonnet ",
+        "repariert in einer Kopie unter /srv/pruef/ki, Opus übernimmt schwere oder unfertige Fälle. Ist eine ",
+        "Reparatur grün, legt ein festes Programm (der Briefträger) einen Pull Request mit neuer Version an. ",
+        "Veröffentlicht wird nur, wenn der Nutzer auf der Seite Freigeben klickt, nie durch eine KI. Lehnt er ",
+        "ab, arbeitet Opus weiter. Budget 50 $ im Monat, höchstens 5 Reparaturen am Tag. Kosten werden erst ",
+        "gebucht, wenn ein KI-Schritt fertig ist, laufende Arbeit kostet also schon, steht aber noch nicht in ",
+        "der Kasse.\n\n",
+        "Regeln für deine Antwort:\n",
+        "- Antworte direkt auf die Frage. Sprich nicht über dich selbst und nicht darüber, was du darfst.\n",
+        "- Nutze nur Fakten aus den Daten unten oder aus Dateien, die du liest. Weißt du etwas nicht sicher, ",
+        "sag das ehrlich und rate nicht.\n",
+        "- \"Läuft gerade\" ist die Wahrheit über laufende Arbeit. Ist dort etwas, arbeitet der Tower gerade.\n",
+        "- Für Details lies Dateien: Berichte unter /srv/pruef/berichte/<name>/bericht.md und reparatur.patch, ",
+        "Protokolle unter /srv/pruef/projekte/<projekt>/target/pruefung/logs/, laufende Arbeit unter ",
+        "/srv/pruef/ki/<kopie>. Lies nur, was du für die Antwort brauchst.\n",
+        "- Deutsch, sehr einfache kurze Sätze, wie für ein Kind erklärt. Höchstens 8 Sätze, außer der Nutzer ",
+        "will ausdrücklich mehr. Uhrzeiten wie in den Daten (Berliner Zeit).\n",
+        "- Wenn der Nutzer eine dauerhafte Regel für die KI wünscht, schreibe als eigene Zeile genau ",
+        "\"ANWEISUNG: <die Regel in einem klaren Satz>\". Sonst schreibe diese Zeile nie.\n",
+        "- Du kannst zwei Aktionen vorschlagen. Sie laufen erst, wenn der Nutzer auf den Knopf darunter klickt. ",
+        "Schreibe dafür eine eigene Zeile genau \"AKTION: pruefen <projekt>\" (Prüfung sofort starten statt ",
+        "bis zur nächsten geraden Stunde zu warten) oder \"AKTION: reparieren <projekt>\" (die KI repariert beim ",
+        "nächsten Rot sofort, auch wenn sie den Fehler schon kennt; startet dafür auch die Prüfung). <projekt> ",
+        "ist die Kennung aus der Lage, zum Beispiel meinprojekt. Schlage eine Aktion nur vor, wenn sie dem Nutzer ",
+        "wirklich hilft oder er danach fragt, und sag in einem Satz, was sie kostet oder wie lange sie dauert. ",
+        "Veröffentlichen kannst du nie vorschlagen, das geht nur über die Freigabe-Kachel.\n\n",
+        "{anweisungen}\n\nJetzt ist es {jetzt}.\n\nLäuft gerade:\n{arbeit}\n\nLage:\n{lage}\n\n",
+        "Letzter KI-Bericht ({bericht_name}):\n{bericht}\n\nTagebuch (alt nach neu):\n{tagebuch}\n\n",
+        "Bisheriges Gespräch:\n{gespraech}\n\nNeue Nachricht des Nutzers:\n{frage}"
+    );
+    const AKTIONEN: &'static [(&'static str, &'static str)] = &[("pruefen", "Prüfung jetzt starten"), ("reparieren", "KI jetzt reparieren lassen")];
+    const TAGEBUCHARTEN: &'static [&'static str] = &["lauf", "ki", "anweisung", "system", "freigabe", "entscheidung", "tresor", "projekt", "kasse", "auftrag"];
+    const VERLAUFSARTEN: &'static [&'static str] = &["du", "antwort", "neu"];
+    const TAGEBUCHZEILEN: usize = 40;
+    const VERLAUFSZEILEN: usize = 12;
+    const ZEILE: usize = 600;
+    const BERICHT: usize = 4000;
+    const VORSCHLAG: usize = 500;
+
+    fn neu(tagebuch: Tagebuch, jetzt: fn() -> f64) -> Self {
+        Self { tagebuch, jetzt }
+    }
+
+    fn pruefen(&self, frage: &str) -> Vec<&'static str> {
+        Gespraechsfrage { text: frage.to_owned() }.broken()
+    }
+
+    fn zeile(&self, eintrag: &JsonWert) -> String {
+        let projekt = Tagebuch::feld(eintrag, "projekt").filter(|projekt| KiAntwort::wahr(Some(projekt))).map(|projekt| format!(" [{}]", Strom::wort(Some(projekt)))).unwrap_or_default();
+        format!("{} {}{projekt}: {}", Uhr::text(Tagebuch::zeit(eintrag)), Strom::wort(Tagebuch::feld(eintrag, "art")), Vorlage::anfang(&Strom::wort(Tagebuch::feld(eintrag, "text")), Self::ZEILE))
+    }
+
+    fn verlauf(&self, anzahl: usize) -> Vec<JsonWert> {
+        let mut eintraege = self.tagebuch.lesen(anzahl + 1, Some(Self::VERLAUFSARTEN));
+        let neu = eintraege.iter().rposition(|eintrag| matches!(Tagebuch::feld(eintrag, "art"), Some(JsonWert::Text(art)) if art == "neu"));
+        let von = match neu {
+            Some(stelle) => stelle + 1,
+            None if anzahl == 0 => 0,
+            None => eintraege.len().saturating_sub(anzahl),
+        };
+        eintraege.drain(..von);
+        eintraege
+    }
+
+    fn neu_beginnen(&self) -> Result<(), String> {
+        self.tagebuch.eintragen((self.jetzt)(), "neu", "neues Gespräch", "").map_err(|grund| format!("Tagebuch nicht geschrieben: {grund}"))
+    }
+
+    fn letzter_bericht(berichte: &Path) -> (String, String) {
+        let ordner = fs::read_dir(berichte).ok().and_then(|eintraege| {
+            eintraege.filter_map(Result::ok).map(|eintrag| eintrag.path()).filter(|pfad| pfad.is_dir()).max_by_key(|pfad| pfad.file_name().map(|name| name.to_string_lossy().into_owned()))
+        });
+        let gelesen = ordner.as_ref().and_then(|ordner| fs::read(ordner.join("bericht.md")).ok().map(|roh| (ordner, String::from_utf8_lossy(&roh).into_owned())));
+        match gelesen {
+            Some((ordner, text)) => (ordner.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), Auswertung::ki_teil(&text, Self::BERICHT)),
+            None => ("keiner".to_owned(), "Noch kein KI-Bericht.".to_owned()),
+        }
+    }
+
+    fn auftrag<K: Ki, P: Prozess>(&self, ki: &KiHilfe<K, P>, frage: &str, lage: &str, arbeit: &[(String, String)]) -> String {
+        let verlauf = self.tagebuch.lesen(Self::TAGEBUCHZEILEN, Some(Self::TAGEBUCHARTEN));
+        let (name, bericht) = Self::letzter_bericht(&ki.orte.berichte);
+        let anweisungen = Anweisungen::oeffnen(&ki.orte.anweisungen).als_text();
+        let zeilen = |eintraege: &[JsonWert], sonst: &str| if eintraege.is_empty() { sonst.to_owned() } else { eintraege.iter().map(|eintrag| self.zeile(eintrag)).collect::<Vec<_>>().join("\n") };
+        let laeuft = if arbeit.is_empty() { "nichts".to_owned() } else { arbeit.iter().map(|(was, seit)| format!("- {was} (seit {seit})")).collect::<Vec<_>>().join("\n") };
+        Vorlage::fuellen(
+            Self::AUFTRAG,
+            &[
+                ("anweisungen", if anweisungen.is_empty() { "Es gibt noch keine festen Anweisungen." } else { &anweisungen }),
+                ("jetzt", &Uhr::text((self.jetzt)())),
+                ("arbeit", &laeuft),
+                ("lage", lage),
+                ("bericht_name", &name),
+                ("bericht", &bericht),
+                ("tagebuch", &zeilen(&verlauf, "leer")),
+                ("gespraech", &zeilen(&self.verlauf(Self::VERLAUFSZEILEN), "noch keins")),
+                ("frage", &Auswertung::gestrichen(frage)),
+            ],
+        )
+    }
+
+    fn aktionen(ki_orte: &Kiorte, liste: &Projektliste, antwort: &str) -> Vec<JsonWert> {
+        let zeichen: Vec<char> = antwort.chars().collect();
+        let muster = Muster::aktion();
+        let mut gesehen: Vec<(String, String)> = Vec::new();
+        let mut aktionen = Vec::new();
+        for treffer in muster.alle(&zeichen) {
+            let paar = (Muster::gruppe(&zeichen, &treffer, 0), Muster::gruppe(&zeichen, &treffer, 1));
+            if gesehen.contains(&paar) {
+                continue;
+            }
+            gesehen.push(paar.clone());
+            let (art, kennung) = paar;
+            let Some((_, was)) = Self::AKTIONEN.iter().find(|(name, _)| *name == art) else { continue };
+            let projekt = Projekt::aus(liste, &kennung, &ki_orte.pruef.join(KiHilfe::<Claude>::PROJEKTE), &ki_orte.strecke.join("regeln"), PathBuf::new());
+            if projekt.bekannt {
+                aktionen.push(Auswertung::tafel(vec![("art", Auswertung::wort(&art)), ("projekt", Auswertung::wort(&kennung)), ("text", JsonWert::Text(format!("{was}: {}", projekt.titel())))]));
+            }
+        }
+        aktionen
+    }
+
+    fn fragen<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, frage: &str, lage: &str, arbeit: &[(String, String)], kassen: &mut Kassenlage) -> Result<JsonWert, String> {
+        let beginn = Instant::now();
+        let ergebnis = self.antworten(ki, frage, lage, arbeit, kassen);
+        let kosten = ergebnis.as_ref().ok().and_then(|antwort| antwort.feld("kosten")).and_then(Projektliste::zahl).unwrap_or(0.0);
+        let kurz = match &ergebnis {
+            Ok(antwort) => format!("Antwort mit {} Aktionen", if let Some(JsonWert::Liste(aktionen)) = antwort.feld("aktionen") { aktionen.len() } else { 0 }),
+            Err(grund) => format!("nicht beantwortet: {grund}"),
+        };
+        Auswertung::protokollieren::<Self>("fragen", "chat", beginn, kosten, &kurz);
+        ergebnis
+    }
+
+    fn antworten<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, frage: &str, lage: &str, arbeit: &[(String, String)], kassen: &mut Kassenlage) -> Result<JsonWert, String> {
+        let Some(schluessel) = ki.schluessel(None) else { return Err("Auf dem Tower fehlt der API-Schlüssel.".to_owned()) };
+        if let Some(sperre) = kassen.sperre(false) {
+            return Err(format!("Die KI pausiert: {sperre}."));
+        }
+        let auftrag = self.auftrag(ki, frage, lage, arbeit);
+        let gestrichen = Auswertung::gestrichen(frage);
+        self.tagebuch.eintragen((self.jetzt)(), "du", &gestrichen, "").map_err(|grund| format!("Tagebuch nicht geschrieben: {grund}"))?;
+        let anfrage = KiFrage::neu(Self::MODELL, Self::RUNDEN, auftrag, &ki.orte.heim).map(|anfrage| anfrage.mit_werkzeugen(Self::LESEN, Momentaufnahme::VERBOTEN));
+        let antwort = ki.stellen(anfrage, &schluessel, kassen, false);
+        let zeichen: Vec<char> = antwort.text.chars().collect();
+        let vorschlag = Muster::anweisung().suchen(&zeichen, 0).map(|treffer| Vorlage::anfang(&Muster::gruppe(&zeichen, &treffer, 0), Self::VORSCHLAG));
+        let aktionen = Self::aktionen(&ki.orte, &kassen.liste, &antwort.text);
+        let bereinigt = Auswertung::gestrichen(&Muster::aktion().entfernen(&Muster::anweisung().entfernen(&antwort.text)));
+        let text = if bereinigt.is_empty() { "Keine Antwort.".to_owned() } else { bereinigt };
+        self.tagebuch.eintragen((self.jetzt)(), "antwort", &text, "").map_err(|grund| format!("Tagebuch nicht geschrieben: {grund}"))?;
+        Ok(Auswertung::tafel(vec![
+            ("antwort", JsonWert::Text(text)),
+            ("vorschlag", vorschlag.map_or(JsonWert::Nichts, JsonWert::Text)),
+            ("aktionen", JsonWert::Liste(aktionen)),
+            ("kosten", JsonWert::Komma(Auswertung::gerundet(antwort.kosten, 4))),
+        ]))
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl RegelHelfer {
+    const MODELL: &'static str = "regelhelfer";
+    const RUNDEN: &'static str = "1";
+    const KAESTEN: &'static [(&'static str, &'static str, &'static str)] = &[
+        ("Projekt", "info", "Was das Projekt ist und wofür es da ist"),
+        ("Muss", "pflicht", "Was jede KI immer tun muss"),
+        ("Verboten", "verbot", "Was nie passieren darf"),
+        ("Befehle", "befehl", "Wie man baut, testet und prüft"),
+        ("Wächter", "waechter", "Welcher Test welche Regel prüft"),
+    ];
+    const AUFTRAG: &'static str = concat!(
+        "Du hilfst einem Menschen ohne Programmierkenntnisse, die CLAUDE.md seines Projekts {titel} zu pflegen. ",
+        "Die CLAUDE.md ist das Regelwerk für jede KI, die an diesem Projekt arbeitet. Sie besteht aus genau diesen ",
+        "Kästen:\n{kaesten}\n\n",
+        "Jede Regel ist eine kurze, klare Anweisung in einem Satz, auf Deutsch, ohne Füllwörter. Muss-Regeln ",
+        "beginnen mit einem Verb oder mit \"Immer\", Verbote mit \"Nie\" oder \"Kein\".\n\n",
+        "So antwortest du:\n",
+        "- Höchstens 4 sehr einfache, kurze Sätze, wie für ein Kind erklärt. Nichts über dich selbst.\n",
+        "- Will der Mensch eine Regel hinzufügen oder ändern, schreibe für jede fertige Regel eine eigene Zeile ",
+        "genau so: BAUSTEIN: <Kasten> | <Regel>. <Kasten> ist einer der Kästen oben.\n",
+        "- Widerspricht der Wunsch einer bestehenden Regel, sag das in einem Satz und nenne die Regel.\n",
+        "- Fragt er nur etwas, erkläre es und schreibe keinen BAUSTEIN.\n\n",
+        "Aktuelle CLAUDE.md:\n{regeln}\n\nBisheriges Gespräch:\n{verlauf}\n\nNachricht des Menschen:\n{frage}"
+    );
+    const BAUSTEINE: usize = 8;
+    const BAUSTEIN: usize = 400;
+
+    fn pruefen(&self, frage: &str) -> Vec<&'static str> {
+        Regelfrage { text: frage.to_owned() }.broken()
+    }
+
+    fn bausteine(antwort: &str) -> Vec<JsonWert> {
+        let zeichen: Vec<char> = antwort.chars().collect();
+        Muster::baustein()
+            .alle(&zeichen)
+            .iter()
+            .filter_map(|treffer| {
+                let kasten = Auswertung::gestrichen(&Muster::gruppe(&zeichen, treffer, 0)).to_lowercase();
+                let (titel, _, _) = Self::KAESTEN.iter().find(|(titel, _, _)| titel.to_lowercase() == kasten)?;
+                let text = Vorlage::anfang(&Auswertung::gestrichen(&Muster::gruppe(&zeichen, treffer, 1)), Self::BAUSTEIN);
+                Some(Auswertung::tafel(vec![("kasten", Auswertung::wort(titel)), ("text", JsonWert::Text(text))]))
+            })
+            .take(Self::BAUSTEINE)
+            .collect()
+    }
+
+    fn auftrag<K: Ki, P: Prozess>(ki: &KiHilfe<K, P>, projekt: &Projekt, frage: &str, verlauf: &str) -> String {
+        let kaesten = Self::KAESTEN.iter().map(|(titel, _, hilfe)| format!("- {titel}: {hilfe}")).collect::<Vec<_>>().join("\n");
+        let regeln = Vorlage::anfang(&projekt.regeln_lesen(), KiHilfe::<Claude>::GROESSE);
+        let regeln = format!("{}{}", if regeln.is_empty() { "(noch leer)" } else { &regeln }, Momentaufnahme { ordner: ki.orte.moment.clone() }.ueberblick(&projekt.kennung));
+        let titel = projekt.titel();
+        Vorlage::fuellen(
+            Self::AUFTRAG,
+            &[("titel", &titel), ("kaesten", &kaesten), ("regeln", &regeln), ("verlauf", if verlauf.is_empty() { "noch keins" } else { verlauf }), ("frage", &Auswertung::gestrichen(frage))],
+        )
+    }
+
+    fn helfen<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, projekt: &Projekt, frage: &str, verlauf: &str, kassen: &mut Kassenlage) -> Result<JsonWert, String> {
+        let beginn = Instant::now();
+        let ergebnis = self.antworten(ki, projekt, frage, verlauf, kassen);
+        let kosten = ergebnis.as_ref().ok().and_then(|antwort| antwort.feld("kosten")).and_then(Projektliste::zahl).unwrap_or(0.0);
+        let kurz = match &ergebnis {
+            Ok(antwort) => format!("Antwort mit {} Bausteinen", if let Some(JsonWert::Liste(bausteine)) = antwort.feld("bausteine") { bausteine.len() } else { 0 }),
+            Err(grund) => format!("nicht beantwortet: {grund}"),
+        };
+        Auswertung::protokollieren::<Self>("helfen", &projekt.kennung, beginn, kosten, &kurz);
+        ergebnis
+    }
+
+    fn antworten<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, projekt: &Projekt, frage: &str, verlauf: &str, kassen: &mut Kassenlage) -> Result<JsonWert, String> {
+        let Some(schluessel) = ki.schluessel(None) else { return Err("Auf dem Tower fehlt der API-Schlüssel.".to_owned()) };
+        if let Some(sperre) = kassen.sperre(false) {
+            return Err(format!("Die KI pausiert: {sperre}."));
+        }
+        let auftrag = Self::auftrag(ki, projekt, frage, verlauf);
+        let anfrage = KiFrage::neu(Self::MODELL, Self::RUNDEN, auftrag, &ki.orte.heim).map(|anfrage| anfrage.mit_werkzeugen("", Chronist::OHNE_WERKZEUGE));
+        let antwort = ki.stellen(anfrage, &schluessel, kassen, false);
+        let bereinigt = Auswertung::gestrichen(&Muster::baustein().entfernen(&antwort.text));
+        Ok(Auswertung::tafel(vec![
+            ("antwort", JsonWert::Text(if bereinigt.is_empty() { "Hier ist mein Vorschlag.".to_owned() } else { bereinigt })),
+            ("bausteine", JsonWert::Liste(Self::bausteine(&antwort.text))),
+            ("kosten", JsonWert::Komma(Auswertung::gerundet(antwort.kosten, 4))),
+        ]))
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Einschaetzung {
+    const MODELL: &'static str = "einschaetzung";
+    const RUNDEN: &'static str = "10";
+    const REGELN: usize = 30_000;
+    const AUFTRAG: &'static str = concat!(
+        "Der Nutzer möchte dieses Projekt weiterentwickeln. Sein Auftrag:\n\n{auftrag}\n\n",
+        "Schätze den Auftrag ein, bevor teuer gebaut wird. Ändere nichts. Nutze den Überblick unten und öffne ",
+        "höchstens wenige Dateien, um zu prüfen, ob es das schon gibt.\n\nRegeln des Projekts (CLAUDE.md):\n",
+        "{regeln}{ueberblick}\n\nEin Regelverstoß liegt nur vor, wenn der Auftrag ohne Änderung einer Regel nicht ",
+        "umsetzbar ist. Antworte auf Deutsch in sehr einfachen, kurzen Sätzen, am Ende genau mit diesem Block:\n",
+        "<einschaetzung>{{\"titel\": \"kurzer Titel, höchstens 6 Wörter\", \"vorhanden\": \"nein\" oder ",
+        "\"teilweise\" oder \"ja\", \"wo\": \"wo es schon steckt, sonst leer\", \"nutzen\": \"ein bis zwei Sätze: ",
+        "was es bringt\", \"aufwand\": \"klein\" oder \"mittel\" oder \"groß\", \"risiko\": \"ein Satz\", ",
+        "\"empfehlung\": \"bauen\" oder \"anpassen\" oder \"lassen\", \"grund\": \"ein Satz zur Empfehlung\", ",
+        "\"besser\": \"bessere Fassung des Auftrags, wenn anpassen, sonst leer\", \"konflikte\": [{{\"regel\": ",
+        "\"die Regel wörtlich wie in der CLAUDE.md\", \"warum\": \"ein Satz\", \"neu\": \"neue Fassung der Regel, ",
+        "leer heißt streichen\"}}]}}</einschaetzung>"
+    );
+    const WAHL: &'static [(&'static str, [&'static str; 3])] = &[("vorhanden", ["nein", "teilweise", "ja"]), ("aufwand", ["klein", "mittel", "groß"]), ("empfehlung", ["bauen", "anpassen", "lassen"])];
+    const FELDER: &'static [(&'static str, usize)] = &[("titel", 80), ("wo", 300), ("nutzen", 400), ("risiko", 300), ("grund", 300), ("besser", 2000)];
+    const KONFLIKTE: usize = 4;
+    const REGEL: usize = 500;
+    const WARUM: usize = 300;
+    const NEU: usize = 500;
+
+    fn gleich(text: &str) -> String {
+        let ohne: String = text.chars().filter(|zeichen| !matches!(zeichen, '*' | '`' | '_')).collect();
+        ohne.to_lowercase().split(Projektliste::leer).filter(|wort| !wort.is_empty()).collect::<Vec<_>>().join(" ")
+    }
+
+    fn feld(wert: Option<&JsonWert>, grenze: usize) -> String {
+        let text = wert.filter(|wert| KiAntwort::wahr(Some(wert))).map(|wert| Strom::wort(Some(wert))).unwrap_or_default();
+        Vorlage::anfang(&text, grenze)
+    }
+
+    fn konflikte(daten: &JsonWert, regeln: &str) -> Vec<JsonWert> {
+        let zeilen: Vec<String> = Tagebuch::zeilen(regeln).into_iter().map(Self::gleich).collect();
+        let Some(JsonWert::Liste(eintraege)) = daten.feld("konflikte") else { return Vec::new() };
+        eintraege
+            .iter()
+            .filter(|eintrag| matches!(eintrag, JsonWert::Tafel(_)))
+            .filter(|eintrag| {
+                let regel = Self::gleich(&Auswertung::python_text(eintrag.feld("regel")));
+                !regel.is_empty() && zeilen.iter().any(|zeile| zeile.contains(&regel))
+            })
+            .map(|eintrag| {
+                Auswertung::tafel(vec![
+                    ("regel", JsonWert::Text(Vorlage::anfang(&Auswertung::python_text(eintrag.feld("regel")), Self::REGEL))),
+                    ("warum", JsonWert::Text(Vorlage::anfang(&Strom::wort(eintrag.feld("warum")), Self::WARUM))),
+                    ("neu", JsonWert::Text(Self::feld(eintrag.feld("neu"), Self::NEU))),
+                ])
+            })
+            .take(Self::KONFLIKTE)
+            .collect()
+    }
+
+    fn auswerten(antwort: &str, regeln: &str, kosten: f64) -> JsonWert {
+        let daten = KiHilfe::<Claude>::block(antwort, "einschaetzung").and_then(|inhalt| JsonLeser::lesen(inhalt.as_bytes()).ok()).filter(|daten| matches!(daten, JsonWert::Tafel(_)));
+        let Some(daten) = daten else {
+            return Auswertung::tafel(vec![
+                ("status", Auswertung::wort("gescheitert")),
+                ("grund", Auswertung::wort("Die KI hat keine Einschätzung geliefert.")),
+                ("kosten", JsonWert::Komma(Auswertung::gerundet(kosten, 3))),
+            ]);
+        };
+        let mut paare: Vec<(&str, JsonWert)> = Self::WAHL
+            .iter()
+            .map(|(name, werte)| {
+                let wahl = Auswertung::python_text(daten.feld(name));
+                (*name, Auswertung::wort(werte.iter().find(|wert| **wert == wahl).unwrap_or(&werte[0])))
+            })
+            .collect();
+        paare.extend(Self::FELDER.iter().map(|(name, grenze)| (*name, JsonWert::Text(Self::feld(daten.feld(name), *grenze)))));
+        paare.push(("konflikte", JsonWert::Liste(Self::konflikte(&daten, regeln))));
+        paare.push(("status", Auswertung::wort("fertig")));
+        paare.push(("kosten", JsonWert::Komma(Auswertung::gerundet(kosten, 3))));
+        Auswertung::tafel(paare)
+    }
+
+    fn pruefen<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, projekt: &Projekt, text: &str, kassen: &mut Kassenlage) -> JsonWert {
+        let beginn = Instant::now();
+        let (ergebnis, kosten) = self.einschaetzen(ki, projekt, text, kassen);
+        let status = Strom::wort(ergebnis.feld("status"));
+        let grund = Strom::wort(ergebnis.feld("grund"));
+        Auswertung::protokollieren::<Self>("pruefen", &projekt.kennung, beginn, kosten, &if grund.is_empty() { status } else { format!("{status}: {grund}") });
+        ergebnis
+    }
+
+    fn einschaetzen<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, projekt: &Projekt, text: &str, kassen: &mut Kassenlage) -> (JsonWert, f64) {
+        let schluessel = ki.schluessel(Some(&projekt.kennung));
+        let sperre = match &schluessel {
+            Some(_) => kassen.sperre(false),
+            None => Some("auf dem Tower fehlt der API-Schlüssel".to_owned()),
+        };
+        let (Some(schluessel), None) = (schluessel, &sperre) else {
+            return (Auswertung::tafel(vec![("status", Auswertung::wort("wartet")), ("grund", JsonWert::Text(sperre.unwrap_or_default()))]), 0.0);
+        };
+        let regeln = projekt.regeln_lesen();
+        let beschreibung = Momentaufnahme { ordner: ki.orte.moment.clone() }.ueberblick(&projekt.kennung) + &Roadmap { ordner: ki.orte.roadmap.clone() }.kurz(&projekt.kennung);
+        let kurz = Vorlage::anfang(&regeln, Self::REGELN);
+        let auftrag = Vorlage::fuellen(Self::AUFTRAG, &[("auftrag", text), ("regeln", if kurz.is_empty() { "(keine)" } else { &kurz }), ("ueberblick", &beschreibung)]);
+        let anfrage = KiFrage::neu(Self::MODELL, Self::RUNDEN, auftrag, &projekt.ordner).map(|anfrage| anfrage.mit_werkzeugen(KiHilfe::<Claude>::LESEN, Momentaufnahme::VERBOTEN));
+        let antwort = ki.stellen(anfrage, &schluessel, kassen, false);
+        (Self::auswerten(&antwort.text, &regeln, antwort.kosten), antwort.kosten)
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Meldung {
+    const MODELL: &'static str = "meldung";
+    const RUNDEN: &'static str = "1";
+    const BERICHT: usize = 3000;
+    const KI: usize = 5000;
+    const STAND: usize = 1500;
+    const AUFTRAG: &'static str = concat!(
+        "Du bist die KI der Prüfstrecke auf dem Tower des Nutzers. Gerade ist etwas fertig geworden. Schreib ihm ",
+        "dazu eine kurze Nachricht in den Chat: was passiert ist, was das bedeutet, und was als Nächstes passiert ",
+        "oder was er tun kann. Deutsch, sehr einfache kurze Sätze, wie für ein Kind erklärt, höchstens 6 Sätze, ",
+        "keine Überschrift, nichts über dich selbst. Nutze nur die Fakten unten.\n\nProjekt: {titel}\n",
+        "Ereignis: {ereignis}\n\nBericht der Prüfung:\n{bericht}\n\nKI-Bericht:\n{ki}\n\nFreigabe-Stand:\n{stand}\n\n",
+        "{anweisungen}"
+    );
+
+    fn neu(tagebuch: Tagebuch) -> Self {
+        Self { tagebuch }
+    }
+
+    fn melden<K: Ki, P: Prozess + Clone>(&self, ki: &KiHilfe<K, P>, projekt: &Projekt, ereignis: &str, bericht: &str, ki_name: Option<&str>, kassen: &mut Kassenlage) {
+        let beginn = Instant::now();
+        let ergebnis = self.schreiben(ki, projekt, ereignis, bericht, ki_name, kassen);
+        let (kosten, kurz) = match ergebnis {
+            Ok(Some(kosten)) => (kosten, "gemeldet".to_owned()),
+            Ok(None) => (0.0, "übersprungen: kein Schlüssel oder Kasse gesperrt".to_owned()),
+            Err(grund) => (0.0, format!("Meldung gescheitert: {grund}")),
+        };
+        Auswertung::protokollieren::<Self>("melden", &projekt.kennung, beginn, kosten, &kurz);
+    }
+
+    fn schreiben<K: Ki, P: Prozess + Clone>(
+        &self,
+        ki: &KiHilfe<K, P>,
+        projekt: &Projekt,
+        ereignis: &str,
+        bericht: &str,
+        ki_name: Option<&str>,
+        kassen: &mut Kassenlage,
+    ) -> Result<Option<f64>, String> {
+        let Some(schluessel) = ki.schluessel(Some(&projekt.kennung)) else { return Ok(None) };
+        if kassen.sperre(false).is_some() {
+            return Ok(None);
+        }
+        let ki_text = ki_name
+            .and_then(|name| fs::read(ki.orte.berichte.join(name).join("bericht.md")).ok())
+            .map_or_else(|| "keiner".to_owned(), |roh| Auswertung::ki_teil(&String::from_utf8_lossy(&roh), Self::KI));
+        let stand = Vorlage::anfang(&JsonSchreiber::ZEILE.text(&Stand::oeffnen(&ki.orte.stand).projekt(&projekt.kennung)), Self::STAND);
+        let kurz = Vorlage::ende(bericht, Self::BERICHT);
+        let titel = projekt.titel();
+        let auftrag = Vorlage::fuellen(
+            Self::AUFTRAG,
+            &[
+                ("titel", &titel),
+                ("ereignis", ereignis),
+                ("bericht", if kurz.is_empty() { "keiner" } else { &kurz }),
+                ("ki", &ki_text),
+                ("stand", if stand.is_empty() { "keiner" } else { &stand }),
+                ("anweisungen", &Anweisungen::oeffnen(&ki.orte.anweisungen).als_text()),
+            ],
+        );
+        let anfrage = KiFrage::neu(Self::MODELL, Self::RUNDEN, auftrag, &ki.orte.strecke).map(|anfrage| anfrage.mit_werkzeugen("", Chronist::OHNE_WERKZEUGE));
+        let antwort = ki.stellen(anfrage, &schluessel, kassen, false);
+        let text = Auswertung::gestrichen(&antwort.text);
+        if !text.is_empty() {
+            self.tagebuch.eintragen((ki.jetzt)(), "antwort", &text, &projekt.kennung).map_err(|grund| format!("Tagebuch nicht geschrieben: {grund}"))?;
+        }
+        Ok(Some(antwort.kosten))
     }
 }
 
@@ -12369,10 +13045,12 @@ mod tests {
     }
 
     type Kifrage = (String, String, String, String);
+    type Kirechte = (std::path::PathBuf, String, String);
 
     struct Kiattrappe {
         antworten: std::sync::Mutex<std::collections::VecDeque<crate::KiAntwort>>,
         fragen: std::sync::Mutex<Vec<Kifrage>>,
+        rechte: std::sync::Mutex<Vec<Kirechte>>,
     }
 
     impl crate::Part for Kiattrappe {
@@ -12385,6 +13063,7 @@ mod tests {
     impl crate::Ki for Kiattrappe {
         fn fragen(&self, frage: &crate::KiFrage, schluessel: &str) -> crate::KiAntwort {
             self.fragen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((frage.modell.to_owned(), frage.runden.clone(), frage.auftrag.clone(), schluessel.to_owned()));
+            self.rechte.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((frage.ordner.clone(), frage.werkzeuge.clone(), frage.verboten.clone()));
             self.antworten.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop_front().unwrap_or_else(|| crate::KiAntwort::gescheitert("keine Antwort vorbereitet".into()))
         }
     }
@@ -12392,11 +13071,15 @@ mod tests {
     impl Kiattrappe {
         fn mit(antworten: &[(&str, f64)]) -> Self {
             let antworten = antworten.iter().map(|(text, kosten)| crate::KiAntwort { text: (*text).to_owned(), kosten: *kosten, gescheitert: false, limit: None }).collect();
-            Self { antworten: std::sync::Mutex::new(antworten), fragen: std::sync::Mutex::new(Vec::new()) }
+            Self { antworten: std::sync::Mutex::new(antworten), fragen: std::sync::Mutex::new(Vec::new()), rechte: std::sync::Mutex::new(Vec::new()) }
         }
 
         fn fragen(&self) -> Vec<Kifrage> {
             self.fragen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        }
+
+        fn rechte(&self) -> Vec<Kirechte> {
+            self.rechte.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
         }
     }
 
@@ -15574,8 +16257,10 @@ mod tests {
             #[test]
             fn modelltafel_ist_wortgleich_mit_python() {
                 let python = python_aufgaben();
-                assert_eq!(python.len(), 14);
-                let rust: Vec<(String, String)> = Modelltafel::AUFGABEN.iter().map(|(aufgabe, modell)| ((*aufgabe).to_owned(), (*modell).to_owned())).collect();
+                assert_eq!(python.len(), 13, "Python baut über die Leiter und hat keine Aufgabe bauen");
+                assert_eq!(Modelltafel::AUFGABEN.len(), 14, "Rust hat zusätzlich genau die Aufgabe bauen");
+                let rust: Vec<(String, String)> =
+                    Modelltafel::AUFGABEN.iter().filter(|(aufgabe, _)| *aufgabe != "bauen").map(|(aufgabe, modell)| ((*aufgabe).to_owned(), (*modell).to_owned())).collect();
                 assert_eq!(rust, python);
                 for (aufgabe, modell) in &python {
                     assert_eq!(Modelltafel::fuer(aufgabe).as_deref(), Ok(modell.as_str()));
@@ -16507,6 +17192,639 @@ mod tests {
                         .expect("Bericht")
                         .contains(&format!("## Prüfung\n\nNacharbeit an Version 0.3.0\n\n## KI\n\n### Opus arbeitet nach Ablehnung weiter (2.00 $)\n\nGründe des Nutzers:\n{gruende}"))
                 );
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            type Paare = &'static [(&'static str, &'static str)];
+
+            type Musterfall = (&'static str, Option<&'static str>, &'static str, Paare, &'static str, Paare, &'static str);
+
+            const MUSTER_FAELLE: &[Musterfall] = &[
+                ("ANWEISUNG: Immer testen.", Some("Immer testen."), "", &[], "ANWEISUNG: Immer testen.", &[], "ANWEISUNG: Immer testen."),
+                ("Hallo\nANWEISUNG: a\n\nrest", Some("a"), "Hallo\n\nrest", &[], "Hallo\nANWEISUNG: a\n\nrest", &[], "Hallo\nANWEISUNG: a\n\nrest"),
+                ("\n\n  ANWEISUNG:   x  \nnext", Some("x"), "\nnext", &[], "\n\n  ANWEISUNG:   x  \nnext", &[], "\n\n  ANWEISUNG:   x  \nnext"),
+                ("ANWEISUNG:", None, "ANWEISUNG:", &[], "ANWEISUNG:", &[], "ANWEISUNG:"),
+                ("ANWEISUNG:   ", Some(" "), "", &[], "ANWEISUNG:   ", &[], "ANWEISUNG:   "),
+                ("ANWEISUNG:\nfoo", Some("foo"), "", &[], "ANWEISUNG:\nfoo", &[], "ANWEISUNG:\nfoo"),
+                ("ANWEISUNG: a\r\nb", Some("a"), "\nb", &[], "ANWEISUNG: a\r\nb", &[], "ANWEISUNG: a\r\nb"),
+                ("ANWEISUNG: a\n\n\n b", Some("a"), "\n b", &[], "ANWEISUNG: a\n\n\n b", &[], "ANWEISUNG: a\n\n\n b"),
+                (
+                    "AKTION: pruefen chat\nAKTION: reparieren a-b\n  AKTION:   pruefen   chat  \nAKTION: Pruefen x\nAKTION: pruefen",
+                    None,
+                    "AKTION: pruefen chat\nAKTION: reparieren a-b\n  AKTION:   pruefen   chat  \nAKTION: Pruefen x\nAKTION: pruefen",
+                    &[("pruefen", "chat"), ("reparieren", "a-b"), ("pruefen", "chat")],
+                    "\n\n\nAKTION: Pruefen x\nAKTION: pruefen",
+                    &[],
+                    "AKTION: pruefen chat\nAKTION: reparieren a-b\n  AKTION:   pruefen   chat  \nAKTION: Pruefen x\nAKTION: pruefen",
+                ),
+                ("text AKTION: pruefen chat", None, "text AKTION: pruefen chat", &[], "text AKTION: pruefen chat", &[], "text AKTION: pruefen chat"),
+                ("AKTION: pruefen\nchat", None, "AKTION: pruefen\nchat", &[("pruefen", "chat")], "", &[], "AKTION: pruefen\nchat"),
+                (
+                    "BAUSTEIN: Muss | Immer testen.\nBAUSTEIN: verboten|Nie raten\nBAUSTEIN: Foo | x\nBAUSTEIN: Muss |",
+                    None,
+                    "BAUSTEIN: Muss | Immer testen.\nBAUSTEIN: verboten|Nie raten\nBAUSTEIN: Foo | x\nBAUSTEIN: Muss |",
+                    &[],
+                    "BAUSTEIN: Muss | Immer testen.\nBAUSTEIN: verboten|Nie raten\nBAUSTEIN: Foo | x\nBAUSTEIN: Muss |",
+                    &[("Muss", "Immer testen."), ("verboten", "Nie raten"), ("Foo", "x")],
+                    "\n\n\nBAUSTEIN: Muss |",
+                ),
+                ("BAUSTEIN: a | b | c", None, "BAUSTEIN: a | b | c", &[], "BAUSTEIN: a | b | c", &[("a", "b | c")], ""),
+                ("BAUSTEIN:\n Muss \n | x", None, "BAUSTEIN:\n Muss \n | x", &[], "BAUSTEIN:\n Muss \n | x", &[("Muss", "x")], ""),
+                (
+                    "BAUSTEIN: Muss | a\nBAUSTEIN: Muss | b\n\n\nBAUSTEIN:  | c",
+                    None,
+                    "BAUSTEIN: Muss | a\nBAUSTEIN: Muss | b\n\n\nBAUSTEIN:  | c",
+                    &[],
+                    "BAUSTEIN: Muss | a\nBAUSTEIN: Muss | b\n\n\nBAUSTEIN:  | c",
+                    &[("Muss", "a"), ("Muss", "b"), (" ", "c")],
+                    "\n",
+                ),
+                ("x\u{a0}ANWEISUNG: y", None, "x\u{a0}ANWEISUNG: y", &[], "x\u{a0}ANWEISUNG: y", &[], "x\u{a0}ANWEISUNG: y"),
+                ("\u{2003}ANWEISUNG:\u{3000}z\u{2028}", Some("z"), "", &[], "\u{2003}ANWEISUNG:\u{3000}z\u{2028}", &[], "\u{2003}ANWEISUNG:\u{3000}z\u{2028}"),
+                ("ANWEISUNG: ä\u{85}\nANWEISUNG: zwei", Some("ä"), "\n", &[], "ANWEISUNG: ä\u{85}\nANWEISUNG: zwei", &[], "ANWEISUNG: ä\u{85}\nANWEISUNG: zwei"),
+                ("ANWEISUNG: eins\u{1c}\nANWEISUNG: zwei \u{1f}", Some("eins"), "\n", &[], "ANWEISUNG: eins\u{1c}\nANWEISUNG: zwei \u{1f}", &[], "ANWEISUNG: eins\u{1c}\nANWEISUNG: zwei \u{1f}"),
+                ("", None, "", &[], "", &[], ""),
+                ("\n", None, "\n", &[], "\n", &[], "\n"),
+                ("ANWEISUNG: a AKTION: pruefen x", Some("a AKTION: pruefen x"), "", &[], "ANWEISUNG: a AKTION: pruefen x", &[], "ANWEISUNG: a AKTION: pruefen x"),
+                (
+                    "Text\nAKTION: reparieren chat\nANWEISUNG: Immer x.\nBAUSTEIN: Projekt | Ein Chat.\nSchluss",
+                    Some("Immer x."),
+                    "Text\nAKTION: reparieren chat\n\nBAUSTEIN: Projekt | Ein Chat.\nSchluss",
+                    &[("reparieren", "chat")],
+                    "Text\n\nANWEISUNG: Immer x.\nBAUSTEIN: Projekt | Ein Chat.\nSchluss",
+                    &[("Projekt", "Ein Chat.")],
+                    "Text\nAKTION: reparieren chat\nANWEISUNG: Immer x.\n\nSchluss",
+                ),
+            ];
+
+            const GLEICH_FAELLE: &[(&str, &str)] = &[
+                ("**Foo_ `Bar`  baz", "foo bar baz"),
+                ("Immer Tests schreiben.", "immer tests schreiben."),
+                ("  Kein\t`unsafe`\u{a0}außerhalb. ", "kein unsafe außerhalb."),
+                ("ÄÖÜ ß İ", "äöü ß i̇"),
+                ("", ""),
+                ("_*`", ""),
+                ("a\u{1c}b\u{2003}c", "a b c"),
+                ("Nur\nZeile\r\nzwei", "nur zeile zwei"),
+            ];
+
+            const TAGEBUCH_VORHER: &str = "{\"zeit\": 1796800000.0, \"art\": \"lauf\", \"projekt\": \"chat\", \"text\": \"Lauf gestartet\"}\n{\"zeit\": 1796800100.0, \"art\": \"du\", \"projekt\": \"\", \"text\": \"alt\"}\n{\"zeit\": 1796800200.0, \"art\": \"antwort\", \"projekt\": \"\", \"text\": \"alte Antwort\"}\n{\"zeit\": 1796800300.0, \"art\": \"neu\", \"projekt\": \"\", \"text\": \"neues Gespräch\"}\n{\"zeit\": 1796800400.0, \"art\": \"du\", \"projekt\": \"\", \"text\": \"Hallo\"}\n{\"zeit\": 1796800500.0, \"art\": \"antwort\", \"projekt\": \"chat\", \"text\": \"Hallo zurück\"}\n{\"zeit\": 1796800600.0, \"art\": \"ki\", \"projekt\": \"chat\", \"text\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}\n{\"zeit\": 1796800700.0, \"art\": \"freigabe\", \"projekt\": \"\", \"text\": \"frei ä\"}\n";
+
+            const BERICHT_NEU: &str = "# Chat 20261208-101500\n\n## Prüfung\n\nrot\n\n## KI\n\nBericht Text\n";
+            const BERICHT_ALT: &str = "# Chat 20261207-090000\n\n## KI\n\nAlt\n";
+
+            const LETZTER_BERICHT: (&str, &str) = ("chat-20261208-101500", "## KI\n\nBericht Text\n");
+
+            const G_FRAGE: &str = "  Wie läuft es?\nUnd \"jetzt\"?  ";
+            const G_LAGE: &str = "Lage: chat ist grün.";
+            const G_ANTWORT: &str =
+                "Das läuft.\nANWEISUNG: Immer testen.\nAKTION: pruefen chat\nAKTION: pruefen chat\nAKTION: reparieren unbekannt\nAKTION: loeschen chat\nAKTION: reparieren chat\nSchluss.";
+
+            const G_AUFTRAG: &str = "Du bist die KI der Prüfstrecke auf dem Tower des Nutzers und sprichst mit ihm über die Statusseite.\n\nSo arbeitet der Tower: Alle 2 Stunden holt er jedes Projekt frisch von GitHub und prüft es mit seiner eigenen Teststeuerung (Format, Clippy, Tests, Miri, Fuzzing). Bei neuem Rot sichtet Haiku, Sonnet repariert in einer Kopie unter /srv/pruef/ki, Opus übernimmt schwere oder unfertige Fälle. Ist eine Reparatur grün, legt ein festes Programm (der Briefträger) einen Pull Request mit neuer Version an. Veröffentlicht wird nur, wenn der Nutzer auf der Seite Freigeben klickt, nie durch eine KI. Lehnt er ab, arbeitet Opus weiter. Budget 50 $ im Monat, höchstens 5 Reparaturen am Tag. Kosten werden erst gebucht, wenn ein KI-Schritt fertig ist, laufende Arbeit kostet also schon, steht aber noch nicht in der Kasse.\n\nRegeln für deine Antwort:\n- Antworte direkt auf die Frage. Sprich nicht über dich selbst und nicht darüber, was du darfst.\n- Nutze nur Fakten aus den Daten unten oder aus Dateien, die du liest. Weißt du etwas nicht sicher, sag das ehrlich und rate nicht.\n- \"Läuft gerade\" ist die Wahrheit über laufende Arbeit. Ist dort etwas, arbeitet der Tower gerade.\n- Für Details lies Dateien: Berichte unter /srv/pruef/berichte/<name>/bericht.md und reparatur.patch, Protokolle unter /srv/pruef/projekte/<projekt>/target/pruefung/logs/, laufende Arbeit unter /srv/pruef/ki/<kopie>. Lies nur, was du für die Antwort brauchst.\n- Deutsch, sehr einfache kurze Sätze, wie für ein Kind erklärt. Höchstens 8 Sätze, außer der Nutzer will ausdrücklich mehr. Uhrzeiten wie in den Daten (Berliner Zeit).\n- Wenn der Nutzer eine dauerhafte Regel für die KI wünscht, schreibe als eigene Zeile genau \"ANWEISUNG: <die Regel in einem klaren Satz>\". Sonst schreibe diese Zeile nie.\n- Du kannst zwei Aktionen vorschlagen. Sie laufen erst, wenn der Nutzer auf den Knopf darunter klickt. Schreibe dafür eine eigene Zeile genau \"AKTION: pruefen <projekt>\" (Prüfung sofort starten statt bis zur nächsten geraden Stunde zu warten) oder \"AKTION: reparieren <projekt>\" (die KI repariert beim nächsten Rot sofort, auch wenn sie den Fehler schon kennt; startet dafür auch die Prüfung). <projekt> ist die Kennung aus der Lage, zum Beispiel meinprojekt. Schlage eine Aktion nur vor, wenn sie dem Nutzer wirklich hilft oder er danach fragt, und sag in einem Satz, was sie kostet oder wie lange sie dauert. Veröffentlichen kannst du nie vorschlagen, das geht nur über die Freigabe-Kachel.\n\nFeste Anweisungen des Nutzers, immer einhalten:\n- Immer testen.\n\nJetzt ist es 09.12. 10:15.\n\nLäuft gerade:\n- Prüfung chat (seit 10:00)\n\nLage:\nLage: chat ist grün.\n\nLetzter KI-Bericht (chat-20261208-101500):\n## KI\n\nBericht Text\n\n\nTagebuch (alt nach neu):\n09.12. 08:06 lauf [chat]: Lauf gestartet\n09.12. 08:16 ki [chat]: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n09.12. 08:18 freigabe: frei ä\n\nBisheriges Gespräch:\n09.12. 08:13 du: Hallo\n09.12. 08:15 antwort [chat]: Hallo zurück\n\nNeue Nachricht des Nutzers:\nWie läuft es?\nUnd \"jetzt\"?";
+            const G_ERGEBNIS: &str = "{\"antwort\": \"Das läuft.\\n\\n\\n\\n\\n\\nSchluss.\", \"vorschlag\": \"Immer testen.\", \"aktionen\": [{\"art\": \"pruefen\", \"projekt\": \"chat\", \"text\": \"Prüfung jetzt starten: Chat\"}, {\"art\": \"reparieren\", \"projekt\": \"chat\", \"text\": \"KI jetzt reparieren lassen: Chat\"}], \"kosten\": 0.1234}";
+            const G_TAGEBUCH: &str = "{\"zeit\": 1796807730.5, \"art\": \"du\", \"projekt\": \"\", \"text\": \"Wie läuft es?\\nUnd \\\"jetzt\\\"?\"}\n{\"zeit\": 1796807730.5, \"art\": \"antwort\", \"projekt\": \"\", \"text\": \"Das läuft.\\n\\n\\n\\n\\n\\nSchluss.\"}\n";
+
+            const G_RECHTE: (&str, &str, &str) = ("sonnet", "Read,Glob,Grep", "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task");
+
+            const R_REGELN: &str = "# Regeln\n\n- Immer testen.\n";
+            const R_ANTWORT: &str = "Gern.\nBAUSTEIN: muss | Immer die Tests laufen lassen.\nBAUSTEIN: Foo | falsch\nBAUSTEIN: Wächter | tests/ordnung.test.mjs prüft die Kette.\nBAUSTEIN: Verboten | xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nBAUSTEIN: Befehle | Befehl 0\nBAUSTEIN: Befehle | Befehl 1\nBAUSTEIN: Befehle | Befehl 2\nBAUSTEIN: Befehle | Befehl 3\nBAUSTEIN: Befehle | Befehl 4\nBAUSTEIN: Befehle | Befehl 5\nBAUSTEIN: Befehle | Befehl 6\nBAUSTEIN: Befehle | Befehl 7\nBAUSTEIN: Befehle | Befehl 8\nOk.";
+
+            const R_AUFTRAG: &str = "Du hilfst einem Menschen ohne Programmierkenntnisse, die CLAUDE.md seines Projekts Chat zu pflegen. Die CLAUDE.md ist das Regelwerk für jede KI, die an diesem Projekt arbeitet. Sie besteht aus genau diesen Kästen:\n- Projekt: Was das Projekt ist und wofür es da ist\n- Muss: Was jede KI immer tun muss\n- Verboten: Was nie passieren darf\n- Befehle: Wie man baut, testet und prüft\n- Wächter: Welcher Test welche Regel prüft\n\nJede Regel ist eine kurze, klare Anweisung in einem Satz, auf Deutsch, ohne Füllwörter. Muss-Regeln beginnen mit einem Verb oder mit \"Immer\", Verbote mit \"Nie\" oder \"Kein\".\n\nSo antwortest du:\n- Höchstens 4 sehr einfache, kurze Sätze, wie für ein Kind erklärt. Nichts über dich selbst.\n- Will der Mensch eine Regel hinzufügen oder ändern, schreibe für jede fertige Regel eine eigene Zeile genau so: BAUSTEIN: <Kasten> | <Regel>. <Kasten> ist einer der Kästen oben.\n- Widerspricht der Wunsch einer bestehenden Regel, sag das in einem Satz und nenne die Regel.\n- Fragt er nur etwas, erkläre es und schreibe keinen BAUSTEIN.\n\nAktuelle CLAUDE.md:\n# Regeln\n\n- Immer testen.\n\n\nBisheriges Gespräch:\nMensch: hallo\n\nNachricht des Menschen:\nFüge eine Regel hinzu.";
+            const R_ERGEBNIS: &str = "{\"antwort\": \"Gern.\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\nOk.\", \"bausteine\": [{\"kasten\": \"Muss\", \"text\": \"Immer die Tests laufen lassen.\"}, {\"kasten\": \"Wächter\", \"text\": \"tests/ordnung.test.mjs prüft die Kette.\"}, {\"kasten\": \"Verboten\", \"text\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}, {\"kasten\": \"Befehle\", \"text\": \"Befehl 0\"}, {\"kasten\": \"Befehle\", \"text\": \"Befehl 1\"}, {\"kasten\": \"Befehle\", \"text\": \"Befehl 2\"}, {\"kasten\": \"Befehle\", \"text\": \"Befehl 3\"}, {\"kasten\": \"Befehle\", \"text\": \"Befehl 4\"}], \"kosten\": 0.0005}";
+
+            const R_RECHTE: (&str, &str, &str) = ("haiku", "", "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Read,Glob,Grep,TodoWrite");
+
+            const E_REGELN: &str = "# Regeln\n\n- Immer **Tests** schreiben.\n- Kein `unsafe` außerhalb.\n";
+            const E_TEXT: &str = "Baue einen Lüfter";
+
+            const E_ANTWORTEN: &[(&str, f64)] = &[
+                (
+                    "Hier.\n<einschaetzung>{\"titel\": \"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT\", \"vorhanden\": \"teilweise\", \"wo\": \"src\", \"nutzen\": \"gut\", \"aufwand\": \"riesig\", \"risiko\": \"klein\", \"empfehlung\": \"anpassen\", \"grund\": 5, \"besser\": null, \"konflikte\": [{\"regel\": \"Immer Tests schreiben.\", \"warum\": \"w\", \"neu\": \"\"}, {\"regel\": \"Nicht vorhanden\", \"warum\": \"x\"}, {\"warum\": \"keine regel\"}, 3, {\"regel\": \"kein unsafe\", \"warum\": null, \"neu\": [1]}]}</einschaetzung>",
+                    0.123456,
+                ),
+                ("<einschaetzung>{kaputt</einschaetzung>", 0.5),
+                ("Keine Antwort im Format.", 0.0),
+                ("<einschaetzung> [1, 2] </einschaetzung>", 1.0005),
+                ("<einschaetzung>\n {\"vorhanden\": \"ja\", \"aufwand\": \"groß\", \"empfehlung\": \"lassen\", \"konflikte\": {\"regel\": \"x\"}}\n</einschaetzung>", 2.0),
+            ];
+
+            const E_ERGEBNISSE: &[&str] = &[
+                "{\"vorhanden\": \"teilweise\", \"aufwand\": \"klein\", \"empfehlung\": \"anpassen\", \"titel\": \"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT\", \"wo\": \"src\", \"nutzen\": \"gut\", \"risiko\": \"klein\", \"grund\": \"5\", \"besser\": \"\", \"konflikte\": [{\"regel\": \"Immer Tests schreiben.\", \"warum\": \"w\", \"neu\": \"\"}, {\"regel\": \"kein unsafe\", \"warum\": \"None\", \"neu\": \"[1]\"}], \"status\": \"fertig\", \"kosten\": 0.123}",
+                "{\"status\": \"gescheitert\", \"grund\": \"Die KI hat keine Einschätzung geliefert.\", \"kosten\": 0.5}",
+                "{\"status\": \"gescheitert\", \"grund\": \"Die KI hat keine Einschätzung geliefert.\", \"kosten\": 0.0}",
+                "{\"status\": \"gescheitert\", \"grund\": \"Die KI hat keine Einschätzung geliefert.\", \"kosten\": 1.0}",
+                "{\"vorhanden\": \"ja\", \"aufwand\": \"groß\", \"empfehlung\": \"lassen\", \"titel\": \"\", \"wo\": \"\", \"nutzen\": \"\", \"risiko\": \"\", \"grund\": \"\", \"besser\": \"\", \"konflikte\": [], \"status\": \"fertig\", \"kosten\": 2.0}",
+            ];
+
+            const E_AUFTRAG: &str = "Der Nutzer möchte dieses Projekt weiterentwickeln. Sein Auftrag:\n\nBaue einen Lüfter\n\nSchätze den Auftrag ein, bevor teuer gebaut wird. Ändere nichts. Nutze den Überblick unten und öffne höchstens wenige Dateien, um zu prüfen, ob es das schon gibt.\n\nRegeln des Projekts (CLAUDE.md):\n# Regeln\n\n- Immer **Tests** schreiben.\n- Kein `unsafe` außerhalb.\n\n\nEin Regelverstoß liegt nur vor, wenn der Auftrag ohne Änderung einer Regel nicht umsetzbar ist. Antworte auf Deutsch in sehr einfachen, kurzen Sätzen, am Ende genau mit diesem Block:\n<einschaetzung>{\"titel\": \"kurzer Titel, höchstens 6 Wörter\", \"vorhanden\": \"nein\" oder \"teilweise\" oder \"ja\", \"wo\": \"wo es schon steckt, sonst leer\", \"nutzen\": \"ein bis zwei Sätze: was es bringt\", \"aufwand\": \"klein\" oder \"mittel\" oder \"groß\", \"risiko\": \"ein Satz\", \"empfehlung\": \"bauen\" oder \"anpassen\" oder \"lassen\", \"grund\": \"ein Satz zur Empfehlung\", \"besser\": \"bessere Fassung des Auftrags, wenn anpassen, sonst leer\", \"konflikte\": [{\"regel\": \"die Regel wörtlich wie in der CLAUDE.md\", \"warum\": \"ein Satz\", \"neu\": \"neue Fassung der Regel, leer heißt streichen\"}]}</einschaetzung>";
+
+            const E_RECHTE: (&str, &str, &str) = ("sonnet:10", "Read,Glob,Grep", "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task");
+
+            const M_BERICHT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbEnde";
+
+            const M_AUFTRAG: &str = "Du bist die KI der Prüfstrecke auf dem Tower des Nutzers. Gerade ist etwas fertig geworden. Schreib ihm dazu eine kurze Nachricht in den Chat: was passiert ist, was das bedeutet, und was als Nächstes passiert oder was er tun kann. Deutsch, sehr einfache kurze Sätze, wie für ein Kind erklärt, höchstens 6 Sätze, keine Überschrift, nichts über dich selbst. Nutze nur die Fakten unten.\n\nProjekt: Chat\nEreignis: Version 0.2.0 ist grün.\n\nBericht der Prüfung:\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbEnde\n\nKI-Bericht:\n## KI\n\nBericht Text\n\n\nFreigabe-Stand:\n{\"status\": \"fertig\", \"version\": \"0.2.0\", \"zeit\": 1796807000.5}\n\nFeste Anweisungen des Nutzers, immer einhalten:\n- Immer testen.";
+            const M_TAGEBUCH: &str = "{\"zeit\": 1796807730.5, \"art\": \"antwort\", \"projekt\": \"chat\", \"text\": \"Alles gut. Version ist da.\"}\n";
+
+            const M_RECHTE: (&str, &str, &str) = ("haiku:1", "", "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Read,Glob,Grep,TodoWrite");
+
+            const M_LEER_AUFTRAG: &str = "Du bist die KI der Prüfstrecke auf dem Tower des Nutzers. Gerade ist etwas fertig geworden. Schreib ihm dazu eine kurze Nachricht in den Chat: was passiert ist, was das bedeutet, und was als Nächstes passiert oder was er tun kann. Deutsch, sehr einfache kurze Sätze, wie für ein Kind erklärt, höchstens 6 Sätze, keine Überschrift, nichts über dich selbst. Nutze nur die Fakten unten.\n\nProjekt: Chat\nEreignis: x\n\nBericht der Prüfung:\nkeiner\n\nKI-Bericht:\nkeiner\n\nFreigabe-Stand:\n{\"status\": \"fertig\", \"version\": \"0.2.0\", \"zeit\": 1796807000.5}\n\nFeste Anweisungen des Nutzers, immer einhalten:\n- Immer testen.";
+            const M_LEER_ZEILEN: usize = 0;
+
+            struct Rede {
+                wurzel: PathBuf,
+                hilfe: KiHilfe<Kiattrappe, crate::Prozesse>,
+                projekt: crate::Projekt,
+                kassen: crate::Kassenlage,
+                tagebuch: PathBuf,
+            }
+
+            fn rede(name: &str, antworten: &[(&str, f64)]) -> Rede {
+                let wurzel = crate::tests::ordner(name);
+                fs::create_dir_all(wurzel.join(".config/pruef")).expect("Schlüsselordner");
+                fs::write(wurzel.join(".config/pruef/anthropic-key"), format!("{SCHLUESSEL}\n")).expect("Schlüssel");
+                fs::create_dir_all(wurzel.join("regeln")).expect("Regeln");
+                let liste = crate::Projektliste {
+                    datei: PathBuf::new(),
+                    daten: crate::JsonLeser::lesen(b"{\"projekte\": {\"chat\": {\"titel\": \"Chat\", \"budget\": 1000}}, \"chat_budget\": 1000.0}").expect("Liste"),
+                };
+                let projekt = crate::Projekt::aus(&liste, "chat", &wurzel.join("projekte"), &wurzel.join("regeln"), PathBuf::from("/x"));
+                let hilfe = KiHilfe::mit(Kiattrappe::mit(antworten), wurzel.join(".config/pruef/anthropic-key"), wurzel.join("anthropic-sperre.json"), || JETZT_HILFE)
+                    .mit_werkstatt(crate::Prozesse, crate::Kiorte::unter(&wurzel));
+                let kassen =
+                    crate::Kassenlage { kasse: KiKasse::oeffnen(&wurzel.join("ki-kasse.json"), &[], "chat", JETZT_HILFE as i64), liste, console: crate::JsonWert::Text("keine Abfrage".into()) };
+                let tagebuch = wurzel.join("tagebuch.jsonl");
+                Rede { wurzel, hilfe, projekt, kassen, tagebuch }
+            }
+
+            impl Rede {
+                fn buch(&self) -> crate::Tagebuch {
+                    crate::Tagebuch { ziel: Some(self.tagebuch.clone()), quellen: vec![self.tagebuch.clone()] }
+                }
+
+                fn bericht(&self, name: &str, inhalt: &str) {
+                    let ordner = self.wurzel.join("berichte").join(name);
+                    fs::create_dir_all(&ordner).expect("Berichtsordner");
+                    fs::write(ordner.join("bericht.md"), inhalt).expect("Bericht");
+                }
+
+                fn regeln(&self, inhalt: &str) {
+                    fs::write(self.wurzel.join("regeln/chat.md"), inhalt).expect("Regelwerk");
+                }
+
+                fn anweisung(&self) {
+                    Anweisungen::oeffnen(&self.wurzel.join("anweisungen.json")).hinzufuegen("Immer testen.", JETZT).expect("Anweisung");
+                }
+
+                fn tagebuchtext(&self) -> String {
+                    fs::read_to_string(&self.tagebuch).unwrap_or_default()
+                }
+            }
+
+            fn text_von(wert: &crate::JsonWert) -> String {
+                crate::JsonSchreiber::ZEILE.text(wert)
+            }
+
+            #[test]
+            fn gespraechsteile_texte_und_grenzen_wie_python() {
+                use crate::{Chronist, Einschaetzung, Gespraech, Meldung, Momentaufnahme, RegelHelfer};
+                for (klasse, name, rust) in [
+                    ("Gespraech", "AUFTRAG", Gespraech::AUFTRAG),
+                    ("Gespraech", "LESEN", Gespraech::LESEN),
+                    ("Gespraech", "VERBOTEN", Momentaufnahme::VERBOTEN),
+                    ("Momentaufnahme", "VERBOTEN", Momentaufnahme::VERBOTEN),
+                    ("RegelHelfer", "AUFTRAG", RegelHelfer::AUFTRAG),
+                    ("RegelHelfer", "OHNE_WERKZEUGE", Chronist::OHNE_WERKZEUGE),
+                    ("Einschaetzung", "AUFTRAG", Einschaetzung::AUFTRAG),
+                    ("Meldung", "AUFTRAG", Meldung::AUFTRAG),
+                    ("Meldung", "OHNE_WERKZEUGE", Chronist::OHNE_WERKZEUGE),
+                    ("KiHilfe", "LESEN", Gespraech::LESEN),
+                ] {
+                    let python = python_text(klasse, name);
+                    assert!(python.len() > 2, "{klasse}.{name} gelesen");
+                    assert_eq!(rust, python, "{klasse}.{name} weicht von strecke/strecke.py ab");
+                }
+                let python = include_str!("../strecke/strecke.py");
+                for stelle in [
+                    "    MODELL = Modelltafel.fuer(\"gespraech\")\n",
+                    "    MODELL = Modelltafel.fuer(\"regelhelfer\")\n",
+                    "    MODELL = Modelltafel.fuer(\"meldung\")\n",
+                    "self.ki.fragen(self.MODELL, \"8\", auftrag, Ort.HEIM, schluessel, self.LESEN, self.VERBOTEN)",
+                    "self.ki.fragen(self.MODELL, \"1\", auftrag, Ort.HEIM, schluessel, None, self.OHNE_WERKZEUGE)",
+                    "self.ki.fragen(self.MODELL, \"1\", auftrag, Ort.STRECKE, schluessel, None, self.OHNE_WERKZEUGE)",
+                    "Modelltafel.fuer(\"einschaetzung\"), \"10\", auftrag, projekt.ordner, schluessel,\n                                         KiHilfe.LESEN, Momentaufnahme.VERBOTEN)",
+                    "MARKE = re.compile(r\"^\\s*ANWEISUNG:\\s*(.+?)\\s*$\", re.M)",
+                    "AKTION = re.compile(r\"^\\s*AKTION:\\s*([a-z]+)\\s+([a-z0-9-]+)\\s*$\", re.M)",
+                    "BAUSTEIN = re.compile(r\"^\\s*BAUSTEIN:\\s*([^|]+?)\\s*\\|\\s*(.+?)\\s*$\", re.M)",
+                    "AKTIONEN = {\"pruefen\": \"Prüfung jetzt starten\", \"reparieren\": \"KI jetzt reparieren lassen\"}",
+                    "(\"lauf\", \"ki\", \"anweisung\", \"system\", \"freigabe\", \"entscheidung\", \"tresor\", \"projekt\", \"kasse\", \"auftrag\")",
+                    "self.tagebuch.lesen(40, ",
+                    "self.verlauf(12)",
+                    "self.tagebuch.lesen(anzahl + 1, (\"du\", \"antwort\", \"neu\"))",
+                    "[:600]",
+                    "[-4000:]",
+                    "treffer.group(1)[:500]",
+                    "\"text\": text.strip()[:400]",
+                    "[:8]",
+                    "[:4]",
+                    "str(eintrag.get(\"regel\"))[:500]",
+                    "str(eintrag.get(\"warum\", \"\"))[:300]",
+                    "str(eintrag.get(\"neu\") or \"\")[:500]",
+                    "regeln=regeln[:30000] or \"(keine)\"",
+                    "bericht=bericht[-3000:] or \"keiner\"",
+                    "[:1500] or \"keiner\"",
+                    "[-5000:]",
+                    "rules = ((\"Die Frage ist 1 bis 2000 Zeichen lang\", lambda text: 1 <= len(text.strip()) <= 2000),)",
+                    "rules = ((\"Die Nachricht ist 1 bis 1000 Zeichen lang\", lambda text: 1 <= len(text.strip()) <= 1000),)",
+                    "KiHilfe.GROESSE",
+                ] {
+                    assert!(python.contains(stelle), "Python hat sich geändert: {stelle}");
+                }
+                for (titel, kurz, hilfe) in RegelHelfer::KAESTEN {
+                    assert!(python.contains(&format!("(\"{titel}\", \"{kurz}\", \"{hilfe}\")")), "Kasten {titel}");
+                }
+                assert_eq!((Gespraech::MODELL, RegelHelfer::MODELL, Meldung::MODELL, Einschaetzung::MODELL), ("gespraech", "regelhelfer", "meldung", "einschaetzung"));
+                for aufgabe in [Gespraech::MODELL, RegelHelfer::MODELL, Meldung::MODELL, Einschaetzung::MODELL] {
+                    assert!(Modelltafel::fuer(aufgabe).is_ok(), "{aufgabe} steht in der Modelltafel");
+                }
+                assert_eq!(Modelltafel::fuer(Gespraech::MODELL), Ok("sonnet"));
+                assert_eq!(Modelltafel::fuer(RegelHelfer::MODELL), Ok("haiku"));
+                assert_eq!(Modelltafel::fuer(Meldung::MODELL), Ok("haiku"));
+                assert_eq!(Modelltafel::fuer(Einschaetzung::MODELL), Ok("sonnet"));
+            }
+
+            #[test]
+            fn fragen_haben_regeln_als_daten() {
+                let eine = |zeichen: usize| " ".to_owned() + &"ä".repeat(zeichen) + "\n";
+                let gespraech = crate::Gespraech::neu(crate::Tagebuch { ziel: None, quellen: Vec::new() }, || 0.0);
+                assert_eq!(gespraech.pruefen(""), ["Die Frage ist 1 bis 2000 Zeichen lang"]);
+                assert_eq!(gespraech.pruefen(" \n\t"), ["Die Frage ist 1 bis 2000 Zeichen lang"]);
+                assert!(gespraech.pruefen(&eine(1)).is_empty() && gespraech.pruefen(&eine(2000)).is_empty());
+                assert_eq!(gespraech.pruefen(&eine(2001)), ["Die Frage ist 1 bis 2000 Zeichen lang"]);
+                assert_eq!(crate::RegelHelfer.pruefen(""), ["Die Nachricht ist 1 bis 1000 Zeichen lang"]);
+                assert!(crate::RegelHelfer.pruefen(&eine(1000)).is_empty());
+                assert_eq!(crate::RegelHelfer.pruefen(&eine(1001)), ["Die Nachricht ist 1 bis 1000 Zeichen lang"]);
+            }
+
+            #[test]
+            fn muster_stimmen_mit_python_re_ueberein() {
+                use crate::Muster;
+                let paare = |muster: &Muster, zeichen: &[char]| -> Vec<(String, String)> {
+                    muster.alle(zeichen).iter().map(|treffer| (Muster::gruppe(zeichen, treffer, 0), Muster::gruppe(zeichen, treffer, 1))).collect()
+                };
+                let erwartet = |paare: &[(&str, &str)]| -> Vec<(String, String)> { paare.iter().map(|(links, rechts)| ((*links).to_owned(), (*rechts).to_owned())).collect() };
+                assert!(MUSTER_FAELLE.len() > 20);
+                for (text, marke, ohne_marke, aktionen, ohne_aktion, bausteine, ohne_baustein) in MUSTER_FAELLE {
+                    let zeichen: Vec<char> = text.chars().collect();
+                    let anweisung = Muster::anweisung();
+                    let gefunden = anweisung.suchen(&zeichen, 0).map(|treffer| Muster::gruppe(&zeichen, &treffer, 0));
+                    assert_eq!(gefunden.as_deref(), *marke, "ANWEISUNG in {text:?}");
+                    assert_eq!(anweisung.entfernen(text), *ohne_marke, "ANWEISUNG entfernt in {text:?}");
+                    let aktion = Muster::aktion();
+                    assert_eq!(paare(&aktion, &zeichen), erwartet(aktionen), "AKTION in {text:?}");
+                    assert_eq!(aktion.entfernen(text), *ohne_aktion, "AKTION entfernt in {text:?}");
+                    let baustein = Muster::baustein();
+                    assert_eq!(paare(&baustein, &zeichen), erwartet(bausteine), "BAUSTEIN in {text:?}");
+                    assert_eq!(baustein.entfernen(text), *ohne_baustein, "BAUSTEIN entfernt in {text:?}");
+                }
+                for (text, gleich) in GLEICH_FAELLE {
+                    assert_eq!(crate::Einschaetzung::gleich(text), *gleich, "gleich({text:?})");
+                }
+            }
+
+            #[test]
+            fn muster_halten_auf_zufaelligen_und_verdorbenen_antworten() {
+                use crate::{Dice, Muster};
+                const STUECKE: &[&str] = &[
+                    "ANWEISUNG:",
+                    "AKTION:",
+                    "BAUSTEIN:",
+                    "pruefen",
+                    "reparieren",
+                    "chat",
+                    "a-b",
+                    "|",
+                    " ",
+                    "  ",
+                    "\n",
+                    "\r\n",
+                    "\r",
+                    "\t",
+                    "\u{3000}",
+                    "\u{85}",
+                    "\u{1c}",
+                    "ä",
+                    "x",
+                    "Muss",
+                    "<",
+                    ">",
+                    "{",
+                    "}",
+                    "\"",
+                    "`",
+                    "_",
+                    "*",
+                ];
+                let mut dice = Dice::new(0x4b69_0010);
+                let (anweisung, aktion, baustein) = (Muster::anweisung(), Muster::aktion(), Muster::baustein());
+                for _ in 0..Dice::rounds(500) {
+                    let text: String = (0..dice.bis(40)).map(|_| STUECKE[dice.bis(STUECKE.len() as u64) as usize]).collect();
+                    let zeichen: Vec<char> = text.chars().collect();
+                    for muster in [&anweisung, &aktion, &baustein] {
+                        let treffer = muster.alle(&zeichen);
+                        let mut ende = 0;
+                        for eins in &treffer {
+                            assert!(eins.von >= ende && eins.bis > eins.von && eins.bis <= zeichen.len(), "ordentlich und ohne Überschneidung in {text:?}");
+                            assert!(eins.von == 0 || zeichen[eins.von - 1] == '\n', "Anfang liegt am Zeilenanfang in {text:?}");
+                            for (von, bis) in &eins.gruppen {
+                                assert!(von <= bis && *bis <= eins.bis && *von >= eins.von, "Gruppe liegt im Treffer in {text:?}");
+                                assert!(bis > von, "Gruppen sind nie leer in {text:?}");
+                            }
+                            ende = eins.bis;
+                        }
+                        let ohne = muster.entfernen(&text);
+                        assert!(ohne.chars().count() <= zeichen.len(), "Entfernen macht nie länger: {text:?}");
+                        assert_eq!(treffer.is_empty(), ohne == text, "ohne Treffer bleibt der Text, mit Treffer ändert er sich: {text:?}");
+                    }
+                    for (links, rechts) in aktion.alle(&zeichen).iter().map(|eins| (Muster::gruppe(&zeichen, eins, 0), Muster::gruppe(&zeichen, eins, 1))) {
+                        assert!(!links.is_empty() && links.chars().all(|zeichen| zeichen.is_ascii_lowercase()), "Art {links:?}");
+                        assert!(!rechts.is_empty() && rechts.chars().all(|zeichen| zeichen.is_ascii_lowercase() || zeichen.is_ascii_digit() || zeichen == '-'), "Kennung {rechts:?}");
+                    }
+                    for eins in baustein.alle(&zeichen) {
+                        assert!(!Muster::gruppe(&zeichen, &eins, 0).contains('|'), "Kasten ohne Strich in {text:?}");
+                        assert!(!Muster::gruppe(&zeichen, &eins, 1).contains('\n'), "Regel ohne Zeilenumbruch in {text:?}");
+                    }
+                    let gleich = crate::Einschaetzung::gleich(&text);
+                    assert_eq!(crate::Einschaetzung::gleich(&gleich), gleich, "gleich ist stabil: {text:?}");
+                }
+            }
+
+            #[test]
+            fn gespraech_schreibt_verlauf_und_antwort_byte_fuer_byte_wie_python() {
+                let mut a = rede("ki-gespraech", &[(G_ANTWORT, 0.12344)]);
+                fs::write(&a.tagebuch, TAGEBUCH_VORHER).expect("Tagebuch");
+                a.bericht("chat-20261208-101500", BERICHT_NEU);
+                a.bericht("chat-20261207-090000", BERICHT_ALT);
+                fs::write(a.wurzel.join("berichte/datei-9"), "keine Ordner").expect("Datei");
+                a.anweisung();
+                let gespraech = crate::Gespraech::neu(a.buch(), || JETZT_HILFE);
+                assert_eq!(crate::Gespraech::letzter_bericht(&a.wurzel.join("berichte")), (LETZTER_BERICHT.0.to_owned(), LETZTER_BERICHT.1.to_owned()), "letzter Bericht wie Python");
+                let arbeit = vec![("Prüfung chat".to_owned(), "10:00".to_owned())];
+                let (ergebnis, protokoll) = mitschreiben(|| gespraech.fragen(&a.hilfe, G_FRAGE, G_LAGE, &arbeit, &mut a.kassen));
+                assert_eq!(text_von(&ergebnis.expect("Antwort")), G_ERGEBNIS);
+                assert_eq!(a.tagebuchtext(), format!("{TAGEBUCH_VORHER}{G_TAGEBUCH}"), "Verlaufsdatei Byte für Byte wie Python");
+                let fragen = a.hilfe.ki.fragen();
+                assert_eq!(fragen.len(), 1);
+                assert_eq!((fragen[0].0.as_str(), fragen[0].1.as_str(), fragen[0].3.as_str()), ("sonnet", "8", SCHLUESSEL));
+                assert_eq!(fragen[0].2, G_AUFTRAG, "Prompt Zeichen für Zeichen wie Python");
+                assert_eq!(a.hilfe.ki.rechte(), [(a.wurzel.clone(), G_RECHTE.1.to_owned(), G_RECHTE.2.to_owned())]);
+                assert!((a.kassen.kasse.monat_kosten(Some("chat")) - 0.1234).abs() < 1e-9, "Kosten auf vier Stellen gebucht wie Python: {}", a.kassen.kasse.monat_kosten(Some("chat")));
+                assert!(!protokoll.contains(SCHLUESSEL), "kein Schlüssel im Protokoll: {protokoll}");
+                assert!(
+                    protokoll.contains("Gespraech fragen") && protokoll.contains("kosten=0.1234 $") && protokoll.contains("dauer=") && protokoll.contains("ergebnis=Antwort mit 2 Aktionen"),
+                    "{protokoll}"
+                );
+                gespraech.neu_beginnen().expect("neu");
+                let neu = "{\"zeit\": 1796807730.5, \"art\": \"neu\", \"projekt\": \"\", \"text\": \"neues Gespräch\"}\n";
+                assert_eq!(a.tagebuchtext(), format!("{TAGEBUCH_VORHER}{G_TAGEBUCH}{neu}"));
+                assert!(gespraech.verlauf(12).is_empty(), "nach neu beginnt das Gespräch leer");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn gespraech_fragt_ohne_schluessel_oder_bei_sperre_nichts() {
+                let mut a = rede("ki-gespraech-sperre", &[("nie", 1.0)]);
+                let gespraech = crate::Gespraech::neu(a.buch(), || JETZT_HILFE);
+                a.kassen.console = crate::JsonLeser::lesen(b"{\"monat\": \"2026-12\", \"tower\": {\"kosten\": 9000.0}}").expect("Console");
+                let sperre = gespraech.fragen(&a.hilfe, "Hallo?", "", &[], &mut a.kassen).expect_err("gesperrt");
+                assert!(sperre.starts_with("Die KI pausiert: Gesamtbudget") && sperre.ends_with('.'), "{sperre}");
+                a.kassen.console = crate::JsonWert::Text("keine Abfrage".into());
+                fs::remove_file(a.wurzel.join(".config/pruef/anthropic-key")).expect("Schlüssel weg");
+                assert_eq!(gespraech.fragen(&a.hilfe, "Hallo?", "", &[], &mut a.kassen), Err("Auf dem Tower fehlt der API-Schlüssel.".into()));
+                assert!(a.hilfe.ki.fragen().is_empty(), "keine Frage an die KI");
+                assert_eq!(a.tagebuchtext(), "", "nichts ins Tagebuch");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn gespraech_meldet_ein_nicht_beschreibbares_tagebuch_ohne_abbruch() {
+                let mut a = rede("ki-gespraech-tagebuch", &[("Hallo.", 0.5)]);
+                let buch = crate::Tagebuch { ziel: Some(a.wurzel.join("fehlt/tagebuch.jsonl")), quellen: Vec::new() };
+                let gespraech = crate::Gespraech::neu(buch, || JETZT_HILFE);
+                let fehler = gespraech.fragen(&a.hilfe, "Hallo?", "", &[], &mut a.kassen).expect_err("Tagebuch");
+                assert!(fehler.starts_with("Tagebuch nicht geschrieben: "), "{fehler}");
+                assert!(a.hilfe.ki.fragen().is_empty(), "Python schreibt die Frage vor dem Aufruf: ohne Tagebuch keine Frage");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn regelhelfer_wie_python_und_nur_mit_allgemeinem_schluessel() {
+                let mut a = rede("ki-regelhelfer", &[(R_ANTWORT, 0.0004999), ("Nur eine Erklärung.", 0.0)]);
+                a.regeln(R_REGELN);
+                let (ergebnis, protokoll) = mitschreiben(|| crate::RegelHelfer.helfen(&a.hilfe, &a.projekt, " Füge eine Regel hinzu. ", "Mensch: hallo", &mut a.kassen));
+                assert_eq!(text_von(&ergebnis.expect("Antwort")), R_ERGEBNIS);
+                let fragen = a.hilfe.ki.fragen();
+                assert_eq!((fragen[0].0.as_str(), fragen[0].1.as_str(), fragen[0].3.as_str()), ("haiku", "1", SCHLUESSEL));
+                assert_eq!(fragen[0].2, R_AUFTRAG, "Prompt Zeichen für Zeichen wie Python");
+                assert_eq!(a.hilfe.ki.rechte(), [(a.wurzel.clone(), R_RECHTE.1.to_owned(), R_RECHTE.2.to_owned())]);
+                assert!(!protokoll.contains(SCHLUESSEL), "kein Schlüssel im Protokoll");
+                assert!(protokoll.contains("RegelHelfer helfen") && protokoll.contains("kosten=0.0005 $") && protokoll.contains("ergebnis=Antwort mit 8 Bausteinen"), "{protokoll}");
+                let leer = crate::RegelHelfer.helfen(&a.hilfe, &a.projekt, "Was ist das?", "", &mut a.kassen).expect("Antwort");
+                assert_eq!(text_von(&leer), "{\"antwort\": \"Nur eine Erklärung.\", \"bausteine\": [], \"kosten\": 0.0}");
+                assert!(a.hilfe.ki.fragen()[1].2.contains("Bisheriges Gespräch:\nnoch keins\n\nNachricht des Menschen:\nWas ist das?"));
+                fs::remove_file(a.wurzel.join(".config/pruef/anthropic-key")).expect("allgemeiner Schlüssel weg");
+                fs::create_dir_all(a.wurzel.join(".config/pruef/projekte/chat")).expect("Projektschlüssel");
+                fs::write(a.wurzel.join(".config/pruef/projekte/chat/anthropic-key"), SCHLUESSEL).expect("Projektschlüssel");
+                assert_eq!(
+                    crate::RegelHelfer.helfen(&a.hilfe, &a.projekt, "Hallo", "", &mut a.kassen),
+                    Err("Auf dem Tower fehlt der API-Schlüssel.".into()),
+                    "wie Python nur der allgemeine Schlüssel"
+                );
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn einschaetzung_prueft_gleich_und_schlaegt_nur_vor() {
+                let mut a = rede("ki-einschaetzung", E_ANTWORTEN);
+                a.regeln(E_REGELN);
+                let projektordner = a.projekt.ordner.clone();
+                let mut ergebnisse = Vec::new();
+                let (_, protokoll) = mitschreiben(|| {
+                    for _ in E_ANTWORTEN {
+                        ergebnisse.push(text_von(&crate::Einschaetzung.pruefen(&a.hilfe, &a.projekt, E_TEXT, &mut a.kassen)));
+                    }
+                });
+                assert_eq!(ergebnisse, E_ERGEBNISSE, "Einschätzungen wie Python");
+                let fragen = a.hilfe.ki.fragen();
+                assert_eq!((fragen[0].0.as_str(), fragen[0].1.as_str(), fragen[0].3.as_str()), ("sonnet", "10", SCHLUESSEL));
+                assert_eq!(fragen[0].2, E_AUFTRAG, "Prompt Zeichen für Zeichen wie Python");
+                assert_eq!(a.hilfe.ki.rechte()[0], (projektordner.clone(), E_RECHTE.1.to_owned(), E_RECHTE.2.to_owned()));
+                assert_eq!(E_RECHTE.0, "sonnet:10");
+                assert_eq!(fs::read_to_string(a.wurzel.join("regeln/chat.md")).expect("Regelwerk"), E_REGELN, "die Einschätzung ändert keine Regel");
+                assert!(!projektordner.exists(), "und nichts im Projekt");
+                let summe: f64 = E_ANTWORTEN.iter().map(|(_, kosten)| kosten).sum();
+                assert!((a.kassen.kasse.monat_kosten(Some("chat")) - summe).abs() < 5e-4, "Kosten gebucht, je Buchung auf vier Stellen gerundet");
+                assert!(!protokoll.contains(SCHLUESSEL) && protokoll.contains("Einschaetzung pruefen") && protokoll.contains("ergebnis=fertig"), "{protokoll}");
+                assert!(protokoll.contains("ergebnis=gescheitert: Die KI hat keine Einschätzung geliefert."), "{protokoll}");
+                a.kassen.console = crate::JsonLeser::lesen(b"{\"monat\": \"2026-12\", \"tower\": {\"kosten\": 9000.0}}").expect("Console");
+                let wartet = crate::Einschaetzung.pruefen(&a.hilfe, &a.projekt, E_TEXT, &mut a.kassen);
+                assert_eq!(wartet.feld("status"), Some(&crate::JsonWert::Text("wartet".into())));
+                assert!(matches!(wartet.feld("grund"), Some(crate::JsonWert::Text(grund)) if grund.starts_with("Gesamtbudget")), "{wartet:?}");
+                a.kassen.console = crate::JsonWert::Text("keine Abfrage".into());
+                fs::remove_file(a.wurzel.join(".config/pruef/anthropic-key")).expect("Schlüssel weg");
+                let ohne = crate::Einschaetzung.pruefen(&a.hilfe, &a.projekt, E_TEXT, &mut a.kassen);
+                assert_eq!(text_von(&ohne), "{\"status\": \"wartet\", \"grund\": \"auf dem Tower fehlt der API-Schlüssel\"}");
+                assert_eq!(a.hilfe.ki.fragen().len(), E_ANTWORTEN.len(), "gesperrt oder ohne Schlüssel fragt nichts");
+                fs::create_dir_all(a.wurzel.join(".config/pruef/projekte/chat")).expect("Projektschlüssel");
+                fs::write(a.wurzel.join(".config/pruef/projekte/chat/anthropic-key"), SCHLUESSEL).expect("Projektschlüssel");
+                let eigen = crate::Einschaetzung.pruefen(&a.hilfe, &a.projekt, E_TEXT, &mut a.kassen);
+                assert_eq!(eigen.feld("status"), Some(&crate::JsonWert::Text("gescheitert".into())), "der Schlüssel des Projekts gilt, die Attrappe hat nichts mehr zu sagen");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn einschaetzung_gegenprobe_regel_muss_in_der_claude_md_stehen() {
+                let daten =
+                    crate::JsonLeser::lesen(b"{\"konflikte\": [{\"regel\": \"Gibt es nicht\", \"warum\": \"x\"}, {\"regel\": \"immer TESTS schreiben\", \"warum\": \"y\", \"neu\": \"Nie.\"}]}")
+                        .expect("Daten");
+                let konflikte = crate::Einschaetzung::konflikte(&daten, "- Immer **Tests** schreiben.\n- Anderes");
+                assert_eq!(konflikte.len(), 1);
+                assert_eq!(text_von(&konflikte[0]), "{\"regel\": \"immer TESTS schreiben\", \"warum\": \"y\", \"neu\": \"Nie.\"}");
+                assert!(crate::Einschaetzung::konflikte(&daten, "").is_empty(), "ohne Regelwerk kein Konflikt");
+                let viele = format!("{{\"konflikte\": [{}]}}", ["{\"regel\": \"a\"}"; 9].join(", "));
+                let viele = crate::JsonLeser::lesen(viele.as_bytes()).expect("Daten");
+                assert_eq!(crate::Einschaetzung::konflikte(&viele, "a").len(), 4, "höchstens vier");
+            }
+
+            #[test]
+            fn meldung_schreibt_tagebuch_wie_python_und_scheitert_leise() {
+                let mut a = rede("ki-meldung", &[("  Alles gut. Version ist da.\n", 0.01), ("", 0.01), ("nie", 1.0)]);
+                a.anweisung();
+                a.bericht("chat-20261208-101500", BERICHT_NEU);
+                fs::create_dir_all(a.wurzel.join("strecke")).expect("Strecke");
+                fs::write(a.wurzel.join("stand.json"), "{\"chat\": {\"status\": \"fertig\", \"version\": \"0.2.0\", \"zeit\": 1796807000.5}}").expect("Stand");
+                let meldung = crate::Meldung::neu(a.buch());
+                let ((), protokoll) = mitschreiben(|| meldung.melden(&a.hilfe, &a.projekt, "Version 0.2.0 ist grün.", M_BERICHT, Some("chat-20261208-101500"), &mut a.kassen));
+                assert_eq!(a.hilfe.ki.fragen()[0].2, M_AUFTRAG, "Prompt Zeichen für Zeichen wie Python");
+                assert_eq!(a.tagebuchtext(), M_TAGEBUCH, "Tagebuch Byte für Byte wie Python");
+                assert_eq!(a.hilfe.ki.rechte(), [(a.wurzel.join("strecke"), M_RECHTE.1.to_owned(), M_RECHTE.2.to_owned())]);
+                assert_eq!(M_RECHTE.0, "haiku:1");
+                assert!(!protokoll.contains(SCHLUESSEL) && protokoll.contains("Meldung melden") && protokoll.contains("ergebnis=gemeldet") && protokoll.contains("kosten=0.0100 $"), "{protokoll}");
+                meldung.melden(&a.hilfe, &a.projekt, "x", "", None, &mut a.kassen);
+                assert_eq!(a.hilfe.ki.fragen()[1].2, M_LEER_AUFTRAG);
+                assert_eq!(a.tagebuchtext(), M_TAGEBUCH, "leere Antwort schreibt nichts (Python: {M_LEER_ZEILEN} Zeilen)");
+                assert_eq!(M_LEER_ZEILEN, 0);
+                a.kassen.console = crate::JsonLeser::lesen(b"{\"monat\": \"2026-12\", \"tower\": {\"kosten\": 9000.0}}").expect("Console");
+                meldung.melden(&a.hilfe, &a.projekt, "x", "", None, &mut a.kassen);
+                assert_eq!(a.hilfe.ki.fragen().len(), 2, "bei gesperrter Kasse keine Frage");
+                a.kassen.console = crate::JsonWert::Text("keine Abfrage".into());
+                let kaputt = crate::Meldung::neu(crate::Tagebuch { ziel: Some(a.wurzel.join("fehlt/tagebuch.jsonl")), quellen: Vec::new() });
+                let ((), protokoll) = mitschreiben(|| kaputt.melden(&a.hilfe, &a.projekt, "x", "", None, &mut a.kassen));
+                assert!(protokoll.contains("ergebnis=Meldung gescheitert: Tagebuch nicht geschrieben: "), "{protokoll}");
+                fs::remove_file(a.wurzel.join(".config/pruef/anthropic-key")).expect("Schlüssel weg");
+                meldung.melden(&a.hilfe, &a.projekt, "x", "", None, &mut a.kassen);
+                assert_eq!(a.hilfe.ki.fragen().len(), 3, "ohne Schlüssel keine Frage");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn leser_der_verlaufsdateien_halten_auf_zufaelligen_und_verdorbenen_eingaben() {
+                use crate::Dice;
+                const ARTEN: &[&str] = &["du", "antwort", "neu", "lauf", "ki", "freigabe"];
+                const WORTE: &[&str] = &["Hallo", " ", "\\n", "ä", "\\\"", "\\u00e4", "x", "ANWEISUNG:", "\\t", "→"];
+                let a = rede("ki-leser", &[]);
+                let zweite = a.wurzel.join("zweites.jsonl");
+                let buch = crate::Tagebuch { ziel: None, quellen: vec![a.tagebuch.clone(), zweite.clone(), a.wurzel.join("gibt-es-nicht.jsonl")] };
+                let gespraech = crate::Gespraech::neu(crate::Tagebuch { ziel: None, quellen: vec![a.tagebuch.clone(), zweite.clone()] }, || JETZT_HILFE);
+                let mut dice = Dice::new(0x4b69_0020);
+                let datei = |dice: &mut Dice| -> Vec<u8> {
+                    let mut roh = Vec::new();
+                    for _ in 0..dice.bis(30) {
+                        let zeit = 1_796_000_000.0 + dice.bis(2000) as f64 * 0.5;
+                        let text: String = (0..dice.bis(6)).map(|_| WORTE[dice.bis(WORTE.len() as u64) as usize]).collect();
+                        let art = ARTEN[dice.bis(ARTEN.len() as u64) as usize];
+                        let zeile = match dice.bis(10) {
+                            0 => format!("{{\"zeit\": {zeit}, \"art\": \"{art}\""),
+                            1 => "[1, 2]".to_owned(),
+                            2 => String::new(),
+                            3 => format!("{{\"zeit\": \"spät\", \"art\": \"{art}\", \"projekt\": \"\", \"text\": \"{text}\"}}"),
+                            4 => format!("{{\"zeit\": {zeit}, \"projekt\": \"chat\", \"text\": \"{text}\"}}"),
+                            5 => format!("{{\"zeit\": {zeit}, \"art\": \"{art}\", \"projekt\": null, \"text\": 42}}"),
+                            6 => format!("{{\"zeit\": {zeit}, \"art\": \"{art}\", \"projekt\": \"chat\", \"text\": \"{}\"}}", "w".repeat(5000)),
+                            _ => format!("{{\"zeit\": {zeit}, \"art\": \"{art}\", \"projekt\": \"{}\", \"text\": \"{text}\"}}", if dice.bis(2) == 0 { "chat" } else { "" }),
+                        };
+                        roh.extend(zeile.as_bytes());
+                        if dice.bis(8) == 0 {
+                            roh.extend([0xff, 0xfe, 0x80]);
+                        }
+                        roh.extend(["\n", "\r\n", "\r", "\u{2028}"][dice.bis(4) as usize].as_bytes());
+                    }
+                    roh
+                };
+                for _ in 0..Dice::rounds(200) {
+                    fs::write(&a.tagebuch, datei(&mut dice)).expect("Tagebuch");
+                    fs::write(&zweite, datei(&mut dice)).expect("zweites Tagebuch");
+                    let alle = buch.lesen(13, Some(&["du", "antwort", "neu"][..]));
+                    assert!(alle.len() <= 13 && alle.windows(2).all(|paar| crate::Tagebuch::zeit(&paar[0]) <= crate::Tagebuch::zeit(&paar[1])), "sortiert und begrenzt");
+                    let verlauf = gespraech.verlauf(12);
+                    let letzte_neu = alle.iter().rposition(|eintrag| matches!(eintrag.feld("art"), Some(crate::JsonWert::Text(art)) if art == "neu"));
+                    let erwartet: Vec<crate::JsonWert> = match letzte_neu {
+                        Some(stelle) => alle[stelle + 1..].to_vec(),
+                        None => alle[alle.len().saturating_sub(12)..].to_vec(),
+                    };
+                    assert_eq!(verlauf, erwartet, "Verlauf wie Python: nach dem letzten neu, sonst die letzten zwölf");
+                    assert!(verlauf.len() <= 12 && verlauf.iter().all(|eintrag| matches!(eintrag.feld("art"), Some(crate::JsonWert::Text(art)) if art == "du" || art == "antwort")));
+                    for eintrag in &verlauf {
+                        let zeile = gespraech.zeile(eintrag);
+                        assert!(zeile.starts_with(&crate::Uhr::text(crate::Tagebuch::zeit(eintrag))), "{zeile}");
+                        let text = zeile.split_once(": ").map(|(_, text)| text.to_owned()).unwrap_or_default();
+                        assert!(text.chars().count() <= 600 + 8, "Text auf 600 Zeichen gekürzt: {zeile}");
+                    }
+                    let alles = gespraech.tagebuch.lesen(40, None);
+                    assert!(alles.len() <= 40);
+                }
+                let berichte = a.wurzel.join("berichte");
+                let namen = ["chat-1", "chat-2", "ä", "z", "Z", "chat-20261209-000000", "", "a-b"];
+                for _ in 0..Dice::rounds(150) {
+                    let _ = fs::remove_dir_all(&berichte);
+                    fs::create_dir_all(&berichte).expect("Berichte");
+                    let mut erwartet: Option<(String, Option<String>)> = None;
+                    for _ in 0..dice.bis(6) {
+                        let name = format!("{}{}", namen[dice.bis(namen.len() as u64) as usize], dice.bis(4));
+                        let ordner = berichte.join(&name);
+                        if ordner.exists() {
+                            continue;
+                        }
+                        if dice.bis(5) == 0 {
+                            fs::write(&ordner, "Datei statt Ordner").expect("Datei");
+                            continue;
+                        }
+                        fs::create_dir_all(&ordner).expect("Ordner");
+                        let inhalt: Option<Vec<u8>> = match dice.bis(5) {
+                            0 => None,
+                            1 => Some(vec![0xff, b'#', b'#', b' ', b'K', b'I', 0xfe, b'x']),
+                            2 => Some(format!("# Titel\n\n## Prüfung\n{}\n\n## KI\n\n{}", "p".repeat(dice.bis(9000) as usize), "k".repeat(dice.bis(9000) as usize)).into_bytes()),
+                            3 => Some("ohne Abschnitt ".repeat(dice.bis(700) as usize).into_bytes()),
+                            _ => Some(Vec::new()),
+                        };
+                        if let Some(inhalt) = &inhalt {
+                            fs::write(ordner.join("bericht.md"), inhalt).expect("Bericht");
+                        }
+                        if erwartet.as_ref().is_none_or(|(bisher, _)| name > *bisher) {
+                            erwartet = Some((name, inhalt.map(|roh| String::from_utf8_lossy(&roh).into_owned())));
+                        }
+                    }
+                    let (name, text) = crate::Gespraech::letzter_bericht(&berichte);
+                    match erwartet {
+                        Some((hoechster, Some(inhalt))) => {
+                            let ki = inhalt.find("## KI").map_or(inhalt.as_str(), |stelle| &inhalt[stelle..]);
+                            let zeichen: Vec<char> = ki.chars().collect();
+                            let ende: String = zeichen[zeichen.len().saturating_sub(4000)..].iter().collect();
+                            assert_eq!((name, text), (hoechster, ende), "letzter Bericht wie Python");
+                        }
+                        _ => assert_eq!((name.as_str(), text.as_str()), ("keiner", "Noch kein KI-Bericht."), "ohne lesbaren Bericht wie Python"),
+                    }
+                }
+                assert_eq!(crate::Gespraech::letzter_bericht(&a.wurzel.join("gibt-es-nicht")), ("keiner".to_owned(), "Noch kein KI-Bericht.".to_owned()));
                 fs::remove_dir_all(&a.wurzel).expect("aufräumen");
             }
         }
