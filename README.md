@@ -88,6 +88,14 @@ werft freigabe                 # Briefe aus /srv/auftrag/vorschlag und /srv/auft
 
 `werft freigabe` arbeitet unter der Sperre `/srv/auftrag/freigabe.lock`. Vorschläge (`neu`, `nacharbeit`) werden eingespielt: Eine Änderung unter `.github` wird abgelehnt, bei geändertem Paketinhalt steigt die Version in `Cargo.toml`, `Cargo.lock` und den Abhängigkeiten, `CHANGELOG.md` bekommt einen Eintrag, und der Pull Request entsteht mit Autor und Mail aus den Einstellungen. Danach wartet die Werft auf die GitHub-Checks: Sind sie grün, wird zusammengeführt, auf crates.io veröffentlicht (Schlüssel aus dem Tresor) und ein Release angelegt; sind sie rot, wird der Pull Request geschlossen. Entscheidungen (`freigeben`, `ablehnen`, `nochmal`, `verwerfen`) ändern den Stand in `/srv/auftrag/stand.json` (Recht 0644). Briefe, die die KI oder Python brauchen (`gruenden`, `entfernen`, `frage`), bleiben für Python liegen. Eilmeldungen stehen vorerst nur im Protokoll.
 
+```sh
+werft aktualisieren            # als root: neues Paket der Werft aus /srv/auftrag/aktualisierung einspielen
+werft installieren             # als root: den Rechner Schritt für Schritt einrichten (im Repo-Ordner aufrufen)
+werft installieren --pruefen   # nur prüfen, ändert nichts; Rückgabe 1, wenn Schritte offen sind
+```
+
+`werft aktualisieren` nimmt nur den neuesten Brief, räumt ältere weg und löscht Pakete, die älter als ein Tag sind. Das Paket wird geprüft ausgepackt: Pfade außerhalb des Ziels, Verweise und kaputte Köpfe werden abgewiesen. Die neue Fassung startet probeweise auf Port 8443 als Benutzer `seite`; erst wenn `/api/status`, `/`, `/app.js` und `/styles.css` antworten, wird `/opt/strecke` umgeschaltet. Läuft die neue Fassung danach nicht, kommt die alte zurück. Stand, Tagebuch und Rückmeldung gehen an dieselben Dateien wie bei Python. `werft installieren` geht dieselben zwölf Schritte wie `strecke.py installieren`; Adresse, Netze, gesperrte Ordner, Startpaket und die Versionen von Node (`node`) und pnpm (`pnpm`) kommen aus `/etc/werft/einstellungen.json`.
+
 ## Für alle
 
 Eine neue Alternative, um KI-Projekte in Hülle und Fülle zu erstellen.
