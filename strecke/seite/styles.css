@@ -2403,17 +2403,32 @@ html[data-form="tv"] :focus-visible {
     white-space: nowrap;
   }
 
+  .shell-main:has(> .container > .workspace) {
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .shell-main > .container:has(> .workspace),
+  .container > .workspace {
+    flex: none;
+    min-height: auto;
+  }
+
+  .container > .workspace {
+    grid-template-rows: auto auto;
+  }
+
   .board {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: none;
-    grid-auto-rows: 100%;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    scroll-snap-type: y mandatory;
+    grid-auto-rows: auto;
+    overflow: visible;
   }
 
   .board > .card {
-    scroll-snap-align: start;
+    contain: none;
+    overflow: visible;
   }
 }
 
