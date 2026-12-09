@@ -3253,8 +3253,9 @@ class TowerView extends View {
       const states = { 'prüft': 'wird eingeschätzt', 'eingeschätzt': 'wartet auf dein Okay', neu: 'freigegeben', baut: 'wird gebaut', 'veröffentlicht gerade': 'wird veröffentlicht', pausiert: 'pausiert' };
       const parts = order.teile || [];
       return [
+        this.goal(order),
         Dom.el('p', {}, [Dom.el('strong', { text: `Auftrag ${states[order.status] || order.status}: ` }), order.text]),
-        parts.length ? Dom.el('span', { class: 'setup__meta', text: `${parts.filter((part) => part.status === 'veröffentlicht').length} von ${parts.length} Teilen veröffentlicht` }) : null
+        parts.length ? Dom.el('span', { class: 'setup__meta', text: `${parts.filter((part) => part.status === 'veröffentlicht').length} von ${parts.length} Teilen in ${TowerView.stage(order)} veröffentlicht` }) : null
       ];
     }
     if (plan && plan.naechste.length) return [Dom.el('ul', { class: 'moment__list' }, plan.naechste.slice(0, 2).map((text) => Dom.el('li', { text: `Als Nächstes laut Roadmap: ${text}` })))];
@@ -3323,16 +3324,41 @@ class TowerView extends View {
     ]);
   }
 
+  static stage(order) {
+    const goal = order.ziel;
+    const title = (goal && goal.titel) || (order.einschaetzung && order.einschaetzung.titel) || '';
+    if (goal) return `Abschnitt ${goal.abschnitt}${title ? ` „${title}“` : ''}`;
+    return title ? `„${title}“` : 'diesem Auftrag';
+  }
+
+  static part(order, number, total) {
+    return `Teil ${number} von ${total} in ${TowerView.stage(order)}`;
+  }
+
+  goal(order) {
+    const goal = order && order.ziel;
+    if (!goal) return null;
+    const parts = order.teile || [];
+    const done = parts.filter((part) => part.status === 'veröffentlicht').length;
+    const percent = Math.round(((goal.abschnitt - 1 + (parts.length ? done / parts.length : 0)) / goal.von) * 100);
+    return Dom.el('div', { class: 'order__goal' }, [
+      Dom.el('p', { class: 'verdict__line' }, [Dom.el('strong', { text: 'Endziel: ' }), goal.name]),
+      Dom.el('span', { class: 'setup__meta', text: `Abschnitt ${goal.abschnitt} von ${goal.von} · ${percent} % vom Endziel geschafft` }),
+      this.bar(percent)
+    ]);
+  }
+
   pulse(project) {
-    const state = project && project.auftrag ? project.auftrag.live : null;
+    const order = project ? project.auftrag : null;
+    const state = order ? order.live : null;
     const node = this.box.querySelector('.live');
     if (!state && !node) return true;
     if (!state || !node) return false;
-    Dom.adopt(node, this.progress(state));
+    Dom.adopt(node, this.progress(state, order));
     return true;
   }
 
-  progress(state) {
+  progress(state, order) {
     if (!state) return null;
     const verbs = { tut: '', denkt: 'denkt: ', start: '', ende: '' };
     const who = state.modell ? `${state.modell.charAt(0).toUpperCase()}${state.modell.slice(1)} ` : '';
@@ -3341,7 +3367,7 @@ class TowerView extends View {
     return Dom.el('div', { class: 'live', role: 'status', 'aria-live': 'polite' }, [
       Dom.el('div', { class: 'live__top' }, [
         Dom.el('span', { class: 'live__pulse', 'aria-hidden': 'true' }),
-        Dom.el('strong', { class: 'live__title', text: `Teil ${state.teil} von ${state.teile} · ${state.fortschritt} %` }),
+        Dom.el('strong', { class: 'live__title', text: `${TowerView.part(order, state.teil, state.teile)} · ${state.fortschritt} %` }),
         Dom.el('span', { class: 'setup__meta live__eta', text: eta })
       ]),
       this.bar(state.fortschritt),
@@ -3353,12 +3379,13 @@ class TowerView extends View {
   running(order) {
     const parts = order.teile || [];
     const marks = { veröffentlicht: 'verbunden', 'in Arbeit': 'prüft', 'nicht grün geworden': 'Fehler' };
-    const titles = { neu: 'Wartet auf den nächsten grünen Prüflauf, dann plant Opus', baut: parts.length ? `Opus baut Teil ${Math.min(order.aktuell + 1, parts.length)} von ${parts.length}` : 'Opus plant', 'veröffentlicht gerade': 'Wird veröffentlicht', pausiert: 'Pausiert' };
+    const titles = { neu: 'Wartet auf den nächsten grünen Prüflauf, dann plant Opus', baut: parts.length ? `Opus baut ${TowerView.part(order, Math.min(order.aktuell + 1, parts.length), parts.length)}` : 'Opus plant', 'veröffentlicht gerade': 'Wird veröffentlicht', pausiert: 'Pausiert' };
     return Dom.el('div', { class: 'verdict' }, [
+      this.goal(order),
       Dom.el('strong', { class: 'verdict__title', text: titles[order.status] || order.status }),
       Dom.el('p', { class: 'verdict__line', text: order.text }),
       order.grund ? Dom.el('span', { class: 'setup__meta', text: order.grund }) : null,
-      this.progress(order.live),
+      this.progress(order.live, order),
       parts.length ? Dom.el('ol', { class: 'order__parts' }, parts.map((part) => Dom.el('li', { class: 'order__part' }, [this.dot(marks[part.status] || 'leer'), Dom.el('span', { text: part.titel || part.text }), part.version ? Dom.el('span', { class: 'setup__meta', text: part.version }) : null]))) : null,
       Dom.el('div', { class: 'rules__actions' }, [this.chip('auftrag.abbrechen', 'Abbrechen')])
     ]);

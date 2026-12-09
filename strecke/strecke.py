@@ -3168,13 +3168,27 @@ class Lauf(Domain):
         eintrag["auftrag"] = auftrag
         self.zustand.setzen(kennung, eintrag)
 
+    @staticmethod
+    def ziel(roh):
+        if not isinstance(roh, dict):
+            return None
+        name, titel = str(roh.get("name") or "").strip()[:120], str(roh.get("titel") or "").strip()[:120]
+        abschnitt, von = roh.get("abschnitt"), roh.get("von")
+        if not name or not all(isinstance(zahl, int) and not isinstance(zahl, bool) for zahl in (abschnitt, von)):
+            return None
+        if not 1 <= abschnitt <= von <= 50:
+            return None
+        return {"name": name, "abschnitt": abschnitt, "von": von, "titel": titel}
+
     def annehmen(self, brief):
         kennung, text = str(brief.get("projekt", "")), str(brief.get("text", "")).strip()[:2000]
         if not Projekt.bekannt(kennung) or len(text) < 10:
             return
+        ziel = self.ziel(brief.get("ziel"))
         eintrag, laufend = self.auftrag(kennung)
         if laufend and laufend.get("status") in self.BELEGT:
-            neu = {"projekt": kennung, "text": text, "sofort": bool(brief.get("sofort")), "zeit": time.time()}
+            neu = {"projekt": kennung, "text": text, "sofort": bool(brief.get("sofort")), "zeit": time.time(),
+                   "ziel": ziel}
 
             def anhaengen(schlange):
                 if len(schlange) >= self.WARTESCHLANGE:
@@ -3190,7 +3204,8 @@ class Lauf(Domain):
                                     kennung)
             return
         auftrag = {"id": hashlib.sha256(f"{time.time()}{text}".encode()).hexdigest()[:10], "text": text,
-                   "zeit": time.time(), "status": "prüft", "teile": [], "weggelassen": [], "grund": ""}
+                   "zeit": time.time(), "status": "prüft", "teile": [], "weggelassen": [], "grund": "",
+                   "ziel": ziel}
         self.sichern(kennung, auftrag)
         self.tagebuch.schreiben("auftrag", f"wird eingeschätzt: {text[:160]}", kennung)
         try:
@@ -5343,6 +5358,7 @@ class Seite(Interface):
                 "live": self.jetzt_live(kennung, auftrag) if kennung else None,
                 "zeit": self.uhr.text(auftrag.get("zeit")), "aktuell": auftrag.get("aktuell", 0),
                 "weggelassen": auftrag.get("weggelassen", []), "einschaetzung": auftrag.get("einschaetzung"),
+                "ziel": Lauf.ziel(auftrag.get("ziel")),
                 "teile": [{"text": teil["text"], "status": teil["status"], "versuche": teil.get("versuche", 0),
                            "version": teil.get("version", ""), "titel": teil.get("titel", ""),
                            "bericht": teil.get("bericht", "")} for teil in auftrag.get("teile", [])]}
@@ -5441,7 +5457,8 @@ class Seite(Interface):
                 "vorschau": self.vorschau(projekt),
                 "gruendung": Projektliste.WEGE.get((projekt.eintrag.get("gruendung") or {}).get("weg"), ""),
                 "erledigt": [self.auftrag_sicht(item) for item in eintrag.get("erledigt", [])],
-                "warteschlange": [{"text": str(item.get("text", ""))[:300], "zeit": self.uhr.text(item.get("zeit"))}
+                "warteschlange": [{"text": str(item.get("text", ""))[:300], "zeit": self.uhr.text(item.get("zeit")),
+                                   "ziel": Lauf.ziel(item.get("ziel"))}
                                   for item in Warteschlange().projekt(projekt.kennung)],
             })
         chat = KiKasse("chat")

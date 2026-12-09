@@ -2926,6 +2926,14 @@ html[data-form="tv"] :focus-visible {
   }
 }
 
+.order__goal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-tight);
+  padding-bottom: var(--space-cozy);
+  border-bottom: 1px solid var(--glass-edge);
+}
+
 .order__parts {
   display: flex;
   flex-direction: column;
