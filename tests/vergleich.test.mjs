@@ -4,6 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
+import tls from 'node:tls';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -22,6 +23,7 @@ class Vergleich {
     'ordner = pathlib.Path(sys.argv[2])',
     'modul.Ort.TLS = ordner',
     'modul.Zertifikat.ORDNER = ordner',
+    'modul.Seite.DATEIEN["/tower-ca.crt"] = (str(ordner / "ca.crt"), "application/x-x509-ca-cert")',
     'sys.exit(modul.Strecke().ausfuehren("strecke.seite"))'
   ].join('\n');
 
@@ -84,7 +86,8 @@ class Vergleich {
     const copy = join(folder, 'werft');
     try { linkSync(program, copy); } catch { copyFileSync(program, copy); }
     symlinkSync(join(Vergleich.root, 'strecke', 'seite'), join(folder, 'seite'));
-    return this.start(copy, ['seite'], { WERFT_PORT: String(Vergleich.rustPort) }, 'Rust-Seite');
+    mkdirSync(join(this.temp, 'rust-tls'));
+    return this.start(copy, ['seite'], { WERFT_PORT: String(Vergleich.rustPort), WERFT_TLS: join(this.temp, 'rust-tls') }, 'Rust-Seite');
   }
 
   paths() {
@@ -110,6 +113,47 @@ class Vergleich {
     });
   }
 
+  handshake(port, options) {
+    return new Promise((done) => {
+      const socket = tls.connect({ host: '127.0.0.1', port, rejectUnauthorized: false, ...options });
+      socket.setTimeout(10000, () => socket.destroy(new Error('Zeitüberschreitung')));
+      socket.once('secureConnect', () => { const result = { version: socket.getProtocol(), protocol: socket.alpnProtocol, certificate: socket.getPeerCertificate().fingerprint256 }; socket.destroy(); done(result); });
+      socket.once('error', (error) => done({ error: error.code ?? error.message }));
+    });
+  }
+
+  plain(port) {
+    return new Promise((done) => {
+      const socket = net.connect(port, '127.0.0.1');
+      let received = '';
+      socket.setTimeout(10000, () => { socket.destroy(); done({ received, timeout: true }); });
+      socket.on('connect', () => socket.write('GET / HTTP/1.1\r\nHost: vergleich\r\nConnection: close\r\n\r\n'));
+      socket.on('data', (chunk) => { received += chunk.toString('latin1'); });
+      socket.on('error', () => {});
+      socket.on('close', () => done({ received, timeout: false }));
+    });
+  }
+
+  async transport() {
+    const python = await this.handshake(Vergleich.pythonPort, { ALPNProtocols: ['http/1.1'] });
+    const rust = await this.handshake(Vergleich.rustPort, { ALPNProtocols: ['http/1.1'] });
+    this.check('TLS: Handshake auf beiden Seiten', !python.error && !rust.error, `Python ${JSON.stringify(python)}, Rust ${JSON.stringify(rust)}`);
+    this.check('TLS: gleiche Version ohne Einschränkung', python.version === rust.version && rust.version === 'TLSv1.3', `Python ${python.version}, Rust ${rust.version}`);
+    const pythonTwelve = await this.handshake(Vergleich.pythonPort, { maxVersion: 'TLSv1.2' });
+    const rustTwelve = await this.handshake(Vergleich.rustPort, { maxVersion: 'TLSv1.2' });
+    this.check('TLS: Version 1.2 wird angenommen', pythonTwelve.version === 'TLSv1.2' && rustTwelve.version === 'TLSv1.2', `Python ${JSON.stringify(pythonTwelve)}, Rust ${JSON.stringify(rustTwelve)}`);
+    const pythonOld = await this.handshake(Vergleich.pythonPort, { minVersion: 'TLSv1', maxVersion: 'TLSv1.1', ciphers: 'DEFAULT@SECLEVEL=0' });
+    const rustOld = await this.handshake(Vergleich.rustPort, { minVersion: 'TLSv1', maxVersion: 'TLSv1.1', ciphers: 'DEFAULT@SECLEVEL=0' });
+    this.check('TLS: Versionen unter 1.2 werden abgelehnt', Boolean(pythonOld.error) && Boolean(rustOld.error), `Python ${JSON.stringify(pythonOld)}, Rust ${JSON.stringify(rustOld)}`);
+    const pythonPlain = await this.plain(Vergleich.pythonPort);
+    const rustPlain = await this.plain(Vergleich.rustPort);
+    this.check('TLS: Klartext bekommt keine HTTP-Antwort', !pythonPlain.received.startsWith('HTTP/') && !rustPlain.received.startsWith('HTTP/') && !rustPlain.timeout, `Python ${JSON.stringify(pythonPlain)}, Rust ${JSON.stringify(rustPlain)}`);
+    const nach = await this.fetch(Vergleich.rustPort, true, 'GET', '/app.js');
+    this.check('TLS: Seite antwortet nach abgelehnten Verbindungen weiter', nach.status === 200);
+    const again = await this.handshake(Vergleich.rustPort, {});
+    this.check('TLS: Zertifikat bleibt zwischen Verbindungen gleich', again.certificate === rust.certificate, `${again.certificate} gegen ${rust.certificate}`);
+  }
+
   visible(headers) {
     return Object.fromEntries(Object.entries(headers).filter(([name]) => !Vergleich.ignored.has(name)).sort(([a], [b]) => (a < b ? -1 : 1)));
   }
@@ -117,12 +161,17 @@ class Vergleich {
   async compare(path, method) {
     const label = `${method} ${path}`;
     const python = await this.fetch(Vergleich.pythonPort, true, method, path);
-    const rust = await this.fetch(Vergleich.rustPort, false, method, path);
+    const rust = await this.fetch(Vergleich.rustPort, true, method, path);
     this.check(`${label}: Status`, python.status === rust.status, `Python ${python.status}, Rust ${rust.status}`);
     const left = JSON.stringify(this.visible(python.headers));
     const right = JSON.stringify(this.visible(rust.headers));
     this.check(`${label}: Köpfe`, left === right, `\n  Python ${left}\n  Rust   ${right}`);
-    this.check(`${label}: Inhalt`, python.body.equals(rust.body), `Python ${python.body.length} Bytes, Rust ${rust.body.length} Bytes`);
+    if (path === '/tower-ca.crt' && method === 'GET') {
+      const own = [['python-tls', python], ['rust-tls', rust]].every(([folder, answer]) => answer.body.equals(readFileSync(join(this.temp, folder, 'ca.crt'))) && answer.body.toString().startsWith('-----BEGIN CERTIFICATE-----'));
+      this.check(`${label}: Inhalt ist die eigene Stelle jeder Seite`, own);
+    } else if (path !== '/tower-ca.crt') {
+      this.check(`${label}: Inhalt`, python.body.equals(rust.body), `Python ${python.body.length} Bytes, Rust ${rust.body.length} Bytes`);
+    }
     this.check(`${label}: Content-Length stimmt`, Number(rust.headers['content-length']) === (method === 'HEAD' ? Number(python.headers['content-length']) : rust.body.length));
     if (method === 'HEAD') this.check(`${label}: HEAD ohne Inhalt`, python.body.length === 0 && rust.body.length === 0);
     return rust;
@@ -130,7 +179,7 @@ class Vergleich {
 
   contract() {
     return new Promise((done) => {
-      const child = spawn(process.execPath, [join(Vergleich.root, 'tests', 'vertrag.test.mjs'), `http://127.0.0.1:${Vergleich.rustPort}`, 'seite'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, VERTRAG_SPUR: '1' } });
+      const child = spawn(process.execPath, [join(Vergleich.root, 'tests', 'vertrag.test.mjs'), `https://127.0.0.1:${Vergleich.rustPort}`, 'seite'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, VERTRAG_SPUR: '1', NODE_TLS_REJECT_UNAUTHORIZED: '0' } });
       let output = '';
       child.stdout.on('data', (chunk) => { output += chunk; });
       child.stderr.on('data', (chunk) => { output += chunk; });
@@ -145,13 +194,14 @@ class Vergleich {
       const python = this.startPython();
       const rust = this.startRust(program);
       await Promise.all([this.waitFor(Vergleich.pythonPort, python), this.waitFor(Vergleich.rustPort, rust)]);
+      await this.transport();
       const paths = this.paths();
       for (const path of paths) for (const method of ['GET', 'HEAD']) await this.compare(path, method);
       const vertrag = await this.contract();
       this.check('Vertragstest, Teil Seite, gegen die Rust-Seite', vertrag.status === 0, vertrag.output.split('\n').slice(-12).join('\n'));
-      const index = await this.fetch(Vergleich.rustPort, false, 'GET', '/');
+      const index = await this.fetch(Vergleich.rustPort, true, 'GET', '/');
       this.check('Rückfall liefert die echte index.html', index.body.equals(readFileSync(join(Vergleich.root, 'strecke', 'seite', 'index.html'))));
-      const script = await this.fetch(Vergleich.rustPort, false, 'GET', '/app.js');
+      const script = await this.fetch(Vergleich.rustPort, true, 'GET', '/app.js');
       this.check('app.js unverändert ausgeliefert', script.body.equals(readFileSync(join(Vergleich.root, 'strecke', 'seite', 'app.js'))));
     } catch (error) {
       this.fail.push(`Abbruch: ${error.message}`);

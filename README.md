@@ -116,10 +116,11 @@ werft nacharbeit               # Nacharbeit nach abgelehnten Vorschlägen
 Die Seite in Rust ist im Aufbau und noch nicht umgeschaltet; Python bedient die Seite weiter:
 
 ```sh
-WERFT_PORT=8472 werft seite    # liefert strecke/seite aus (Standardport 443, gebunden an 0.0.0.0)
+WERFT_PORT=8472 werft seite    # liefert strecke/seite über TLS aus (Standardport 443, gebunden an 0.0.0.0)
+WERFT_TLS=/pfad/tls werft seite    # anderer Ordner für ca.crt, server.crt und server.key (Standard /srv/seite/tls)
 ```
 
-`werft seite` liefert die Dateien der Oberfläche mit denselben Pfaden, Typen und Sicherheitsköpfen wie `strecke.py seite` aus, schickt jeden anderen Pfad außerhalb von `/api/` an `index.html`, beantwortet HEAD und antwortet bei unbekannter `/api/`-Route mit 404 und bei einem Absturz mit 500 im Fehlerformat `{"error": {"code", "message"}}`. Jede Anfrage steht mit Adresse, Methode, Pfad, Status und Dauer im Protokoll (journald). Noch ohne TLS und ohne die Routen `/api/status`, `/api/live` und die schreibenden Befehle; andere Methoden als GET und HEAD beantwortet sie mit 501. `node tests/vergleich.test.mjs` startet Python (Port 8471) und Rust (Port 8472) und vergleicht Status, Köpfe und Inhalt; `node tests/vertrag.test.mjs <Adresse> seite` prüft den Vertrag der Seite.
+`werft seite` liefert die Dateien der Oberfläche mit denselben Pfaden, Typen und Sicherheitsköpfen wie `strecke.py seite` aus, schickt jeden anderen Pfad außerhalb von `/api/` an `index.html`, beantwortet HEAD und antwortet bei unbekannter `/api/`-Route mit 404 und bei einem Absturz mit 500 im Fehlerformat `{"error": {"code", "message"}}`. Jede Anfrage steht mit Adresse, Methode, Pfad, Status und Dauer im Protokoll (journald). Verbindungen kommen nur über TLS ab Version 1.2 an (HTTP/1.1); `werft seite` legt die eigene Zertifizierungsstelle und das Serverzertifikat mit `openssl` an oder erneuert es (wie `strecke.py seite`, dieselben Dateien und Argumente), prüft es einmal am Tag, lädt es neu, sobald sich der Zeitstempel von `server.crt` ändert, und lässt fehlgeschlagene Handschläge (Klartext, Müll, Stille) ohne Absturz fallen und protokolliert sie. Noch ohne die Routen `/api/status`, `/api/live` und die schreibenden Befehle; andere Methoden als GET und HEAD beantwortet sie mit 501. `node tests/vergleich.test.mjs` startet Python (Port 8471) und Rust (Port 8472) und vergleicht Status, Köpfe und Inhalt; `node tests/vertrag.test.mjs <Adresse> seite` prüft den Vertrag der Seite.
 
 ## Für alle
 

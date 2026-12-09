@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.27 (2026-12-09)
+
+- `werft seite` nimmt Verbindungen nur noch verschlüsselt über TLS 1.2 oder 1.3 an. Klartextverbindungen werden abgewiesen.
+- Die Seite erzeugt ihre eigene Zertifizierungsstelle und ihr Serverzertifikat, erneuert das Zertifikat 30 Tage vor Ablauf und lädt es ohne Neustart nach. Ein fehlerhaftes neues Zertifikat ersetzt das laufende nie.
+- Mit der neuen Umgebungsvariable `WERFT_TLS` legst du den Ordner für die Zertifikate fest. Ohne sie gilt `/srv/seite/tls`.
+- Gescheiterte und stumme Handschläge werden mit Adresse und Dauer protokolliert und verworfen, ohne die Seite zu stören.
+
 ## 0.1.26 (2026-12-09)
 
 - Neu: Der Befehl `werft seite` liefert die Webseite aus, standardmäßig auf Port 443. Über `WERFT_PORT` lässt sich der Port ändern.
