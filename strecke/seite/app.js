@@ -2693,18 +2693,23 @@ class TowerView extends View {
 
   async limit(target) {
     if (!this.data) return;
-    const gesamt = this.data.gesamt;
-    const count = this.data.projekte.length;
-    const typed = await this.app.ui.modal.prompt({ title: 'Budget wie in der Claude Console', label: 'Monatsbudget in $, gleicher Betrag wie in der Console', value: String(gesamt.budget), ok: 'Übernehmen', validate: (value) => {
-      const amount = Number(value.trim().replace(',', '.'));
-      if (!(amount >= 1 && amount <= 10000)) return 'Zwischen 1 und 10 000 $.';
-      return amount < count ? 'Jedes Projekt braucht mindestens 1 $.' : null;
-    } });
-    if (typed === null) return;
+    const form = target.closest('.cost__setup');
+    const read = (name) => form.querySelector(`[data-field="${name}"]`).value.trim();
+    const amount = Number(read('gesamt').replace(',', '.'));
+    const day = Number(read('reset-tag'));
+    const time = read('reset-zeit');
+    const problem = !(amount >= 1 && amount <= 10000) ? 'Das Budget liegt zwischen 1 und 10 000 $.'
+      : amount < this.data.projekte.length ? 'Jedes Projekt braucht mindestens 1 $.'
+      : !(Number.isInteger(day) && day >= 1 && day <= 28) ? 'Der Reset-Tag liegt zwischen 1 und 28.'
+      : !/^([01]\d|2[0-3]):[0-5]\d$/.test(time) ? 'Die Uhrzeit hat die Form HH:MM, zum Beispiel 10:19.' : null;
+    if (problem) {
+      this.app.ui.toast.show(problem, 'warning');
+      return;
+    }
     target.setAttribute('aria-busy', 'true');
     try {
-      const data = await this.app.api.post('/budget', { konto: 'gesamt', budget: Number(typed.trim().replace(',', '.')) }, { key: 'budget-gesamt' });
-      this.app.ui.toast.show(data.gekuerzt ? 'Übernommen. Alle Projekte wurden anteilig gekürzt.' : 'Übernommen. Die Projekte bleiben gleich, der Rest ist frei.', 'success');
+      const data = await this.app.api.post('/budget', { konto: 'gesamt', budget: amount, tag: day, uhrzeit: time }, { key: 'budget-gesamt' });
+      this.app.ui.toast.show(data.gekuerzt ? 'Gespeichert. Alle Projekte wurden anteilig gekürzt.' : 'Gespeichert. Gilt für alle Projekte.', 'success');
     } finally {
       target.removeAttribute('aria-busy');
     }
@@ -2737,18 +2742,22 @@ class TowerView extends View {
         ]))
       ]);
     };
-    const month = new Intl.DateTimeFormat('de-DE', { month: 'long' }).format(new Date());
     const tower = console.tower || { name: 'Tower', kosten: gesamt.verbraucht, heute: 0, anfragen: 0 };
-    const body = console.fehler ? [Dom.el('p', { class: 'field__error', text: `Console nicht erreichbar: ${console.fehler}` })] : [
+    const input = (name, value, placeholder) => Dom.el('input', { class: 'input setup__amount', type: 'text', inputmode: name === 'reset-zeit' ? 'numeric' : 'decimal', maxlength: name === 'gesamt' ? 7 : 5, placeholder, autocomplete: 'off', value, dataset: { field: name } });
+    const setup = Dom.el('div', { class: 'cost__setup' }, [
+      Dom.el('span', { class: 'setup__meta', text: 'Budget' }), input('gesamt', String(gesamt.budget), '$'), Dom.el('span', { class: 'setup__meta', text: '$ · Reset am' }),
+      input('reset-tag', String(gesamt.abrechnung.tag), 'Tag'), Dom.el('span', { class: 'setup__meta', text: '. um' }),
+      input('reset-zeit', gesamt.abrechnung.uhrzeit, 'HH:MM'),
+      this.trigger('kasse.gesamt', 'Speichern')
+    ]);
+    const body = console.fehler ? [setup, Dom.el('p', { class: 'field__error', text: `Console nicht erreichbar: ${console.fehler}` })] : [
+      setup,
       Dom.el('div', { class: 'cost__hero' }, [
-        Dom.el('span', { class: 'setup__meta', text: `${month} · Arbeitsbereich ${tower.name} · ${tower.anfragen} Anfragen` }),
+        Dom.el('span', { class: 'setup__meta', text: `${TowerView.until(gesamt.beginn)} bis ${TowerView.until(gesamt.ende)} · Arbeitsbereich ${tower.name} · ${tower.anfragen} Anfragen` }),
         Dom.el('strong', { class: 'cost__big', text: money(gesamt.verbraucht) }),
         Dom.el('span', { class: 'setup__meta', text: `Console ${money(tower.kosten)} bis ${gesamt.console.bis} · Tower zählt live ${money(this.data.gesamt.verbraucht)} · es gilt die höhere` }),
         bar(gesamt.verbraucht, gesamt.budget),
-        Dom.el('span', { class: 'cost__limit' }, [
-          Dom.el('span', { class: 'setup__meta', text: `${money(gesamt.rest)} übrig von ${money(gesamt.budget)}` }),
-          this.trigger('kasse.gesamt', 'Budget wie in der Console ✎')
-        ])
+        Dom.el('span', { class: 'setup__meta', text: `${money(gesamt.rest)} übrig von ${money(gesamt.budget)} bis ${TowerView.until(gesamt.ende)}` })
       ]),
       Dom.el('div', { class: 'cost__stats' }, [stat('Heute laut Console', money(tower.heute)), stat('Reserviert', money(gesamt.reserviert)), stat('Frei für Projekte', money(gesamt.frei))]),
       section('Arbeitsbereiche', (console.bereiche || []).map((item) => ({ label: item.name, meta: item.tower ? 'Tower' : `${item.anfragen} Anfragen`, kosten: item.kosten }))),

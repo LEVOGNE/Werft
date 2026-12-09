@@ -109,13 +109,8 @@ class Einstellungen(Foundation):
     name = "einstellungen"
     DATEI = Path("/etc/werft/einstellungen.json")
     STANDARD = {"adresse": "127.0.0.1", "netze": ["127.0.0.0/8"], "autor": "Werft", "mail": "werft@localhost",
-                "dienste": [], "gesperrt": [], "startpaket": "https://github.com/LEVOGNE/Startpaket.git",
-                "abrechnung": {"tag": 1, "uhrzeit": "00:00"}}
+                "dienste": [], "gesperrt": [], "startpaket": "https://github.com/LEVOGNE/Startpaket.git"}
     rules = (
-        ("Die Abrechnung beginnt an einem Tag 1 bis 28 zu einer Uhrzeit HH:MM",
-         lambda daten: isinstance(daten.get("abrechnung"), dict)
-         and isinstance(daten["abrechnung"].get("tag"), int) and 1 <= daten["abrechnung"]["tag"] <= 28
-         and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(daten["abrechnung"].get("uhrzeit", ""))) is not None),
         ("Die Adresse ist eine IP-Adresse", lambda daten: Einstellungen.gueltig(ipaddress.ip_address, [daten.get("adresse")])),
         ("Die Netze sind gültige Netze", lambda daten: isinstance(daten.get("netze"), list) and bool(daten["netze"])
          and Einstellungen.gueltig(lambda netz: ipaddress.ip_network(netz, strict=False), daten["netze"])),
@@ -863,6 +858,22 @@ class Projektliste(Storage):
     TEILUNGEN = ("tag", "woche", "monat")
     GESAMT = 200.0
     GESAMT_GRENZE = 10000
+    ABRECHNUNG = {"tag": 1, "uhrzeit": "00:00"}
+    UHRZEIT = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+    @classmethod
+    def abrechnung_gueltig(cls, tag, uhrzeit):
+        return isinstance(tag, int) and not isinstance(tag, bool) and 1 <= tag <= 28 and bool(cls.UHRZEIT.match(str(uhrzeit)))
+
+    def abrechnung(self):
+        wert = self.daten.get("abrechnung")
+        if isinstance(wert, dict) and self.abrechnung_gueltig(wert.get("tag"), wert.get("uhrzeit")):
+            return {"tag": wert["tag"], "uhrzeit": wert["uhrzeit"]}
+        return dict(self.ABRECHNUNG)
+
+    def abrechnung_setzen(self, tag, uhrzeit):
+        self.daten["abrechnung"] = {"tag": tag, "uhrzeit": uhrzeit}
+        self.speichern()
 
     def gesamt(self):
         return float(self.daten.get("gesamt_budget", max(self.GESAMT, self.reserviert())))
@@ -1054,7 +1065,7 @@ class KiKasse(Storage):
         return datetime.now(self.ZONE)
 
     def zeitraum(self):
-        abrechnung = Einstellungen.wert("abrechnung")
+        abrechnung = Projektliste().abrechnung()
         stunde, minute = (int(teil) for teil in abrechnung["uhrzeit"].split(":"))
         jetzt = self.jetzt()
         start = jetzt.replace(day=abrechnung["tag"], hour=stunde, minute=minute, second=0, microsecond=0)
@@ -5289,8 +5300,14 @@ class Seite(Interface):
                 return 422, self.problem("invalid", f"Das Gesamtbudget liegt zwischen 1 und {Projektliste.GESAMT_GRENZE} $.")
             if betrag < len(liste.projekte()):
                 return 422, self.problem("invalid", "Jedes Projekt braucht mindestens 1 $.")
+            tag, uhrzeit = daten.get("tag"), str(daten.get("uhrzeit") or "")
+            if tag is not None and not Projektliste.abrechnung_gueltig(tag, uhrzeit):
+                return 422, self.problem("invalid", "Der Reset ist an einem Tag 1 bis 28 um HH:MM.")
             gekuerzt = liste.gesamt_setzen(betrag)
+            if tag is not None:
+                liste.abrechnung_setzen(tag, uhrzeit)
         self.tagebuch.schreiben("kasse", f"Gesamtbudget: {betrag:.0f} $ im Monat"
+                                         f"{f', Reset am {tag}. um {uhrzeit}' if tag is not None else ''}"
                                          f"{', alle Projekte anteilig gekürzt' if gekuerzt else ''}", "")
         return 200, {"ok": True, "gekuerzt": gekuerzt}
 
@@ -5571,7 +5588,9 @@ class Seite(Interface):
                                        "abgefragt": self.uhr.text(console.get("zeit"))},
                            "modelle": {"anteile": kasse.anteile(), "ziel": Modelltafel.QUOTEN,
                                        "bauten": sum(kasse.bauten().values())},
-                           "kostenbuch": Kostenbuch().bericht()}
+                           "kostenbuch": Kostenbuch().bericht(), "abrechnung": liste.abrechnung(),
+                           "beginn": kasse.zeitraum()[0].isoformat(timespec="minutes"),
+                           "ende": kasse.zeitraum()[1].isoformat(timespec="minutes")}
         daten["anweisungen"] = [{"id": eintrag["id"], "text": eintrag["text"], "zeit": self.uhr.text(eintrag["zeit"])}
                                 for eintrag in Anweisungen().alle()]
         return daten
