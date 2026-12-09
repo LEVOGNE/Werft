@@ -1617,7 +1617,12 @@ class KiHilfe(Domain):
         "und deine Prüfungen grün sind, sonst \"ERGEBNIS: ROT\".{anweisungen}{vorher}"
     )
     NOCHMAL = ("\n\nDieser Teil wurde schon {versuche}-mal versucht und ist nicht grün geworden. Letzter Stand "
-               "und Grund:\n\n{grund}\n\nFang neu an und mach es diesmal so, dass alles grün wird.")
+               "und Grund:\n\n{grund}\n\n{weiter}")
+    NEU_ANFANGEN = "Fang neu an und mach es diesmal so, dass alles grün wird."
+    WEITERMACHEN = ("Die Änderungen des letzten Versuchs sind in dieser Arbeitskopie schon eingespielt. Fang nicht neu "
+                    "an: Prüf kurz den Stand (git diff, Tests) und mach dort weiter, bis alles grün ist. Arbeite in "
+                    "kleinen Schritten und prüf zwischendurch, damit du nicht wieder an das Rundenlimit kommst.")
+    BAURUNDEN = "100"
     LESEN = "Read,Glob,Grep"
     TEILE = 8
     REGELN = (
@@ -1685,6 +1690,9 @@ class KiHilfe(Domain):
         if zeitlimit:
             text = (f"{modell} hat das Zeitlimit von {self.ZEIT // 60} Minuten überschritten. Alles, was die KI "
                     f"gestartet hatte, wurde beendet. Ihre Änderungen bis dahin bleiben erhalten.")
+        elif not ergebnis["text"] and ergebnis.get("art") == "error_max_turns":
+            text = (f"{modell} hat das Rundenlimit von {runden} Schritten erreicht, bevor die Arbeit fertig war. Die "
+                    f"Änderungen bis dahin sind gesichert, der nächste Versuch macht dort weiter.")
         else:
             text = ergebnis["text"] or f"Keine Antwort (Claude Code endete mit Code {prozess.returncode})."
         if verlauf:
@@ -1727,6 +1735,7 @@ class KiHilfe(Domain):
             if not isinstance(ereignis, dict):
                 continue
             if ereignis.get("type") == "result":
+                ergebnis["art"] = str(ereignis.get("subtype") or "")
                 ergebnis["text"] = str(ereignis.get("result") or "")
                 ergebnis["kosten"] = float(ereignis.get("total_cost_usd") or 0.0)
             elif ereignis.get("type") == "assistant" and verlauf:
@@ -1888,7 +1897,21 @@ class KiHilfe(Domain):
         ziel.mkdir(parents=True, exist_ok=True)
         return ziel / "verlauf.jsonl"
 
-    def bauen(self, projekt, auftrag, teil, versuche=0, grund=""):
+    def fortsetzen(self, kopie, vorher_bericht):
+        if not vorher_bericht:
+            return False
+        flicken = Ort.BERICHTE / vorher_bericht / "reparatur.patch"
+        if not flicken.is_file():
+            return False
+        try:
+            Git(kopie)("apply", "--whitespace=nowarn", str(flicken))
+        except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
+            self.log(f"vorigen Versuch {vorher_bericht} nicht eingespielt, neuer Anfang: {fehler}")
+            return False
+        self.log(f"vorigen Versuch {vorher_bericht} eingespielt, es geht dort weiter")
+        return True
+
+    def bauen(self, projekt, auftrag, teil, versuche=0, grund="", vorher_bericht=""):
         schluessel = self.schluessel(projekt.kennung)
         if not schluessel:
             return None
@@ -1901,9 +1924,13 @@ class KiHilfe(Domain):
         ziel.mkdir(parents=True, exist_ok=True)
         verlauf = ziel / "verlauf.jsonl"
         kopie = self.kopieren(projekt, stempel)
-        antwort, kosten = self.fragen(Modelltafel.fuer("bauen"), "60", self.BAUEN.format(
+        weiter = bool(versuche) and self.fortsetzen(kopie, vorher_bericht)
+        if weiter:
+            self.notieren(verlauf, "tower", "tut", f"spielt den vorigen Versuch {vorher_bericht} ein und macht dort weiter")
+        antwort, kosten = self.fragen(Modelltafel.fuer("bauen"), self.BAURUNDEN, self.BAUEN.format(
             auftrag=auftrag, teil=teil, anweisungen=self.mitgeben(projekt.kennung),
-            vorher=self.NOCHMAL.format(versuche=versuche, grund=grund[-3000:]) if versuche else ""),
+            vorher=self.NOCHMAL.format(versuche=versuche, grund=grund[-3000:],
+                                       weiter=self.WEITERMACHEN if weiter else self.NEU_ANFANGEN) if versuche else ""),
             kopie, schluessel, self.WERKZEUGE, verlauf=verlauf)
         kasse.buchen(kosten, reparatur=True)
         stufen = [f"### Opus baut ({kosten:.2f} $)\n\n{antwort}"]
@@ -1968,7 +1995,7 @@ class KiHilfe(Domain):
                     (ziel / "chronik.md").write_text("".join(f"- {punkt}\n" for punkt in punkte))
             except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
                 stufen.append(f"### Changelog nicht geschrieben\n\n{fehler}")
-        else:
+        elif not unterschied:
             stufen.append("### Keine Änderung für GitHub\n\nDie KI hat nichts an Dateien geändert, die auf GitHub "
                           "liegen. Änderungen an Dateien, die Git ausschließt (zum Beispiel tools/ oder "
                           "CHANGELOG.md), kommen in keinen Pull Request.")
@@ -3295,7 +3322,7 @@ class Lauf(Domain):
                                                f" (Versuch {teil.get('versuche', 0) + 1})", projekt.kennung)
             try:
                 ergebnis = self.ki.bauen(projekt, auftrag["text"], teil["text"], teil.get("versuche", 0),
-                                         teil.get("grund", ""))
+                                         teil.get("grund", ""), teil.get("bericht", ""))
             except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
                 self.log(f"Bau gescheitert: {fehler!r}")
                 ergebnis = {"status": "fertig", "name": "", "patch": False, "gruen": False, "grund": str(fehler)}
