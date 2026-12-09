@@ -268,8 +268,9 @@ class Modelltafel(Foundation):
                 "gespraech": "sonnet", "einschaetzung": "sonnet", "moment": "sonnet", "roadmap": "sonnet",
                 "regeln": "sonnet", "reparatur": "sonnet", "reparatur_schwer": "opus", "planen": "opus",
                 "nacharbeit": "opus"}
-    LEITER = ("haiku", "sonnet", "opus", "fable")
+    LEITER = (("haiku", 1), ("sonnet", 2), ("opus", 2), ("fable", 1))
     START = {"klein": 0, "mittel": 1, "groß": 1}
+    QUOTEN = {"haiku": 15, "sonnet": 55, "opus": 25, "fable": 5}
     rules = (("Jede Aufgabe hat ein festes Modell", lambda aufgabe: aufgabe in Modelltafel.AUFGABEN),)
 
     @classmethod
@@ -277,8 +278,12 @@ class Modelltafel(Foundation):
         return cls.AUFGABEN[aufgabe]
 
     @classmethod
-    def bauer(cls, versuche, aufwand=""):
-        return cls.LEITER[min(cls.START.get(aufwand, 1) + versuche, len(cls.LEITER) - 1)]
+    def bauer(cls, versuche, aufwand="", anteile=None):
+        stufen = [modell for modell, mal in cls.LEITER[cls.START.get(aufwand, 1):] for _ in range(mal)]
+        modell = stufen[min(versuche, len(stufen) - 1)]
+        if modell == "fable" and (anteile or {}).get("fable", 0) >= cls.QUOTEN["fable"]:
+            return "opus"
+        return modell
 
 
 class Sprache(Foundation):
@@ -1029,7 +1034,7 @@ class KiKasse(Storage):
         zwischen.write_text(json.dumps(self.daten, indent=1))
         os.replace(zwischen, self.DATEI)
 
-    def buchen(self, betrag, reparatur=False):
+    def buchen(self, betrag, reparatur=False, modell=""):
         with self.DATEI.with_suffix(".lock").open("w") as sperre:
             fcntl.flock(sperre, fcntl.LOCK_EX)
             self.daten = self.laden(self.DATEI)
@@ -1039,6 +1044,9 @@ class KiKasse(Storage):
             konto["tage"][self.heute()] = round(konto["tage"].get(self.heute(), 0.0) + betrag, 4)
             if reparatur:
                 konto["reparaturen"][self.heute()] = konto["reparaturen"].get(self.heute(), 0) + 1
+            if modell:
+                bauten = konto.setdefault("bauten", {})
+                bauten[modell] = bauten.get(modell, 0) + 1
             self.speichern()
         Auftragskasse().buchen(self.konto, betrag)
 
@@ -1066,6 +1074,19 @@ class KiKasse(Storage):
 
     def gesamt(self):
         return sum(eintrag["kosten"] for daten in self.alle for eintrag in daten["konten"].values())
+
+    def bauten(self):
+        zahlen = {}
+        for daten in self.alle:
+            for eintrag in daten["konten"].values():
+                for modell, zahl in (eintrag.get("bauten") or {}).items():
+                    zahlen[modell] = zahlen.get(modell, 0) + zahl
+        return zahlen
+
+    def anteile(self):
+        zahlen = self.bauten()
+        summe = sum(zahlen.values())
+        return {modell: round(zahl * 100 / summe, 1) for modell, zahl in zahlen.items()} if summe else {}
 
     def echt(self):
         console = Console.letzte()
@@ -2053,7 +2074,7 @@ class KiHilfe(Domain):
         self.log(f"vorigen Versuch {vorher_bericht} eingespielt, es geht dort weiter")
         return True
 
-    def bauen(self, projekt, auftrag, teil, versuche=0, grund="", vorher_bericht="", aufwand=""):
+    def bauen(self, projekt, auftrag, teil, versuche=0, grund="", vorher_bericht="", modell="sonnet"):
         schluessel = self.schluessel(projekt.kennung)
         if not schluessel:
             return None
@@ -2069,13 +2090,12 @@ class KiHilfe(Domain):
         weiter = bool(versuche) and self.fortsetzen(kopie, vorher_bericht)
         if weiter:
             self.notieren(verlauf, "tower", "tut", f"spielt den vorigen Versuch {vorher_bericht} ein und macht dort weiter")
-        modell = Modelltafel.bauer(versuche, aufwand)
         antwort, kosten = self.fragen(modell, self.BAURUNDEN, self.BAUEN.format(
             auftrag=auftrag, teil=teil, anweisungen=self.mitgeben(projekt.kennung),
             vorher=self.NOCHMAL.format(versuche=versuche, grund=grund[-3000:],
                                        weiter=self.WEITERMACHEN if weiter else self.NEU_ANFANGEN) if versuche else ""),
             kopie, schluessel, self.WERKZEUGE, verlauf=verlauf)
-        kasse.buchen(kosten, reparatur=True)
+        kasse.buchen(kosten, reparatur=True, modell=modell)
         stufen = [f"### {modell.capitalize()} baut ({kosten:.2f} $)\n\n{antwort}"]
         treffer = re.search(r"^TITEL:\s*(.+)$", antwort, re.M)
         titel = treffer.group(1).strip() if treffer else teil.strip().splitlines()[0][:80]
@@ -3489,13 +3509,14 @@ class Lauf(Domain):
             auftrag.update(status="baut", grund="")
             self.sichern(projekt.kennung, auftrag)
             self.aktiv = projekt.kennung
-            aufwand = (auftrag.get("einschaetzung") or {}).get("aufwand", "")
-            self.tagebuch.schreiben("auftrag", f"{Modelltafel.bauer(teil.get('versuche', 0), aufwand).capitalize()} baut Teil "
+            modell = Modelltafel.bauer(teil.get("versuche", 0), (auftrag.get("einschaetzung") or {}).get("aufwand", ""),
+                                       KiKasse(projekt.kennung).anteile())
+            self.tagebuch.schreiben("auftrag", f"{modell.capitalize()} baut Teil "
                                                f"{auftrag['aktuell'] + 1} von {len(auftrag['teile'])}"
                                                f" (Versuch {teil.get('versuche', 0) + 1})", projekt.kennung)
             try:
                 ergebnis = self.ki.bauen(projekt, auftrag["text"], teil["text"], teil.get("versuche", 0),
-                                         teil.get("grund", ""), teil.get("bericht", ""), aufwand)
+                                         teil.get("grund", ""), teil.get("bericht", ""), modell)
             except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
                 self.log(f"Bau gescheitert: {fehler!r}")
                 ergebnis = {"status": "fertig", "name": "", "patch": False, "gruen": False, "grund": str(fehler)}
@@ -5505,7 +5526,9 @@ class Seite(Interface):
                                        "bereich": (console.get("tower") or {}).get("name", ""),
                                        "bis": self.uhr.text(datetime.fromisoformat(str(console["stand"]).replace("Z", "+00:00"))
                                                             .timestamp())[-5:] if console.get("stand") else "",
-                                       "abgefragt": self.uhr.text(console.get("zeit"))}}
+                                       "abgefragt": self.uhr.text(console.get("zeit"))},
+                           "modelle": {"anteile": kasse.anteile(), "ziel": Modelltafel.QUOTEN,
+                                       "bauten": sum(kasse.bauten().values())}}
         daten["anweisungen"] = [{"id": eintrag["id"], "text": eintrag["text"], "zeit": self.uhr.text(eintrag["zeit"])}
                                 for eintrag in Anweisungen().alle()]
         return daten

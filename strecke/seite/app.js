@@ -2791,6 +2791,7 @@ class TowerView extends View {
         Dom.el('span', { class: `spend__limit${reached ? ' spend__limit--reached' : ''}`, text: reached ? `${plan[0]} · erreicht, Pause bis ${kasse.teilung === 'woche' ? 'Montag' : kasse.teilung === 'tag' ? 'morgen' : 'nächsten Monat'}` : `${plan[0]} · ${plan[1]}` })
       ]),
       this.forecast(project.hochrechnung, project.auftrag, kasse),
+      this.models(gesamt.modelle),
       Dom.el('div', { class: 'setup__budget' }, [
         this.pie(kasse.budget, gesamt),
         Dom.el('div', { class: 'setup__plan' }, [
@@ -2814,6 +2815,21 @@ class TowerView extends View {
     const day = new Intl.DateTimeFormat('de-DE', { day: 'numeric', month: 'short' }).format(date);
     const time = new Intl.DateTimeFormat('de-DE', { hour: '2-digit', minute: '2-digit' }).format(date);
     return time === '00:00' ? day : `${day}, ${time}`;
+  }
+
+  models(mix) {
+    if (!mix) return null;
+    const names = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' };
+    const chips = Object.entries(mix.ziel).map(([model, target]) => {
+      const actual = mix.anteile[model] || 0;
+      const tone = !mix.bauten ? 'neutral' : actual > target + 10 ? 'danger' : actual > target ? 'warning' : 'success';
+      return Dom.el('span', { class: `verdict__chip verdict__chip--${tone}`, text: `${names[model] || model} ${Format.number(actual, 0)} % · Ziel ${target} %` });
+    });
+    return Dom.el('div', { class: 'forecast' }, [
+      Dom.el('span', { class: 'cost__title', text: `Bauversuche je Modell · ${mix.bauten} in diesem Zeitraum` }),
+      Dom.el('div', { class: 'verdict__chips' }, chips),
+      Dom.el('span', { class: 'setup__meta', text: 'Von unten nach oben: klein startet mit Haiku, sonst Sonnet, nach Fehlversuchen Opus, Fable nur als letzte Stufe und höchstens 5 %.' })
+    ]);
   }
 
   forecast(estimate, order, kasse) {
