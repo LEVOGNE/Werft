@@ -347,7 +347,9 @@ class Git(Befehl):
             self.ausfuehren(["git", "clone", "--quiet", f"https://github.com/{repo}.git", str(self.ordner)],
                             umgebung=self.umgebung)
         self("fetch", "--quiet", "--prune", "origin")
-        self("checkout", "--quiet", "--detach", f"origin/{zweig}")
+        self("reset", "--quiet", "--hard")
+        self("clean", "-fdq")
+        self("checkout", "--quiet", "--force", "--detach", f"origin/{zweig}")
         self("reset", "--quiet", "--hard", f"origin/{zweig}")
         self("clean", "-fdq")
 
@@ -3363,6 +3365,8 @@ class Lauf(Domain):
     WARTESCHLANGE = 20
     aktiv = None
     AKTIV = ("neu", "baut", "veröffentlicht gerade", "pausiert")
+    FREIGABE_FEHLER = 3
+    FREIGABE_PAUSE = 2 * 60 * 60
     BELEGT = AKTIV + ("prüft", "eingeschätzt")
 
     def auftrag(self, kennung):
@@ -3501,13 +3505,26 @@ class Lauf(Domain):
         teil = laufend["teile"][laufend["aktuell"]]
         if brief.get("ok"):
             teil.update(status="veröffentlicht", version=str(brief.get("version", "")))
+            teil.pop("freigabe_fehler", None)
+            laufend.pop("warten_bis", None)
             laufend["aktuell"] += 1
             self.tagebuch.schreiben("auftrag", f"Teil {laufend['aktuell']} veröffentlicht als {teil['version']}",
                                     kennung)
         else:
-            teil.update(versuche=teil.get("versuche", 0) + 1, grund=str(brief.get("grund", ""))[:1500])
+            teil.update(versuche=teil.get("versuche", 0) + 1, grund=str(brief.get("grund", ""))[:1500],
+                        freigabe_fehler=teil.get("freigabe_fehler", 0) + 1)
             self.tagebuch.schreiben("auftrag", f"Veröffentlichen gescheitert, neuer Versuch: {teil['grund'][:160]}",
                                     kennung)
+            if teil["freigabe_fehler"] >= self.FREIGABE_FEHLER:
+                laufend.update(status="pausiert", warten_bis=time.time() + self.FREIGABE_PAUSE,
+                               grund=f"Das Veröffentlichen ist {teil['freigabe_fehler']} Mal hintereinander gescheitert. "
+                                     f"Die Werft wartet bis {self.uhr.text(time.time() + self.FREIGABE_PAUSE)} und "
+                                     f"versucht es dann neu.")
+                self.sichern(kennung, laufend)
+                self.tagebuch.schreiben("auftrag", f"pausiert: {laufend['grund']}", kennung)
+                self.melder.senden(f"Werft steht: {Projekt(kennung).titel}", f"{laufend['grund']} Letzter Fehler: "
+                                   f"{teil['grund'][:300]}", "high", "rotating_light")
+                return
         laufend["status"] = "baut"
         self.sichern(kennung, laufend)
 
@@ -3550,6 +3567,8 @@ class Lauf(Domain):
             if not auftrag or auftrag.get("status") not in ("neu", "baut", "pausiert"):
                 return
             if eintrag.get("code") != 0 or Stand().offen(projekt.kennung):
+                return
+            if float(auftrag.get("warten_bis") or 0) > time.time():
                 return
             if auftrag["status"] == "neu":
                 self.tagebuch.schreiben("auftrag", "Opus plant den Auftrag", projekt.kennung)
