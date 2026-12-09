@@ -260,7 +260,8 @@ class Befehl(Foundation):
 class Modelltafel(Foundation):
     name = "modelltafel"
     AUFGABEN = {"sichten": "haiku", "regelhelfer": "haiku", "chronik": "haiku", "meldung": "haiku",
-                "gespraech": "sonnet", "einschaetzung": "sonnet", "moment": "sonnet", "roadmap": "sonnet",
+                "gespraech": "sonnet", "einschaetzung": "sonnet", "moment": "sonnet", "moment_nachtrag": "haiku",
+                "roadmap": "sonnet",
                 "regeln": "sonnet", "reparatur": "sonnet", "reparatur_schwer": "opus", "planen": "opus",
                 "nacharbeit": "opus"}
     LEITER = (("haiku", 1), ("sonnet", 3), ("opus", 2), ("fable", 1))
@@ -2669,12 +2670,13 @@ class Momentaufnahme(Domain):
             werkzeuge = KiHilfe.LESEN if wichtig else None
             verboten = self.VERBOTEN if wichtig else self.VERBOTEN + ",Read,Glob,Grep,TodoWrite"
         try:
-            antwort, kosten = self.ki.fragen(self.MODELL, self.RUNDEN[modus], auftrag, projekt.ordner, schluessel,
+            modell = self.MODELL if modus == "voll" else Modelltafel.fuer("moment_nachtrag")
+            antwort, kosten = self.ki.fragen(modell, self.RUNDEN[modus], auftrag, projekt.ordner, schluessel,
                                              werkzeuge, verboten, verlauf=verlauf)
         except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
             self.merken(kennung, dict(ruhe, status="gescheitert", grund=str(fehler)[:300], fakten=fakten))
             return
-        kasse.buchen(kosten, modell=self.MODELL, aufgabe="Momentaufnahme.aufnehmen")
+        kasse.buchen(kosten, modell=modell, aufgabe="Momentaufnahme.aufnehmen")
         bild = self.saeubern(antwort)
         if not bild:
             self.merken(kennung, dict(ruhe, status="gescheitert", grund="Sonnet hat keine Aufnahme geliefert.",
