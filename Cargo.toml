@@ -1,6 +1,6 @@
 [package]
 name = "werft"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 
 [dependencies]
@@ -18,6 +18,7 @@ tower-http = { version = "0.7.1", features = ["fs", "catch-panic", "compression-
 tracing = "0.1"
 tracing-journald = "0.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 
 [profile.release]
 lto = true

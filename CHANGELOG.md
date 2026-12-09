@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.11 (2026-12-09)
+
+- Neu: Das Programm kann GitHub und crates.io jetzt direkt über eine gesicherte HTTPS-Verbindung abfragen.
+- crates.io-Abfragen liefern Version, Downloads und Zeitpunkt eines Pakets und werden zehn Minuten zwischengespeichert.
+- Anfragen an GitHub senden den Zugangsschlüssel nur bei vorhandener Anmeldung. Fehler nennen Statuscode und Textausschnitt, Zugangsdaten werden nie protokolliert.
+- Neue Abhängigkeit: `ureq` 3.6.0 mit rustls, ohne Systembibliotheken.
+
 ## 0.1.10 (2026-12-09)
 
 - Das Protokoll schreibt jetzt über journald, ohne journald nach stderr. Meldungen von `werft einstellungen` und `werft briefe` erscheinen dort statt in der Konsole.

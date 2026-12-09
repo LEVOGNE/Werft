@@ -1306,6 +1306,7 @@ impl JsonSchreiber {
     const DATEI: Self = Self { einzug: Some(1), ascii: false };
     const ZEILE: Self = Self { einzug: None, ascii: false };
     const KASSE: Self = Self { einzug: Some(1), ascii: true };
+    const ANFRAGE: Self = Self { einzug: None, ascii: true };
     const WECHSEL: i32 = 16;
 
     fn text(self, wert: &JsonWert) -> String {
@@ -1999,7 +2000,198 @@ impl Sprache {
     }
 }
 
-parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache);
+#[derive(Clone, Debug)]
+struct Gesuch {
+    methode: String,
+    adresse: String,
+    kopf: Vec<(String, String)>,
+    inhalt: Option<Vec<u8>>,
+    zeit: Duration,
+}
+
+impl Part for Gesuch {
+    type Level = Tier<1>;
+    const NAME: &'static str = "Gesuch";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Die Methode ist ein HTTP-Wort in Großbuchstaben", holds: |gesuch| !gesuch.methode.is_empty() && gesuch.methode.bytes().all(|zeichen| zeichen.is_ascii_uppercase()) },
+        Rule { text: "Die Adresse beginnt mit https://", holds: |gesuch| gesuch.adresse.starts_with("https://") && gesuch.adresse.len() > "https://".len() },
+        Rule { text: "Die Zeitgrenze ist größer als null", holds: |gesuch| !gesuch.zeit.is_zero() },
+    ];
+}
+
+impl Foundation for Gesuch {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Gesuch {
+    fn neu(methode: &str, adresse: impl Into<String>, zeit: Duration) -> Self {
+        Self { methode: methode.to_string(), adresse: adresse.into(), kopf: Vec::new(), inhalt: None, zeit }
+    }
+
+    fn mit_kopf(mut self, name: &str, wert: &str) -> Self {
+        self.kopf.push((name.to_string(), wert.to_string()));
+        self
+    }
+
+    fn mit_inhalt(mut self, inhalt: Vec<u8>) -> Self {
+        self.inhalt = Some(inhalt);
+        self
+    }
+
+    fn kopfwert(&self, name: &str) -> Option<&str> {
+        self.kopf.iter().find(|(bekannt, _)| bekannt.eq_ignore_ascii_case(name)).map(|(_, wert)| wert.as_str())
+    }
+
+    fn wo(&self) -> String {
+        format!("{} {}", self.methode, self.adresse)
+    }
+
+    fn schicken(&self, anfrage: &impl Anfrage) -> Result<Antwort, Netzfehler> {
+        let gebrochen = self.broken();
+        if !gebrochen.is_empty() {
+            let fehler = Netzfehler::Verbindung { wo: self.wo(), grund: gebrochen.join("; ") };
+            Self::log("anfrage", &[("wo", &self.wo()), ("dauer", "0.0 s"), ("ergebnis", &fehler.to_string())]);
+            return Err(fehler);
+        }
+        let beginn = Instant::now();
+        let ergebnis = anfrage.senden(self);
+        let dauer = format!("{:.1} s", beginn.elapsed().as_secs_f64());
+        let bericht = match &ergebnis {
+            Ok(antwort) => format!("Code {} mit {} Bytes", antwort.code, antwort.inhalt.len()),
+            Err(fehler) => fehler.to_string(),
+        };
+        Self::log("anfrage", &[("wo", &self.wo()), ("dauer", &dauer), ("ergebnis", &bericht)]);
+        ergebnis
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Antwort {
+    code: u16,
+    inhalt: Vec<u8>,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Antwort {
+    fn erfolg(&self) -> bool {
+        (200..300).contains(&self.code)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Netzfehler {
+    Verbindung { wo: String, grund: String },
+    Code { kopf: String, code: u16, text: String },
+    Inhalt { kopf: String, grund: String },
+}
+
+impl std::fmt::Display for Netzfehler {
+    fn fmt(&self, ziel: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Verbindung { wo, grund } => write!(ziel, "{wo}: nicht erreichbar: {grund}"),
+            Self::Code { kopf, code, text } => write!(ziel, "{kopf}: {code} {text}"),
+            Self::Inhalt { kopf, grund } => write!(ziel, "{kopf}: Antwort ist kein JSON: {grund}"),
+        }
+    }
+}
+
+trait Anfrage: Foundation {
+    fn senden(&self, gesuch: &Gesuch) -> Result<Antwort, Netzfehler>;
+}
+
+struct Https;
+
+impl Https {
+    const GRENZE: u64 = 16 * 1024 * 1024;
+}
+
+impl Anfrage for Https {
+    fn senden(&self, gesuch: &Gesuch) -> Result<Antwort, Netzfehler> {
+        let fehler = |grund: String| Netzfehler::Verbindung { wo: gesuch.wo(), grund };
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(gesuch.zeit)).http_status_as_error(false).build().into();
+        let mut bau = ureq::http::Request::builder().method(gesuch.methode.as_str()).uri(gesuch.adresse.as_str());
+        for (name, wert) in &gesuch.kopf {
+            bau = bau.header(name.as_str(), wert.as_str());
+        }
+        let antwort = match &gesuch.inhalt {
+            Some(inhalt) => bau.body(inhalt.as_slice()).map_err(|grund| fehler(grund.to_string())).and_then(|anfrage| agent.run(anfrage).map_err(|grund| fehler(grund.to_string()))),
+            None => bau.body(()).map_err(|grund| fehler(grund.to_string())).and_then(|anfrage| agent.run(anfrage).map_err(|grund| fehler(grund.to_string()))),
+        }?;
+        let code = antwort.status().as_u16();
+        let inhalt = antwort.into_body().with_config().limit(Self::GRENZE).read_to_vec().map_err(|grund| fehler(grund.to_string()))?;
+        Ok(Antwort { code, inhalt })
+    }
+}
+
+struct GitHub<A: Anfrage = Https> {
+    repo: String,
+    schluessel: Option<String>,
+    anfrage: A,
+}
+
+impl<A: Anfrage> Part for GitHub<A> {
+    type Level = Tier<1>;
+    const NAME: &'static str = "GitHub";
+}
+
+impl<A: Anfrage> Foundation for GitHub<A> {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl GitHub {
+    fn neu(repo: &str, schluessel: Option<&str>) -> Self {
+        Self::mit(repo, schluessel, Https)
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<A: Anfrage> GitHub<A> {
+    const API: &'static str = "https://api.github.com";
+    const ZEIT: Duration = Duration::from_secs(30);
+    const AUSZUG: usize = 300;
+
+    fn mit(repo: &str, schluessel: Option<&str>, anfrage: A) -> Self {
+        let schluessel = schluessel.filter(|schluessel| !schluessel.is_empty()).map(str::to_string);
+        if let Some(schluessel) = &schluessel {
+            Log::verbergen(schluessel);
+        }
+        Self { repo: repo.to_string(), schluessel, anfrage }
+    }
+
+    fn aufrufen(&self, methode: &str, pfad: &str, daten: Option<&JsonWert>, anmelden: bool) -> Result<JsonWert, Netzfehler> {
+        self.konto(methode, &format!("/repos/{}{pfad}", self.repo), daten, anmelden)
+    }
+
+    fn konto(&self, methode: &str, pfad: &str, daten: Option<&JsonWert>, anmelden: bool) -> Result<JsonWert, Netzfehler> {
+        self.gesuch(methode, pfad, daten, anmelden).schicken(&self.anfrage).and_then(|antwort| Self::antwort(methode, pfad, &antwort))
+    }
+
+    fn gesuch(&self, methode: &str, pfad: &str, daten: Option<&JsonWert>, anmelden: bool) -> Gesuch {
+        let mut gesuch = Gesuch::neu(methode, format!("{}{pfad}", Self::API), Self::ZEIT)
+            .mit_kopf("Accept", "application/vnd.github+json")
+            .mit_kopf("User-Agent", "tower-freigabe")
+            .mit_kopf("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(schluessel) = self.schluessel.as_deref().filter(|_| anmelden) {
+            gesuch = gesuch.mit_kopf("Authorization", &format!("Bearer {schluessel}"));
+        }
+        if let Some(daten) = daten.filter(|daten| !matches!(daten, JsonWert::Nichts)) {
+            gesuch = gesuch.mit_kopf("Content-Type", "application/json").mit_inhalt(JsonSchreiber::ANFRAGE.text(daten).into_bytes());
+        }
+        gesuch
+    }
+
+    fn antwort(methode: &str, pfad: &str, antwort: &Antwort) -> Result<JsonWert, Netzfehler> {
+        let kopf = format!("GitHub {methode} {pfad}");
+        if !antwort.erfolg() {
+            let auszug = &antwort.inhalt[..antwort.inhalt.len().min(Self::AUSZUG)];
+            return Err(Netzfehler::Code { kopf, code: antwort.code, text: String::from_utf8_lossy(auszug).into_owned() });
+        }
+        if antwort.inhalt.is_empty() {
+            return Ok(JsonWert::Tafel(Vec::new()));
+        }
+        JsonLeser::lesen(&antwort.inhalt).map_err(|grund| Netzfehler::Inhalt { kopf, grund })
+    }
+}
+
+parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https);
 
 #[cfg(test)]
 struct Dice {
@@ -2987,7 +3179,150 @@ impl KiKasse {
     }
 }
 
-parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse);
+#[derive(Clone, Debug, PartialEq)]
+struct Paket {
+    version: String,
+    downloads: i64,
+    zeit: String,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Paket {
+    fn json(&self) -> JsonWert {
+        JsonWert::Tafel(vec![
+            ("version".into(), JsonWert::Text(self.version.clone())),
+            ("downloads".into(), JsonWert::Ganz(self.downloads.to_string())),
+            ("zeit".into(), JsonWert::Text(self.zeit.clone())),
+        ])
+    }
+}
+
+type Merker = HashMap<String, (f64, Option<Paket>)>;
+
+struct Crates<A: Anfrage = Https> {
+    anfrage: A,
+    uhr: fn() -> f64,
+    merker: Mutex<Merker>,
+}
+
+impl<A: Anfrage> Part for Crates<A> {
+    type Level = Tier<2>;
+    const NAME: &'static str = "Crates";
+}
+
+impl<A: Anfrage> Storage for Crates<A> {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Crates {
+    fn neu() -> Self {
+        Self::mit(Https, Uhr::jetzt)
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<A: Anfrage> Crates<A> {
+    const ADRESSE: &'static str = "https://crates.io/api/v1/crates/";
+    const ALTER: f64 = 600.0;
+    const ZEIT: Duration = Duration::from_secs(5);
+
+    fn mit(anfrage: A, uhr: fn() -> f64) -> Self {
+        Self { anfrage, uhr, merker: Mutex::new(HashMap::new()) }
+    }
+
+    fn merker(&self) -> MutexGuard<'_, Merker> {
+        self.merker.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn paket(&self, name: &str) -> Option<Paket> {
+        if let Some((zeit, wert)) = self.merker().get(name)
+            && (self.uhr)() - zeit < Self::ALTER
+        {
+            return wert.clone();
+        }
+        let wert = self.holen(name);
+        self.merker().insert(name.to_string(), ((self.uhr)(), wert.clone()));
+        wert
+    }
+
+    fn holen(&self, name: &str) -> Option<Paket> {
+        let gesuch = Gesuch::neu("GET", Self::adresse(name), Self::ZEIT).mit_kopf("User-Agent", "tower-pruefstrecke").mit_kopf("Accept", "application/json");
+        let antwort = gesuch.schicken(&self.anfrage).ok().filter(Antwort::erfolg)?;
+        let paket = Self::lesen(&antwort.inhalt);
+        if paket.is_none() {
+            Self::log("unlesbar", &[("wo", &gesuch.adresse), ("ergebnis", "keine Paketdaten")]);
+        }
+        paket
+    }
+
+    fn adresse(name: &str) -> String {
+        let mut adresse = String::from(Self::ADRESSE);
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() || b"_.-~/".contains(&byte) {
+                adresse.push(char::from(byte));
+            } else {
+                let _ = write!(adresse, "%{byte:02X}");
+            }
+        }
+        adresse
+    }
+
+    fn lesen(roh: &[u8]) -> Option<Paket> {
+        let daten = JsonLeser::lesen(roh).ok()?;
+        let paket = daten.feld("crate")?;
+        if !matches!(paket, JsonWert::Tafel(_)) {
+            return None;
+        }
+        Some(Paket { version: Self::text(paket.feld("max_version")?)?, downloads: Self::ganz(paket.feld("downloads")?)?, zeit: Self::text(paket.feld("updated_at")?)? })
+    }
+
+    fn text(wert: &JsonWert) -> Option<String> {
+        match wert {
+            JsonWert::Nichts => Some("None".into()),
+            JsonWert::Wahrheit(wahr) => Some(if *wahr { "True" } else { "False" }.into()),
+            JsonWert::Ganz(ziffern) if ziffern == "-0" => Some("0".into()),
+            JsonWert::Ganz(ziffern) => Some(ziffern.clone()),
+            JsonWert::Komma(zahl) if zahl.is_nan() => Some("nan".into()),
+            JsonWert::Komma(zahl) if zahl.is_infinite() => Some(if *zahl > 0.0 { "inf" } else { "-inf" }.into()),
+            JsonWert::Komma(zahl) => {
+                let mut text = String::new();
+                JsonSchreiber::komma(&mut text, *zahl);
+                Some(text)
+            }
+            JsonWert::Text(text) => Some(text.clone()),
+            JsonWert::Liste(_) | JsonWert::Tafel(_) => None,
+        }
+    }
+
+    fn ganz(wert: &JsonWert) -> Option<i64> {
+        match wert {
+            JsonWert::Wahrheit(wahr) => Some(i64::from(*wahr)),
+            JsonWert::Ganz(ziffern) => ziffern.parse().ok(),
+            JsonWert::Komma(zahl) if zahl.is_finite() && zahl.trunc() >= -(2.0_f64.powi(63)) && zahl.trunc() < 2.0_f64.powi(63) => Some(zahl.trunc() as i64),
+            JsonWert::Text(text) => Self::zahltext(text),
+            _ => None,
+        }
+    }
+
+    fn zahltext(text: &str) -> Option<i64> {
+        let text = text.trim();
+        let (minus, ziffern) = match text.as_bytes().first() {
+            Some(b'-') => (true, &text[1..]),
+            Some(b'+') => (false, &text[1..]),
+            _ => (false, text),
+        };
+        let gueltig = ziffern.starts_with(|zeichen: char| zeichen.is_ascii_digit())
+            && ziffern.ends_with(|zeichen: char| zeichen.is_ascii_digit())
+            && ziffern.bytes().all(|zeichen| zeichen.is_ascii_digit() || zeichen == b'_')
+            && !ziffern.contains("__");
+        if !gueltig {
+            return None;
+        }
+        let betrag: i128 = ziffern.replace('_', "").parse().ok()?;
+        i64::try_from(if minus { -betrag } else { betrag }).ok()
+    }
+}
+
+parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse, Paket);
 
 #[derive(Clone)]
 struct Account {
@@ -4159,9 +4494,11 @@ mod tests {
         };
 
         use crate::{
-            Ausgabe, Befehl, Command, Dice, Einstellungen, EinstellungenBefehl, Fehlschlag, Foundation, Git, JsonLeser, JsonSchreiber, JsonWert, Log, Netz, Ort, Part, Prozess, Prozesse, Secret,
-            Sprache, Tier, Uhr,
+            Ausgabe, Befehl, Command, Crates, Dice, Einstellungen, EinstellungenBefehl, Fehlschlag, Foundation, Gesuch, Git, GitHub, Https, JsonLeser, JsonSchreiber, JsonWert, Log, Netz, Netzfehler,
+            Ort, Part, Prozess, Prozesse, Secret, Sprache, Tier, Uhr,
         };
+
+        use super::Netzattrappe;
 
         fn command(name: &str, path: &str) -> Command {
             Command { name: name.into(), path: path.into(), route: axum::routing::get(|| async {}) }
@@ -5141,6 +5478,132 @@ mod tests {
             assert!(Sprache::vorspann(&ordner).starts_with("Projektsprache: Rust. Arbeite nur mit rustup und cargo."));
             fs::remove_dir_all(&ordner).expect("aufräumen");
         }
+
+        fn kopf(gesuch: &Gesuch) -> Vec<(&str, &str)> {
+            gesuch.kopf.iter().map(|(name, wert)| (name.as_str(), wert.as_str())).collect()
+        }
+
+        #[test]
+        fn github_schickt_kopfzeilen_bearer_und_inhalt_wie_python() {
+            let netz = Netzattrappe::mit(vec![Netzattrappe::antwort(201, br#"{"number": 7}"#)]);
+            let github = GitHub::mit("LEVOGNE/Werft", Some(TOKEN), netz);
+            let daten = JsonLeser::lesen("{\"titel\": \"ä\", \"n\": [1, 2.5, null, true]}".as_bytes()).expect("lesbar");
+            let antwort = github.aufrufen("POST", "/pulls", Some(&daten), true).expect("Antwort");
+            assert_eq!(JsonSchreiber::ZEILE.text(&antwort), r#"{"number": 7}"#);
+            let gesuche = github.anfrage.gesuche();
+            assert_eq!(gesuche.len(), 1);
+            let gesuch = &gesuche[0];
+            assert_eq!(gesuch.methode, "POST");
+            assert_eq!(gesuch.adresse, "https://api.github.com/repos/LEVOGNE/Werft/pulls");
+            assert_eq!(gesuch.zeit, Duration::from_secs(30));
+            let bearer = format!("Bearer {TOKEN}");
+            assert_eq!(
+                kopf(gesuch),
+                vec![
+                    ("Accept", "application/vnd.github+json"),
+                    ("User-Agent", "tower-freigabe"),
+                    ("X-GitHub-Api-Version", "2022-11-28"),
+                    ("Authorization", bearer.as_str()),
+                    ("Content-Type", "application/json")
+                ]
+            );
+            let soll = format!("{{\"titel\": \"{}u00e4\", \"n\": [1, 2.5, null, true]}}", '\\');
+            assert_eq!(gesuch.inhalt.as_deref(), Some(soll.as_bytes()));
+            assert_eq!(gesuch.kopfwert("authorization"), Some(bearer.as_str()));
+        }
+
+        #[test]
+        fn github_ohne_anmeldung_oder_ohne_schluessel_sendet_keinen_bearer() {
+            for (schluessel, anmelden) in [(Some(TOKEN), false), (None, true), (Some(""), true)] {
+                let netz = Netzattrappe::mit(vec![Netzattrappe::antwort(204, b"")]);
+                let github = GitHub::mit("o/r", schluessel, netz);
+                let antwort = github.konto("GET", "/user/repos", None, anmelden).expect("Antwort");
+                assert!(matches!(antwort, JsonWert::Tafel(paare) if paare.is_empty()), "leere Antwort wird zu {{}} wie Python");
+                let gesuch = &github.anfrage.gesuche()[0];
+                assert_eq!(gesuch.adresse, "https://api.github.com/user/repos");
+                assert_eq!(gesuch.kopfwert("Authorization"), None, "{schluessel:?} {anmelden}");
+                assert_eq!(gesuch.kopfwert("Content-Type"), None);
+                assert_eq!(gesuch.inhalt, None);
+            }
+            let netz = Netzattrappe::mit(vec![Netzattrappe::antwort(200, b"{}")]);
+            let github = GitHub::mit("o/r", None, netz);
+            github.aufrufen("PUT", "/x", Some(&JsonWert::Nichts), true).expect("Antwort");
+            assert_eq!(github.anfrage.gesuche()[0].inhalt, None, "None wie Python: kein Inhalt");
+        }
+
+        #[test]
+        fn github_meldet_fehler_mit_methode_pfad_code_und_auszug_wie_python() {
+            let lang = "x".repeat(400);
+            let faelle: Vec<(u16, Vec<u8>, String)> = vec![
+                (404, lang.clone().into_bytes(), format!("GitHub GET /repos/o/r/hooks: 404 {}", &lang[..300])),
+                (500, Vec::new(), "GitHub GET /repos/o/r/hooks: 500 ".to_string()),
+                (422, b"kaputt \xff ende".to_vec(), "GitHub GET /repos/o/r/hooks: 422 kaputt \u{fffd} ende".to_string()),
+                (304, b"{}".to_vec(), "GitHub GET /repos/o/r/hooks: 304 {}".to_string()),
+            ];
+            for (code, inhalt, soll) in faelle {
+                let github = GitHub::mit("o/r", Some(TOKEN), Netzattrappe::mit(vec![Netzattrappe::antwort(code, &inhalt)]));
+                let fehler = github.aufrufen("GET", "/hooks", None, true).expect_err("Fehler");
+                assert!(matches!(fehler, Netzfehler::Code { code: gemeldet, .. } if gemeldet == code));
+                assert_eq!(fehler.to_string(), soll);
+            }
+            let github = GitHub::mit("o/r", None, Netzattrappe::mit(vec![Netzattrappe::antwort(200, b"kein json")]));
+            let fehler = github.aufrufen("GET", "/hooks", None, true).expect_err("kein JSON");
+            assert!(fehler.to_string().starts_with("GitHub GET /repos/o/r/hooks: Antwort ist kein JSON: "), "{fehler}");
+            let github = GitHub::mit("o/r", None, Netzattrappe::mit(Vec::new()));
+            let fehler = github.aufrufen("GET", "/hooks", None, true).expect_err("kein Netz");
+            assert_eq!(fehler.to_string(), "GET https://api.github.com/repos/o/r/hooks: nicht erreichbar: keine Antwort vorbereitet");
+        }
+
+        #[test]
+        fn anfrage_protokolliert_was_wo_dauer_ergebnis_und_nie_den_token() {
+            let github = GitHub::mit("o/r", Some(TOKEN), Netzattrappe::mit(vec![Netzattrappe::antwort(401, format!("Bearer {TOKEN} abgelehnt").as_bytes())]));
+            let (fehler, text) = mitschreiben(|| github.aufrufen("DELETE", "/hooks/1", None, true).expect_err("401"));
+            assert!(text.contains("Gesuch anfrage wo=DELETE https://api.github.com/repos/o/r/hooks/1 dauer="), "{text}");
+            assert!(text.contains("ergebnis=Code 401 mit "), "{text}");
+            assert!(!text.contains(TOKEN), "{text}");
+            assert!(matches!(fehler, Netzfehler::Code { code: 401, .. }));
+            let (_, text) = mitschreiben(|| Gesuch::neu("GET", format!("https://example.org/?token={TOKEN}"), Duration::from_secs(1)).schicken(&Netzattrappe::mit(Vec::new())));
+            assert!(!text.contains(TOKEN) && text.contains(Log::MASKE), "{text}");
+        }
+
+        #[test]
+        fn gesuch_regeln_halten_kaputte_anfragen_vor_dem_netz_auf() {
+            let gut = Gesuch::neu("GET", "https://crates.io/api/v1/crates/serde", Duration::from_secs(5));
+            assert!(gut.broken().is_empty());
+            let faelle = [
+                (Gesuch::neu("get", "https://x", Duration::from_secs(1)), "Die Methode ist ein HTTP-Wort in Großbuchstaben"),
+                (Gesuch::neu("", "https://x", Duration::from_secs(1)), "Die Methode ist ein HTTP-Wort in Großbuchstaben"),
+                (Gesuch::neu("GET", "http://x", Duration::from_secs(1)), "Die Adresse beginnt mit https://"),
+                (Gesuch::neu("GET", "https://", Duration::from_secs(1)), "Die Adresse beginnt mit https://"),
+                (Gesuch::neu("GET", "https://x", Duration::ZERO), "Die Zeitgrenze ist größer als null"),
+            ];
+            for (gesuch, regel) in faelle {
+                assert_eq!(gesuch.broken(), vec![regel]);
+                let netz = Netzattrappe::mit(vec![Netzattrappe::antwort(200, b"{}")]);
+                let fehler = gesuch.schicken(&netz).expect_err("gesperrt");
+                assert!(fehler.to_string().ends_with(regel), "{fehler}");
+                assert!(netz.gesuche().is_empty(), "nie ins Netz");
+            }
+        }
+
+        #[test]
+        fn echte_verdrahtung_baut_dieselben_gesuche_ohne_netz() {
+            let github = GitHub::neu("o/r", Some(TOKEN));
+            let gesuch = github.gesuch("GET", "/repos/o/r", None, true);
+            assert_eq!(gesuch.adresse, "https://api.github.com/repos/o/r");
+            assert_eq!(gesuch.kopfwert("Authorization"), Some(format!("Bearer {TOKEN}").as_str()));
+            assert!(gesuch.broken().is_empty());
+            let crates = Crates::neu();
+            assert!(crates.merker().is_empty());
+            assert!((crates.uhr)() > 1.7e9);
+        }
+
+        #[test]
+        fn crates_adresse_kodiert_wie_pythons_quote() {
+            for (name, soll) in [("serde", "serde"), ("a b/ä", "a%20b/%C3%A4"), ("x?y#z&~_.-", "x%3Fy%23z%26~_.-"), ("", "")] {
+                assert_eq!(Crates::<Https>::adresse(name), format!("https://crates.io/api/v1/crates/{soll}"));
+            }
+        }
     }
 
     const BEISPIELE: [(&str, &[u8]); 5] = [
@@ -5160,6 +5623,43 @@ mod tests {
         ordner
     }
 
+    struct Netzattrappe {
+        antworten: std::sync::Mutex<std::collections::VecDeque<Result<crate::Antwort, crate::Netzfehler>>>,
+        gesuche: std::sync::Mutex<Vec<crate::Gesuch>>,
+    }
+
+    impl crate::Part for Netzattrappe {
+        type Level = crate::Tier<1>;
+        const NAME: &'static str = "Netzattrappe";
+    }
+
+    impl crate::Foundation for Netzattrappe {}
+
+    impl crate::Anfrage for Netzattrappe {
+        fn senden(&self, gesuch: &crate::Gesuch) -> Result<crate::Antwort, crate::Netzfehler> {
+            self.gesuche.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(gesuch.clone());
+            self.antworten
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or_else(|| Err(crate::Netzfehler::Verbindung { wo: gesuch.wo(), grund: "keine Antwort vorbereitet".into() }))
+        }
+    }
+
+    impl Netzattrappe {
+        fn mit(antworten: Vec<Result<crate::Antwort, crate::Netzfehler>>) -> Self {
+            Self { antworten: std::sync::Mutex::new(antworten.into()), gesuche: std::sync::Mutex::new(Vec::new()) }
+        }
+
+        fn antwort(code: u16, inhalt: &[u8]) -> Result<crate::Antwort, crate::Netzfehler> {
+            Ok(crate::Antwort { code, inhalt: inhalt.to_vec() })
+        }
+
+        fn gesuche(&self) -> Vec<crate::Gesuch> {
+            self.gesuche.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        }
+    }
+
     mod speicher {
         use std::{
             env, fs,
@@ -5169,8 +5669,106 @@ mod tests {
             time::Duration,
         };
 
-        use super::{BEISPIELE, TAGEBUCH, ordner};
-        use crate::{Brief, BriefeBefehl, Briefkasten, JsonLeser, JsonSchreiber, JsonWert, KiKasse, Ort, Part, Projektliste, Tagebuch, Uhr, Zustand};
+        use super::{BEISPIELE, Netzattrappe, TAGEBUCH, ordner};
+        use crate::{Brief, BriefeBefehl, Briefkasten, Crates, Https, JsonLeser, JsonSchreiber, JsonWert, KiKasse, Netzfehler, Ort, Paket, Part, Projektliste, Tagebuch, Uhr, Zustand};
+
+        const SERDE: &[u8] =
+            br#"{"crate": {"id": "serde", "max_version": "1.0.228", "downloads": 812345678, "updated_at": "2026-11-30T08:15:00.123456+00:00", "keywords": ["serde"]}, "versions": []}"#;
+
+        fn crates_paket(version: &str, downloads: i64) -> Option<Paket> {
+            Some(Paket { version: version.into(), downloads, zeit: "2026-11-30T08:15:00.123456+00:00".into() })
+        }
+
+        #[test]
+        fn crates_liest_version_downloads_und_zeit_wie_python() {
+            assert_eq!(Crates::<Https>::lesen(SERDE), crates_paket("1.0.228", 812_345_678));
+            let paket = Crates::<Https>::lesen(SERDE).expect("Paket");
+            assert_eq!(JsonSchreiber::ZEILE.text(&paket.json()), r#"{"version": "1.0.228", "downloads": 812345678, "zeit": "2026-11-30T08:15:00.123456+00:00"}"#);
+            let roh = |version: &str, downloads: &str| format!(r#"{{"crate": {{"max_version": {version}, "downloads": {downloads}, "updated_at": "z"}}}}"#);
+            for (version, soll) in [("\"1.2.3\"", "1.2.3"), ("1.0", "1.0"), ("3", "3"), ("null", "None"), ("true", "True"), ("1e20", "1e+20"), ("-0", "0"), ("-0.0", "-0.0"), ("0.1", "0.1")] {
+                assert_eq!(Crates::<Https>::lesen(roh(version, "1").as_bytes()).map(|paket| paket.version), Some(soll.to_string()), "{version}");
+            }
+            for (downloads, soll) in [
+                ("42", Some(42)),
+                ("\"1_000\"", Some(1000)),
+                ("\" 7 \"", Some(7)),
+                ("4.9", Some(4)),
+                ("-4.9", Some(-4)),
+                ("true", Some(1)),
+                ("\"+5\"", Some(5)),
+                ("1e3", Some(1000)),
+                ("null", None),
+                ("\"1__0\"", None),
+                ("\"_1\"", None),
+                ("\"x\"", None),
+                ("[]", None),
+            ] {
+                assert_eq!(Crates::<Https>::lesen(roh("\"1\"", downloads).as_bytes()).map(|paket| paket.downloads), soll, "{downloads}");
+            }
+            for kaputt in ["{}", "[]", r#"{"crate": []}"#, r#"{"crate": "x"}"#, "kaputt", "", r#"{"crate": {"max_version": "1", "downloads": 1}}"#] {
+                assert_eq!(Crates::<Https>::lesen(kaputt.as_bytes()), None, "{kaputt}");
+            }
+        }
+
+        static UHR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        fn uhr() -> f64 {
+            f64::from_bits(UHR.load(Ordering::SeqCst))
+        }
+
+        fn stellen(sekunden: f64) {
+            UHR.store(sekunden.to_bits(), Ordering::SeqCst);
+        }
+
+        #[test]
+        fn crates_merkt_600_sekunden_auch_fehlschlaege_und_fragt_dann_neu() {
+            let neuer = String::from_utf8_lossy(SERDE).replace("1.0.228", "1.0.229");
+            let netz = Netzattrappe::mit(vec![
+                Netzattrappe::antwort(200, SERDE),
+                Netzattrappe::antwort(200, neuer.as_bytes()),
+                Netzattrappe::antwort(404, br#"{"errors": []}"#),
+                Err(Netzfehler::Verbindung { wo: "GET x".into(), grund: "Zeitlimit".into() }),
+                Netzattrappe::antwort(200, b"kaputt"),
+            ]);
+            let crates = Crates::mit(netz, uhr);
+            stellen(10_000.0);
+            assert_eq!(crates.paket("serde"), crates_paket("1.0.228", 812_345_678));
+            stellen(10_599.9);
+            assert_eq!(crates.paket("serde"), crates_paket("1.0.228", 812_345_678), "aus dem Zwischenspeicher");
+            assert_eq!(crates.anfrage.gesuche().len(), 1);
+            stellen(10_600.0);
+            assert_eq!(crates.paket("serde"), crates_paket("1.0.229", 812_345_678), "nach 600 Sekunden neu gefragt");
+            assert_eq!(crates.anfrage.gesuche().len(), 2);
+            assert_eq!(crates.paket("gibt-es-nicht"), None);
+            assert_eq!(crates.paket("gibt-es-nicht"), None);
+            assert_eq!(crates.anfrage.gesuche().len(), 3, "auch ein Fehlschlag wird gemerkt");
+            stellen(11_300.0);
+            assert_eq!(crates.paket("gibt-es-nicht"), None, "Netzfehler wird zu None");
+            assert_eq!(crates.paket("kaputt"), None, "unlesbare Antwort wird zu None");
+            assert_eq!(crates.anfrage.gesuche().len(), 5);
+            let gesuche = crates.anfrage.gesuche();
+            let gesuch = &gesuche[0];
+            assert_eq!(gesuch.methode, "GET");
+            assert_eq!(gesuch.adresse, "https://crates.io/api/v1/crates/serde");
+            assert_eq!(gesuch.zeit, Duration::from_secs(5));
+            assert_eq!(gesuch.kopf, vec![("User-Agent".to_string(), "tower-pruefstrecke".to_string()), ("Accept".to_string(), "application/json".to_string())]);
+            assert_eq!(gesuch.inhalt, None);
+        }
+
+        #[test]
+        fn crates_teilt_den_zwischenspeicher_unter_der_sperre_zwischen_faeden() {
+            let netz = Netzattrappe::mit((0..8).map(|_| Netzattrappe::antwort(200, SERDE)).collect());
+            let crates = Crates::mit(netz, Uhr::jetzt);
+            std::thread::scope(|faeden| {
+                for _ in 0..8 {
+                    faeden.spawn(|| assert_eq!(crates.paket("serde"), crates_paket("1.0.228", 812_345_678)));
+                }
+            });
+            let gefragt = crates.anfrage.gesuche().len();
+            assert!((1..=8).contains(&gefragt), "{gefragt}");
+            assert_eq!(crates.paket("serde"), crates_paket("1.0.228", 812_345_678));
+            assert_eq!(crates.anfrage.gesuche().len(), gefragt, "danach nur noch aus dem Zwischenspeicher");
+        }
 
         fn tafel(paare: &[(&str, JsonWert)]) -> JsonWert {
             JsonWert::Tafel(paare.iter().map(|(name, wert)| ((*name).to_owned(), wert.clone())).collect())
@@ -6156,7 +6754,7 @@ mod tests {
         use std::{collections::BTreeMap, ffi::OsStr, fs, io::Write as _, os::unix::ffi::OsStrExt};
 
         use super::{BEISPIELE, TAGEBUCH};
-        use crate::{Briefkasten, Dice, Einstellungen, JsonLeser, JsonSchreiber, JsonWert, KiKasse, Netz, Part, Projektliste, Tagebuch};
+        use crate::{Antwort, Briefkasten, Crates, Dice, Einstellungen, GitHub, Https, JsonLeser, JsonSchreiber, JsonWert, KiKasse, Netz, Netzfehler, Part, Projektliste, Tagebuch};
 
         const FORMEN: [JsonSchreiber; 3] = [JsonSchreiber::DATEI, JsonSchreiber::ZEILE, JsonSchreiber::KASSE];
         const BAUSTEINE: &[&[u8]] = &[
@@ -6785,6 +7383,145 @@ mod tests {
             }
             fs::remove_dir_all(&ordner).expect("aufräumen");
             assert!(behalten > 0 && geleert > 0 && gerechnet > 0, "{behalten} behalten, {geleert} geleert, {gerechnet} gerechnet");
+        }
+
+        fn antwortinhalt(dice: &mut Dice) -> Vec<u8> {
+            let vorlage = match dice.bis(5) {
+                0 => Vec::new(),
+                1 => JsonSchreiber::ANFRAGE.text(&wert(dice, 0)).into_bytes(),
+                2 => (0..dice.bis(400)).map(|_| dice.zahl() as u8).collect(),
+                3 => (0..dice.bis(40)).flat_map(|_| BAUSTEINE[dice.bis(BAUSTEINE.len() as u64) as usize].iter().copied()).collect(),
+                _ => BEISPIELE[dice.bis(BEISPIELE.len() as u64) as usize].1.to_vec(),
+            };
+            if dice.bis(2) == 0 { verderben(dice, vorlage) } else { vorlage }
+        }
+
+        #[test]
+        fn github_antwortleser_uebersteht_zufaellige_und_kaputte_antworten() {
+            let mut dice = Dice::new(0x5EED_0501);
+            let (mut gelesen, mut abgelehnt, mut kaputt) = (0_u64, 0_u64, 0_u64);
+            for runde in 0..Dice::rounds(3_000) {
+                let code = match dice.bis(4) {
+                    0 => 200 + dice.bis(100) as u16,
+                    1 => 200,
+                    _ => dice.bis(1_000) as u16,
+                };
+                let antwort = Antwort { code, inhalt: antwortinhalt(&mut dice) };
+                let ergebnis = GitHub::<Https>::antwort("PATCH", "/repos/o/r", &antwort);
+                match (&ergebnis, antwort.erfolg(), antwort.inhalt.is_empty()) {
+                    (Ok(JsonWert::Tafel(paare)), true, true) => assert!(paare.is_empty(), "Runde {runde}"),
+                    (Ok(wert), true, false) => {
+                        gelesen += 1;
+                        let soll = JsonLeser::lesen(&antwort.inhalt).expect("lesbar");
+                        assert_eq!(JsonSchreiber::ZEILE.text(wert), JsonSchreiber::ZEILE.text(&soll), "Runde {runde}");
+                    }
+                    (Err(Netzfehler::Inhalt { kopf, .. }), true, false) => {
+                        kaputt += 1;
+                        assert_eq!(kopf, "GitHub PATCH /repos/o/r");
+                        assert!(JsonLeser::lesen(&antwort.inhalt).is_err(), "Runde {runde}");
+                    }
+                    (Err(fehler @ Netzfehler::Code { code: gemeldet, text, .. }), false, _) => {
+                        abgelehnt += 1;
+                        assert_eq!(*gemeldet, code);
+                        assert_eq!(*text, String::from_utf8_lossy(&antwort.inhalt[..antwort.inhalt.len().min(300)]));
+                        assert!(fehler.to_string().starts_with(&format!("GitHub PATCH /repos/o/r: {code} ")), "Runde {runde}");
+                    }
+                    anders => panic!("Runde {runde}: Code {code}: {anders:?}"),
+                }
+            }
+            assert!(gelesen > 0 && abgelehnt > 0 && kaputt > 0, "{gelesen} gelesen, {abgelehnt} abgelehnt, {kaputt} kaputt");
+        }
+
+        fn kistenwert(dice: &mut Dice) -> JsonWert {
+            match dice.bis(6) {
+                0 => JsonWert::Text(text(dice)),
+                1 => JsonWert::Ganz((dice.zahl() as i64).to_string()),
+                2 => JsonWert::Text(format!("{}{}", [" ", "", "+", "-"][dice.bis(4) as usize], dice.bis(1_000_000))),
+                _ => wert(dice, 2),
+            }
+        }
+
+        #[test]
+        fn crates_leser_uebersteht_zufaellige_und_kaputte_antworten() {
+            let mut dice = Dice::new(0x5EED_0502);
+            let (mut gefunden, mut leer) = (0_u64, 0_u64);
+            for runde in 0..Dice::rounds(3_000) {
+                let mut felder = Vec::new();
+                for name in ["max_version", "downloads", "updated_at", "id"] {
+                    if dice.bis(8) != 0 {
+                        felder.push((name.to_string(), kistenwert(&mut dice)));
+                    }
+                }
+                let kiste = if dice.bis(6) == 0 { wert(&mut dice, 1) } else { JsonWert::Tafel(felder) };
+                let ganz = JsonWert::Tafel(vec![("crate".into(), kiste.clone()), ("versions".into(), JsonWert::Liste(Vec::new()))]);
+                let mut roh = JsonSchreiber::ANFRAGE.text(&ganz).into_bytes();
+                if dice.bis(3) == 0 {
+                    roh = verderben(&mut dice, roh);
+                }
+                let Some(paket) = Crates::<Https>::lesen(&roh) else {
+                    leer += 1;
+                    continue;
+                };
+                gefunden += 1;
+                let gelesen = JsonLeser::lesen(&roh).expect("Paket nur aus lesbarem JSON");
+                let kiste = gelesen.feld("crate").expect("crate vorhanden");
+                assert_eq!(Crates::<Https>::text(kiste.feld("max_version").expect("Version")), Some(paket.version.clone()), "Runde {runde}");
+                assert_eq!(Crates::<Https>::ganz(kiste.feld("downloads").expect("Downloads")), Some(paket.downloads), "Runde {runde}");
+                assert_eq!(Crates::<Https>::text(kiste.feld("updated_at").expect("Zeit")), Some(paket.zeit.clone()), "Runde {runde}");
+                let zurueck = JsonSchreiber::ZEILE.text(&paket.json());
+                assert!(JsonLeser::lesen(zurueck.as_bytes()).is_ok(), "Runde {runde}: {zurueck}");
+            }
+            assert!(gefunden > 0 && leer > 0, "{gefunden} gefunden, {leer} leer");
+        }
+
+        #[test]
+        fn crates_zahltext_liest_ganzzahlen_wie_pythons_int() {
+            let mut dice = Dice::new(0x5EED_0503);
+            for runde in 0..Dice::rounds(20_000) {
+                let zahl = dice.zahl() as i64;
+                let ziffern = zahl.unsigned_abs().to_string();
+                let mut mit_strich = String::new();
+                for (stelle, ziffer) in ziffern.chars().enumerate() {
+                    if stelle > 0 && dice.bis(4) == 0 {
+                        mit_strich.push('_');
+                    }
+                    mit_strich.push(ziffer);
+                }
+                let vorzeichen = if zahl < 0 { "-" } else { ["", "+"][dice.bis(2) as usize] };
+                let rand = [" ", "\t", "\n", ""][dice.bis(4) as usize];
+                assert_eq!(Crates::<Https>::zahltext(&format!("{rand}{vorzeichen}{mit_strich}{rand}")), Some(zahl), "Runde {runde}");
+                let zufall = text(&mut dice);
+                if let Some(gelesen) = Crates::<Https>::zahltext(&zufall) {
+                    let sauber = zufall.trim();
+                    assert!(sauber.chars().all(|zeichen| zeichen.is_ascii_digit() || "+-_".contains(zeichen)), "Runde {runde}: {zufall:?} ergab {gelesen}");
+                }
+            }
+            for grenze in ["9223372036854775808", "-9223372036854775809", "1".repeat(60).as_str()] {
+                assert_eq!(Crates::<Https>::zahltext(grenze), None, "{grenze}");
+            }
+            assert_eq!(Crates::<Https>::zahltext("-9223372036854775808"), Some(i64::MIN));
+        }
+
+        #[test]
+        fn crates_adresse_laesst_sich_verlustfrei_zurueck_dekodieren() {
+            let mut dice = Dice::new(0x5EED_0504);
+            for runde in 0..Dice::rounds(5_000) {
+                let name = text(&mut dice);
+                let adresse = Crates::<Https>::adresse(&name);
+                let teil = adresse.strip_prefix("https://crates.io/api/v1/crates/").expect("Anfang");
+                assert!(teil.bytes().all(|zeichen| zeichen.is_ascii_alphanumeric() || b"%_.-~/".contains(&zeichen)), "Runde {runde}: {adresse}");
+                let mut roh = Vec::new();
+                let mut bytes = teil.bytes();
+                while let Some(zeichen) = bytes.next() {
+                    if zeichen == b'%' {
+                        let hex: Vec<u8> = bytes.by_ref().take(2).collect();
+                        roh.push(u8::from_str_radix(std::str::from_utf8(&hex).expect("hex"), 16).expect("hex"));
+                    } else {
+                        roh.push(zeichen);
+                    }
+                }
+                assert_eq!(roh, name.as_bytes(), "Runde {runde}");
+            }
         }
     }
 }
