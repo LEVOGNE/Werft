@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.17 (2026-12-09)
+
+- Neu: `werft aktualisieren` übernimmt nur den neuesten Stand, prüft ihn und kehrt bei Problemen automatisch zur bisherigen Version zurück.
+- Neu: `werft installieren` richtet den Server ein. Mit `--pruefen` läuft nur eine Vorabprüfung, die keine Datei ändert.
+- Neu: Die Einrichtung liest Adresse, Netze, gesperrte Ordner und Versionen aus `/etc/werft/einstellungen.json`. Auf einem neuen Rechner erkennt sie die Netzeinstellungen selbst.
+- Geändert: Pakete mit Verweisen werden abgelehnt, und die Aktualisierung spielt weiterhin das Python-Paket ein.
+
 ## 0.1.16 (2026-12-09)
 
 - Neu: `werft freigabe` ist jetzt in Rust umgesetzt. Die Freigabe führt Vorschläge bis zur Veröffentlichung durch: Pull Request anlegen, GitHub-Checks auswerten, zusammenführen, mit `cargo publish` veröffentlichen und das 

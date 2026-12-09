@@ -751,7 +751,6 @@ impl Number {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct Ort {
     heim: PathBuf,
     port: u16,
@@ -1000,6 +999,7 @@ impl Uhr {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 enum JsonWert {
     Nichts,
     Wahrheit(bool),
@@ -1513,6 +1513,12 @@ impl Netz {
     fn maske(&self) -> u128 {
         let alle = u128::MAX.checked_shr(u32::from(Self::V6.saturating_sub(self.breite))).unwrap_or(0);
         u128::MAX.checked_shl(u32::from(self.breite.saturating_sub(self.laenge))).unwrap_or(0) & alle
+    }
+
+    fn v4_text(&self) -> Option<String> {
+        let zahl = u32::try_from(self.zahl).ok().filter(|_| self.breite == Self::V4)?;
+        let [a, b, c, d] = zahl.to_be_bytes();
+        Some(format!("{a}.{b}.{c}.{d}/{}", self.laenge))
     }
 
     #[cfg_attr(not(test), expect(dead_code))]
@@ -2617,8 +2623,15 @@ impl Https {
 
 impl Anfrage for Https {
     fn senden(&self, gesuch: &Gesuch) -> Result<Antwort, Netzfehler> {
+        Self::schicken(gesuch, true)
+    }
+}
+
+impl Https {
+    fn schicken(gesuch: &Gesuch, pruefen: bool) -> Result<Antwort, Netzfehler> {
         let fehler = |grund: String| Netzfehler::Verbindung { wo: gesuch.wo(), grund };
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(gesuch.zeit)).http_status_as_error(false).build().into();
+        let tls = ureq::tls::TlsConfig::builder().disable_verification(!pruefen).build();
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(gesuch.zeit)).http_status_as_error(false).tls_config(tls).build().into();
         let mut bau = ureq::http::Request::builder().method(gesuch.methode.as_str()).uri(gesuch.adresse.as_str());
         for (name, wert) in &gesuch.kopf {
             bau = bau.header(name.as_str(), wert.as_str());
@@ -2850,7 +2863,156 @@ impl Aenderung {
     }
 }
 
-parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Benutzerdatenbank, Chown, Fassung, Aenderung);
+#[derive(Debug, PartialEq)]
+enum Eintrag {
+    Datei(PathBuf, Vec<u8>),
+    Ordner(PathBuf),
+}
+
+struct Archiv;
+
+impl Archiv {
+    const BLOCK: usize = 512;
+    const NAME: std::ops::Range<usize> = 0..100;
+    const GROESSE: std::ops::Range<usize> = 124..136;
+    const SUMME: std::ops::Range<usize> = 148..156;
+    const ART: usize = 156;
+    const MARKE: std::ops::Range<usize> = 257..262;
+    const VORSILBE: std::ops::Range<usize> = 345..500;
+
+    fn eintraege(roh: &[u8]) -> Result<Vec<Eintrag>, String> {
+        let mut eintraege = Vec::new();
+        let mut stelle = 0_usize;
+        let mut langname: Option<String> = None;
+        while stelle < roh.len() {
+            let ende = stelle.checked_add(Self::BLOCK).filter(|ende| *ende <= roh.len()).ok_or("Das Archiv endet mitten in einem Kopf")?;
+            let kopf = &roh[stelle..ende];
+            if kopf.iter().all(|byte| *byte == 0) {
+                break;
+            }
+            Self::pruefsumme(kopf)?;
+            let groesse = Self::oktal(&kopf[Self::GROESSE]).ok_or("Die Größe im Kopf ist unlesbar")?;
+            let schluss = ende.checked_add(groesse).filter(|schluss| *schluss <= roh.len()).ok_or("Ein Inhalt reicht über das Ende des Archivs")?;
+            let inhalt = &roh[ende..schluss];
+            stelle = schluss.saturating_add((Self::BLOCK - groesse % Self::BLOCK) % Self::BLOCK);
+            let art = kopf[Self::ART];
+            match art {
+                b'g' => continue,
+                b'x' => {
+                    langname = Self::pax(inhalt)?.or(langname);
+                    continue;
+                }
+                _ => {}
+            }
+            let name = match langname.take() {
+                Some(name) => name,
+                None => Self::name(kopf)?,
+            };
+            let pfad = Self::pfad(&name)?;
+            match art {
+                0 | b'0' | b'7' => eintraege.push(Eintrag::Datei(pfad, inhalt.to_vec())),
+                b'5' => eintraege.push(Eintrag::Ordner(pfad)),
+                anders => return Err(format!("{name}: Einträge der Art {} werden nicht ausgepackt", char::from(anders).escape_default())),
+            }
+        }
+        Ok(eintraege)
+    }
+
+    fn text(feld: &[u8]) -> Result<&str, String> {
+        let ende = feld.iter().position(|byte| *byte == 0).unwrap_or(feld.len());
+        std::str::from_utf8(&feld[..ende]).map_err(|_| "Ein Name im Archiv ist kein UTF-8".to_string())
+    }
+
+    fn name(kopf: &[u8]) -> Result<String, String> {
+        let name = Self::text(&kopf[Self::NAME])?;
+        let vorsilbe = if &kopf[Self::MARKE] == b"ustar" { Self::text(&kopf[Self::VORSILBE])? } else { "" };
+        Ok(if vorsilbe.is_empty() { name.to_string() } else { format!("{vorsilbe}/{name}") })
+    }
+
+    fn oktal(feld: &[u8]) -> Option<usize> {
+        let text = std::str::from_utf8(feld).ok()?.trim_matches(|zeichen: char| zeichen == '\0' || zeichen == ' ');
+        if text.is_empty() {
+            return Some(0);
+        }
+        if !text.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
+            return None;
+        }
+        usize::from_str_radix(text, 8).ok()
+    }
+
+    fn pruefsumme(kopf: &[u8]) -> Result<(), String> {
+        let erwartet = Self::oktal(&kopf[Self::SUMME]).ok_or("Die Prüfsumme im Kopf ist unlesbar")?;
+        let summe: usize = kopf.iter().enumerate().map(|(stelle, byte)| if Self::SUMME.contains(&stelle) { usize::from(b' ') } else { usize::from(*byte) }).sum();
+        if summe == erwartet { Ok(()) } else { Err("Die Prüfsumme eines Kopfs stimmt nicht".into()) }
+    }
+
+    fn pax(inhalt: &[u8]) -> Result<Option<String>, String> {
+        let kaputt = || "Ein erweiterter Kopf ist kaputt".to_string();
+        let mut pfad = None;
+        let mut rest = inhalt;
+        while !rest.is_empty() {
+            let leer = rest.iter().position(|byte| *byte == b' ').ok_or_else(kaputt)?;
+            let laenge: usize = std::str::from_utf8(&rest[..leer]).ok().and_then(|zahl| zahl.parse().ok()).filter(|laenge| *laenge > leer + 1 && *laenge <= rest.len()).ok_or_else(kaputt)?;
+            let satz = rest[leer + 1..laenge].strip_suffix(b"\n").ok_or_else(kaputt)?;
+            if let Some(wert) = satz.strip_prefix(b"path=") {
+                pfad = Some(String::from_utf8(wert.to_vec()).map_err(|_| kaputt())?);
+            }
+            rest = &rest[laenge..];
+        }
+        Ok(pfad)
+    }
+
+    fn pfad(name: &str) -> Result<PathBuf, String> {
+        let mut pfad = PathBuf::new();
+        for teil in name.trim_start_matches('/').split('/') {
+            match teil {
+                "" | "." => {}
+                ".." => return Err(format!("{name} zeigt aus dem Ziel heraus")),
+                teil => pfad.push(teil),
+            }
+        }
+        if pfad.as_os_str().is_empty() { Err(format!("{name} ist kein Pfad im Ziel")) } else { Ok(pfad) }
+    }
+
+    fn auspacken(roh: &[u8], ziel: &Path) -> Result<usize, String> {
+        let eintraege = Self::eintraege(roh)?;
+        let fehler = |pfad: &Path, grund: io::Error| format!("{} ließ sich nicht auspacken: {grund}", pfad.display());
+        for eintrag in &eintraege {
+            match eintrag {
+                Eintrag::Ordner(pfad) => fs::create_dir_all(ziel.join(pfad)).map_err(|grund| fehler(pfad, grund))?,
+                Eintrag::Datei(pfad, inhalt) => {
+                    let datei = ziel.join(pfad);
+                    if let Some(eltern) = datei.parent() {
+                        fs::create_dir_all(eltern).map_err(|grund| fehler(pfad, grund))?;
+                    }
+                    if fs::symlink_metadata(&datei).is_ok_and(|art| !art.is_file()) {
+                        return Err(format!("{} gibt es schon und ist keine Datei", pfad.display()));
+                    }
+                    fs::write(&datei, inhalt).map_err(|grund| fehler(pfad, grund))?;
+                }
+            }
+        }
+        Ok(eintraege.len())
+    }
+}
+
+#[derive(Clone)]
+struct Lokal;
+
+impl Anfrage for Lokal {
+    fn senden(&self, gesuch: &Gesuch) -> Result<Antwort, Netzfehler> {
+        if !gesuch.adresse.starts_with(Lokal::ADRESSE) {
+            return Err(Netzfehler::Verbindung { wo: gesuch.wo(), grund: "Ohne Zertifikatsprüfung nur zu diesem Rechner".into() });
+        }
+        Https::schicken(gesuch, false)
+    }
+}
+
+impl Lokal {
+    const ADRESSE: &'static str = "https://127.0.0.1:";
+}
+
+parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Benutzerdatenbank, Chown, Fassung, Aenderung, Eintrag, Archiv, Lokal);
 
 #[cfg(test)]
 struct Dice {
@@ -7099,6 +7261,876 @@ impl<P: Prozess + Clone, A: Anfrage + Clone> Freigabe<P, A> {
     }
 }
 
+struct Aktualisierungsbrief {
+    root: bool,
+    paket: String,
+    bekannt: bool,
+    selbst: bool,
+}
+
+impl Part for Aktualisierungsbrief {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Aktualisierungsbrief";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Das Einspielen läuft als root", holds: |brief| brief.root },
+        Rule { text: "Der Brief nennt ein Paket der Werft", holds: |brief| Aktualisierungsbrief::paket_passt(&brief.paket) && brief.bekannt && brief.selbst },
+    ];
+}
+
+impl Domain for Aktualisierungsbrief {}
+
+impl Aktualisierungsbrief {
+    const ENDUNG: &'static str = ".tar";
+    const SHA: usize = 12;
+
+    fn paket_passt(name: &str) -> bool {
+        let Some(kern) = name.strip_suffix(Self::ENDUNG).filter(|kern| kern.is_ascii() && kern.len() > Self::SHA + 1) else { return false };
+        let (vorn, sha) = kern.split_at(kern.len() - Self::SHA);
+        let Some(vorn) = vorn.strip_suffix('-') else { return false };
+        sha.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) && !vorn.is_empty() && vorn.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-')
+    }
+}
+
+struct Aktualisierung<P: Prozess = Prozesse, A: Anfrage = Lokal, B: Besitzer = Chown> {
+    wurzel: PathBuf,
+    port: u16,
+    tagebuch: Option<Tagebuch>,
+    prozess: P,
+    anfrage: A,
+    besitzer: B,
+    uhr: fn() -> f64,
+    root: fn() -> bool,
+    warten: Duration,
+    takt: Duration,
+}
+
+impl<P: Prozess, A: Anfrage, B: Besitzer> Part for Aktualisierung<P, A, B> {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Aktualisierung";
+}
+
+impl<P: Prozess, A: Anfrage, B: Besitzer> Domain for Aktualisierung<P, A, B> {}
+
+impl Aktualisierung {
+    fn neu() -> Self {
+        let ort = Ort::umgebung().ok();
+        let port = ort.as_ref().map_or(Ort::STANDARDPORT, Ort::port);
+        Self::mit(PathBuf::from("/"), port, ort.map(|ort| Tagebuch::fuer(&ort)), Prozesse, Lokal, Chown)
+    }
+}
+
+impl<P: Prozess, A: Anfrage, B: Besitzer> Aktualisierung<P, A, B> {
+    const PAKET: &'static str = "/opt/strecke.paket";
+    const PROBE: u16 = 8443;
+    const EINHEIT: &'static str = "werft-probe.service";
+    const SEITE: &'static str = "pruef-seite.service";
+    const WARTEN: Duration = Duration::from_secs(45);
+    const TAKT: Duration = Duration::from_secs(1);
+    const VERSUCH: Duration = Duration::from_secs(5);
+    const UEBERSETZEN: Duration = Duration::from_secs(120);
+    const NEUSTART: Duration = Duration::from_secs(90);
+    const ALTER: f64 = 86_400.0;
+    const WEG: &'static [&'static str] = &["systemd", "tower-pruef"];
+    const SEITEN: &'static [&'static str] = &["/api/status", "/", "/app.js", "/styles.css"];
+    const UMGEBUNG: &'static [&'static str] = &["HOME=/srv/seite", "PATH=/usr/local/bin:/usr/bin:/bin"];
+    const PYTHON: &'static str = "python3";
+    const ORDNERRECHT: u32 = 0o755;
+    const DATEIRECHT: u32 = 0o644;
+    const AUSZUG: usize = 600;
+    const MELDUNG: usize = 600;
+
+    fn mit(wurzel: PathBuf, port: u16, tagebuch: Option<Tagebuch>, prozess: P, anfrage: A, besitzer: B) -> Self {
+        Self { wurzel, port, tagebuch, prozess, anfrage, besitzer, uhr: Uhr::jetzt, root: Startpaket::als_root, warten: Self::WARTEN, takt: Self::TAKT }
+    }
+
+    fn ort(&self, fest: &str) -> PathBuf {
+        self.wurzel.join(fest.trim_start_matches('/'))
+    }
+
+    fn dauer(beginn: Instant) -> String {
+        format!("{:.1} s", beginn.elapsed().as_secs_f64())
+    }
+
+    fn alle(&self) -> i32 {
+        let beginn = Instant::now();
+        let kasten = self.ort(Ort::AKTUALISIERUNG);
+        let briefe = match Briefkasten::neu(&kasten).briefe() {
+            Ok(briefe) => briefe,
+            Err(fehler) => {
+                Self::log("alle", &[("wo", &kasten.to_string_lossy()), ("dauer", &Self::dauer(beginn)), ("ergebnis", &format!("Briefkasten nicht lesbar: {fehler}"))]);
+                return 1;
+            }
+        };
+        self.alte_pakete();
+        let Some((letzter, frueher)) = briefe.split_last() else {
+            Self::log("alle", &[("wo", &kasten.to_string_lossy()), ("dauer", &Self::dauer(beginn)), ("ergebnis", "keine Briefe")]);
+            return 0;
+        };
+        for brief in frueher {
+            self.wegraeumen(brief);
+        }
+        let daten = letzter.inhalt.as_ref().ok().map(|paare| JsonWert::Tafel(paare.clone())).unwrap_or(JsonWert::Nichts);
+        let liste = Projektliste::oeffnen(&self.ort(Ort::PROJEKTLISTE));
+        let projekt = self.projekt(&liste, &Projektliste::wort(daten.feld("projekt")));
+        let fehlt = Aktualisierungsbrief { root: (self.root)(), paket: Self::paketname(&daten), bekannt: projekt.bekannt, selbst: projekt.selbst() }.broken();
+        let bericht = if fehlt.is_empty() { self.einspielen(&projekt, &daten) } else { format!("Brief {} abgelehnt: {}", letzter.name(), fehlt.join(", ")) };
+        self.wegraeumen(letzter);
+        Self::log("alle", &[("wo", &kasten.to_string_lossy()), ("dauer", &Self::dauer(beginn)), ("ergebnis", &bericht)]);
+        0
+    }
+
+    fn projekt(&self, liste: &Projektliste, kennung: &str) -> Projekt {
+        let programm = env::current_exe().unwrap_or_else(|_| Path::new(Ort::PROGRAMM).join("werft"));
+        Projekt::aus(liste, kennung, &self.ort(Ort::PROJEKTE), &self.ort(Ort::REGELN), programm)
+    }
+
+    fn paketname(daten: &JsonWert) -> String {
+        daten.feld("paket").map(|wert| Projektliste::wort(Some(wert))).unwrap_or_default()
+    }
+
+    fn alte_pakete(&self) {
+        let Ok(eintraege) = fs::read_dir(self.ort(Ort::PAKETE)) else { return };
+        let grenze = (self.uhr)() - Self::ALTER;
+        for pfad in eintraege.flatten().map(|eintrag| eintrag.path()).filter(|pfad| pfad.extension() == Some(OsStr::new("tar"))) {
+            let zeit = fs::metadata(&pfad).and_then(|art| art.modified()).ok().and_then(|zeit| zeit.duration_since(UNIX_EPOCH).ok()).map(|zeit| zeit.as_secs_f64());
+            if zeit.is_some_and(|zeit| zeit < grenze) {
+                let _ = fs::remove_file(&pfad);
+                Self::log("paket", &[("wo", &pfad.to_string_lossy()), ("ergebnis", "älter als ein Tag, entfernt")]);
+            }
+        }
+    }
+
+    fn wegraeumen(&self, brief: &Brief) {
+        let daten = brief.inhalt.as_ref().ok().map(|paare| JsonWert::Tafel(paare.clone())).unwrap_or(JsonWert::Nichts);
+        let paket = Self::paketname(&daten);
+        if Aktualisierungsbrief::paket_passt(&paket) {
+            let _ = fs::remove_file(self.ort(Ort::PAKETE).join(&paket));
+        }
+        if let Err(fehler) = fs::remove_file(&brief.pfad)
+            && fehler.kind() != io::ErrorKind::NotFound
+        {
+            Self::log("brief", &[("wo", &brief.pfad.to_string_lossy()), ("ergebnis", &format!("bleibt liegen: {fehler}"))]);
+        }
+    }
+
+    fn einspielen(&self, projekt: &Projekt, brief: &JsonWert) -> String {
+        let eintrag = Stand::oeffnen(&self.ort(Ort::STAND)).projekt(&projekt.kennung);
+        let ergebnis = self.auspacken(&self.ort(Ort::PAKETE).join(Self::paketname(brief))).and_then(|()| self.probe()).and_then(|()| self.umschalten());
+        let grund = ergebnis.err().unwrap_or_default();
+        self.ende(projekt, &eintrag, brief, grund.is_empty(), &grund)
+    }
+
+    fn rechte(pfad: &Path) -> io::Result<()> {
+        let art = fs::symlink_metadata(pfad)?;
+        if art.is_dir() {
+            fs::set_permissions(pfad, fs::Permissions::from_mode(Self::ORDNERRECHT))?;
+            for eintrag in fs::read_dir(pfad)? {
+                Self::rechte(&eintrag?.path())?;
+            }
+            return Ok(());
+        }
+        fs::set_permissions(pfad, fs::Permissions::from_mode(Self::DATEIRECHT))
+    }
+
+    fn auspacken(&self, datei: &Path) -> Result<(), String> {
+        let (zwischen, neu) = (self.ort(Self::PAKET), self.ort(Ort::PROGRAMM_NEU));
+        let fehler = |grund: io::Error| grund.to_string();
+        for ordner in [&zwischen, &neu] {
+            let _ = fs::remove_dir_all(ordner);
+        }
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), Self::ORDNERRECHT).create(&zwischen).map_err(fehler)?;
+        let roh = fs::read(datei).map_err(|grund| format!("{} nicht lesbar: {grund}", datei.display()))?;
+        let zahl = Archiv::auspacken(&roh, &zwischen)?;
+        let quelle = zwischen.join("strecke");
+        if !quelle.join("strecke.py").is_file() {
+            let _ = fs::remove_dir_all(&zwischen);
+            return Err("Im Paket fehlt strecke/strecke.py".into());
+        }
+        for name in Self::WEG {
+            let ziel = quelle.join(name);
+            match fs::symlink_metadata(&ziel) {
+                Ok(art) if art.is_dir() => fs::remove_dir_all(&ziel).map_err(fehler)?,
+                Ok(_) => fs::remove_file(&ziel).map_err(fehler)?,
+                Err(_) => {}
+            }
+        }
+        fs::rename(&quelle, &neu).map_err(fehler)?;
+        let _ = fs::remove_dir_all(&zwischen);
+        Self::rechte(&neu).map_err(fehler)?;
+        Self::log("auspacken", &[("wo", &neu.to_string_lossy()), ("ergebnis", &format!("{zahl} Einträge"))]);
+        let mut umgebung: Vec<(OsString, OsString)> = env::vars_os().collect();
+        umgebung.push(("PYTHONPYCACHEPREFIX".into(), "/tmp/werft-pycache".into()));
+        let befehl = Befehl::neu([OsString::from(Self::PYTHON), "-m".into(), "compileall".into(), "-q".into(), neu.clone().into()]).mit_umgebung(umgebung).mit_zeit(Self::UEBERSETZEN);
+        let ausgabe = befehl.roh(&self.prozess).map_err(|fehlschlag| fehlschlag.to_string())?;
+        if ausgabe.code != 0 {
+            let zahl = ausgabe.aus.chars().count();
+            let auszug: String = ausgabe.aus.chars().skip(zahl.saturating_sub(Self::AUSZUG)).collect();
+            return Err(format!("Die neue Fassung lässt sich nicht übersetzen: {auszug}"));
+        }
+        Ok(())
+    }
+
+    fn dienst(&self, argumente: &[&str], zeit: Duration) -> Option<Ausgabe> {
+        let mut alle = vec!["systemctl"];
+        alle.extend_from_slice(argumente);
+        Befehl::neu(alle).mit_zeit(zeit).roh(&self.prozess).ok()
+    }
+
+    fn probe(&self) -> Result<(), String> {
+        let neu = self.ort(Ort::PROGRAMM_NEU);
+        let _ = self.dienst(&["stop", Self::EINHEIT], Self::NEUSTART);
+        let mut argumente: Vec<OsString> = ["systemd-run", "--quiet", "--collect"].into_iter().map(OsString::from).collect();
+        argumente.push(format!("--unit={}", Self::EINHEIT).into());
+        argumente.extend(["--uid=seite", "--gid=seite"].into_iter().map(OsString::from));
+        let mut ordner = OsString::from("--working-directory=");
+        ordner.push(&neu);
+        argumente.push(ordner);
+        argumente.extend(Self::UMGEBUNG.iter().map(|wert| OsString::from(format!("--setenv={wert}"))));
+        argumente.push(format!("--setenv=WERFT_PORT={}", Self::PROBE).into());
+        argumente.extend([OsString::from(Self::PYTHON), "-B".into(), neu.join("strecke.py").into(), "seite".into()]);
+        Befehl::neu(argumente).mit_zeit(Self::NEUSTART).ausfuehren(&self.prozess).map_err(|fehlschlag| fehlschlag.to_string())?;
+        let bereit = self.antwortet(Self::PROBE, true);
+        let _ = self.dienst(&["stop", Self::EINHEIT], Self::NEUSTART);
+        if bereit { Ok(()) } else { Err("Die neue Werft antwortet im Probelauf nicht. Die alte läuft unverändert weiter".into()) }
+    }
+
+    fn seite(&self, port: u16, pfad: &str) -> bool {
+        let gesuch = Gesuch::neu("GET", format!("{}{port}{pfad}", Lokal::ADRESSE), Self::VERSUCH);
+        let Ok(antwort) = gesuch.schicken(&self.anfrage) else { return false };
+        antwort.erfolg() && (pfad != "/api/status" || JsonLeser::lesen(&antwort.inhalt).is_ok_and(|daten| daten.feld("projekte").is_some()))
+    }
+
+    fn antwortet(&self, port: u16, probe: bool) -> bool {
+        let ende = Instant::now() + self.warten;
+        while Instant::now() < ende {
+            if probe && self.dienst(&["is-active", "--quiet", Self::EINHEIT], Self::VERSUCH).is_none_or(|ausgabe| ausgabe.code != 0) {
+                return false;
+            }
+            if Self::SEITEN.iter().all(|pfad| self.seite(port, pfad)) {
+                return true;
+            }
+            std::thread::sleep(self.takt.min(ende.saturating_duration_since(Instant::now())));
+        }
+        false
+    }
+
+    fn umschalten(&self) -> Result<(), String> {
+        let (ziel, neu, alt) = (self.ort(Ort::PROGRAMM), self.ort(Ort::PROGRAMM_NEU), self.ort(Ort::PROGRAMM_ALT));
+        let fehler = |grund: io::Error| grund.to_string();
+        let _ = fs::remove_dir_all(&alt);
+        fs::rename(&ziel, &alt).map_err(fehler)?;
+        fs::rename(&neu, &ziel).map_err(fehler)?;
+        let _ = self.dienst(&["restart", Self::SEITE], Self::NEUSTART);
+        if self.antwortet(self.port, false) {
+            Self::log("umschalten", &[("wo", &ziel.to_string_lossy()), ("ergebnis", "neue Fassung läuft")]);
+            return Ok(());
+        }
+        fs::rename(&ziel, &neu).map_err(fehler)?;
+        fs::rename(&alt, &ziel).map_err(fehler)?;
+        let _ = self.dienst(&["restart", Self::SEITE], Self::NEUSTART);
+        Self::log("umschalten", &[("wo", &ziel.to_string_lossy()), ("ergebnis", "Rückfall auf die alte Fassung")]);
+        Err("Die neue Werft lief nach dem Umschalten nicht. Die alte Fassung läuft wieder".into())
+    }
+
+    fn ende(&self, projekt: &Projekt, eintrag: &JsonWert, brief: &JsonWert, ok: bool, grund: &str) -> String {
+        let version = [brief.feld("version"), eintrag.feld("version")].into_iter().flatten().find(|wert| KiKasse::wahr(wert)).map(|wert| Projektliste::wort(Some(wert))).unwrap_or_default();
+        if matches!(eintrag, JsonWert::Tafel(paare) if !paare.is_empty()) {
+            let mut neu = eintrag.clone();
+            neu.setzen("status", JsonWert::Text(if ok { "veröffentlicht" } else { "verworfen" }.into()));
+            neu.setzen("meldung", JsonWert::Text(grund.chars().take(Self::MELDUNG).collect()));
+            let datei = self.ort(Ort::STAND);
+            let besitzer = || Benutzerdatenbank::unter(&self.wurzel).besitzer("freigabe");
+            let geschrieben =
+                Stand::oeffnen(&datei).setzen(&projekt.kennung, neu, (self.uhr)()).and_then(|()| besitzer()).and_then(|(kennung, gruppe)| self.besitzer.uebergeben(&datei, kennung, gruppe));
+            if let Err(fehler) = geschrieben {
+                Self::log("stand", &[("wo", &datei.to_string_lossy()), ("ergebnis", &format!("nicht geschrieben: {fehler}"))]);
+            }
+        }
+        let text = if ok { format!("{} {version} läuft jetzt auf dem Tower", projekt.titel()) } else { format!("{} {version} nicht eingespielt: {grund}", projekt.titel()) };
+        if let Some(tagebuch) = &self.tagebuch
+            && let Err(fehler) = tagebuch.schreiben("freigabe", &text, &projekt.kennung)
+        {
+            Self::log("tagebuch", &[("wo", &projekt.kennung), ("ergebnis", &format!("nicht geschrieben: {fehler}"))]);
+        }
+        Self::log("meldung", &[("wo", &projekt.kennung), ("ergebnis", &text), ("melder", "in Rust noch nicht angeschlossen, nur im Protokoll")]);
+        let mut zurueck = eintrag.clone();
+        if !matches!(zurueck, JsonWert::Tafel(_)) {
+            zurueck = JsonWert::Tafel(Vec::new());
+        }
+        zurueck.setzen("version", JsonWert::Text(version));
+        let freigabe = Freigabe::mit(self.wurzel.clone(), &Einstellungen::standard(), None, Prozesse, Https);
+        if let Err(fehler) = freigabe.zurueckmelden(projekt, &zurueck, ok, grund) {
+            Self::log("zurueckmelden", &[("wo", &projekt.kennung), ("ergebnis", &fehler)]);
+        }
+        text
+    }
+}
+
+struct Einrichtungslage {
+    root: bool,
+    ubuntu: bool,
+    python: bool,
+}
+
+impl Part for Einrichtungslage {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Einrichtungslage";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Die Einrichtung läuft als root", holds: |lage| lage.root },
+        Rule { text: "Der Rechner läuft mit Ubuntu", holds: |lage| lage.ubuntu },
+        Rule { text: "Python ist mindestens 3.12", holds: |lage| lage.python },
+    ];
+}
+
+impl Domain for Einrichtungslage {}
+
+type Schritt<E> = (&'static str, fn(&E) -> bool, fn(&E) -> Result<(), String>);
+
+struct Einrichtung<P: Prozess = Prozesse, B: Besitzer = Chown> {
+    wurzel: PathBuf,
+    code: PathBuf,
+    programm: PathBuf,
+    prozess: P,
+    besitzer: B,
+    root: fn() -> bool,
+}
+
+impl<P: Prozess, B: Besitzer> Part for Einrichtung<P, B> {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Einrichtung";
+}
+
+impl<P: Prozess, B: Besitzer> Domain for Einrichtung<P, B> {}
+
+impl Einrichtung {
+    fn neu() -> Self {
+        let arbeit = env::current_dir().map(|ordner| ordner.join("strecke")).ok().filter(|ordner| ordner.join("strecke.py").is_file());
+        let code = arbeit.unwrap_or_else(|| Ort::umgebung().map_or_else(|_| PathBuf::from(Ort::PROGRAMM), |ort| ort.code().to_path_buf()));
+        let programm = env::current_exe().unwrap_or_else(|_| Path::new(Ort::PROGRAMM).join("werft"));
+        Self::mit(PathBuf::from("/"), code, programm, Prozesse, Chown)
+    }
+}
+
+impl<P: Prozess + Clone, B: Besitzer> Einrichtung<P, B> {
+    const PAKETE: &'static [&'static str] = &["git", "curl", "jq", "perl", "lsof", "openssl", "ufw", "build-essential", "pkg-config", "python3", "ca-certificates", "iproute2", "unzip"];
+    const BENUTZER: &'static [(&'static str, &'static [&'static str])] = &[("pruef", &[]), ("seite", &[]), ("freigabe", &["pruef"]), ("vorschau", &[])];
+    const ORDNER: &'static [(&'static str, &'static str, &'static str, u32)] = &[
+        (Ort::PRUEF, "pruef", "pruef", 0o750),
+        (Ort::PROJEKTE, "pruef", "pruef", 0o775),
+        (Ort::STRECKE, "pruef", "pruef", 0o755),
+        (Ort::BERICHTE, "pruef", "pruef", 0o775),
+        (Ort::KI, "pruef", "pruef", 0o775),
+        ("/srv/pruef/.claude", "pruef", "pruef", 0o775),
+        (Ort::SEITENHEIM, "seite", "seite", 0o755),
+        (Ort::TLS, "seite", "seite", 0o700),
+        (Ort::FREIGABEHEIM, "freigabe", "freigabe", 0o700),
+        (Ort::ARBEIT, "freigabe", "freigabe", 0o700),
+        ("/srv/freigabe/.config", "freigabe", "freigabe", 0o700),
+        (Ort::TRESOR, "freigabe", "freigabe", 0o700),
+        (Ort::AUFTRAG, "freigabe", "freigabe", 0o755),
+        (Ort::AKTUALISIERUNG, "freigabe", "freigabe", 0o755),
+        (Ort::PAKETE, "freigabe", "freigabe", 0o755),
+        (Ort::ENTSCHEIDUNGEN, "freigabe", "seite", 0o2770),
+        (Ort::SCHLUESSELBRIEFE, "root", "seite", 0o730),
+        (Ort::VORSCHLAEGE, "freigabe", "pruef", 0o2770),
+        (Ort::WUENSCHE, "seite", "pruef", 0o2770),
+        (Ort::VORSCHAUBRIEFE, "freigabe", "seite", 0o2770),
+        (Ort::VORSCHAU, "vorschau", "vorschau", 0o755),
+        ("/srv/vorschau/projekte", "vorschau", "vorschau", 0o755),
+        ("/srv/vorschau/daten", "vorschau", "vorschau", 0o755),
+        ("/srv/vorschau/werft", "root", "root", 0o755),
+        ("/usr/local/lib/strecke", "root", "root", 0o755),
+        ("/etc/werft", "root", "root", 0o755),
+    ];
+    const ZWISCHEN: &'static str = "/opt/strecke.einrichtung";
+    const WEG: &'static [&'static str] = &["systemd", "tower-pruef", "__pycache__", ".DS_Store"];
+    const NODE: &'static str = "v24.20.0";
+    const PNPM: &'static str = "11.24.0";
+    const RUST: &'static [(&'static str, &'static str)] = &[("pruef", "default"), ("freigabe", "minimal"), ("vorschau", "minimal")];
+    const UV: &'static [&'static str] = &["pruef", "vorschau"];
+    const STARTEN: &'static [&'static str] = &[
+        "pruef-seite.service",
+        "pruef-lauf.timer",
+        "pruef-nacharbeit.path",
+        "pruef-wunsch.path",
+        "freigabe.path",
+        "freigabe.timer",
+        "tresor.path",
+        "console.path",
+        "console.timer",
+        "werft-update.path",
+        "werft-vorschau-bau.path",
+    ];
+    const PORTE: &'static [&'static str] = &["22", "443", "9001:9020"];
+    const GESCHUETZT: &'static [&'static str] = &["pruef-lauf.service", "pruef-nacharbeit.service", "pruef-seite.service", "freigabe.service", "tresor.service", "console.service"];
+    const EINHEITEN: &'static str = "/etc/systemd/system";
+    const OS: &'static str = "/etc/os-release";
+    const CLAUDE_HEIM: &'static str = "/root/werft-claude";
+    const STARTPAKET_QUELLE: &'static str = "/root/werft-startpaket";
+    const AKTIV: &'static str = "Status: active";
+    const ZEIT: Duration = Duration::from_secs(1800);
+    const ALS_ZEIT: Duration = Duration::from_secs(3600);
+    const KURZ: Duration = Duration::from_secs(10);
+    const MELDUNG: usize = 800;
+    const DATEIRECHT: u32 = 0o644;
+    const ORDNERRECHT: u32 = 0o755;
+    const PROGRAMMRECHT: u32 = 0o755;
+    const PRIVAT: u32 = 0o700;
+    const SCHRITTE: &'static [Schritt<Self>] = &[
+        ("Systempakete", Self::pakete_fehlen, Self::pakete),
+        ("Benutzer pruef, seite, freigabe, vorschau", Self::benutzer_fehlen, Self::benutzer),
+        ("Ordner und Rechte unter /srv", Self::ordner_falsch, Self::ordner),
+        ("Einstellungen dieses Rechners", Self::einstellungen_fehlen, Self::einstellungen_anlegen),
+        ("Programm der Werft nach /opt/strecke", Self::code_anders, Self::code_einspielen),
+        ("Rust für pruef, freigabe, vorschau", Self::rust_fehlt, Self::rust),
+        ("uv für pruef und vorschau", Self::uv_fehlt, Self::uv),
+        ("Node, pnpm, pyright und Playwright für pruef", Self::node_fehlt, Self::node),
+        ("Claude Code als KI-Werkzeug", Self::claude_fehlt, Self::claude),
+        ("Startpaket mit Gesetzen und Riegeln", Self::startpaket_fehlt, Self::startpaket),
+        ("Dienste der Werft", Self::einheiten_anders, Self::einheiten),
+        ("Firewall für Seite, Vorschau und SSH aus dem Heimnetz", Self::firewall_fehlt, Self::firewall),
+    ];
+
+    fn mit(wurzel: PathBuf, code: PathBuf, programm: PathBuf, prozess: P, besitzer: B) -> Self {
+        Self { wurzel, code, programm, prozess, besitzer, root: Startpaket::als_root }
+    }
+
+    fn ort(&self, fest: &str) -> PathBuf {
+        self.wurzel.join(fest.trim_start_matches('/'))
+    }
+
+    fn einstellungen(&self) -> Einstellungen {
+        Einstellungen::lesen(&self.ort(Ort::EINSTELLUNGEN))
+    }
+
+    fn texte(wert: Option<&JsonWert>) -> Vec<String> {
+        match wert {
+            Some(JsonWert::Liste(werte)) => werte.iter().map(|wert| Projektliste::wort(Some(wert))).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn werkzeug(&self, name: &str, standard: &str) -> String {
+        match self.einstellungen().wert(name) {
+            Some(JsonWert::Text(wert)) if !wert.trim().is_empty() => wert.trim().to_string(),
+            _ => standard.to_string(),
+        }
+    }
+
+    fn befehl(&self, argumente: &[&str], umgebung: &[(&str, &str)], zeit: Duration) -> Result<Ausgabe, String> {
+        let mut befehl = Befehl::neu(argumente.iter().copied()).mit_zeit(zeit);
+        if !umgebung.is_empty() {
+            let mut alle: Vec<(OsString, OsString)> = env::vars_os().filter(|(name, _)| !umgebung.iter().any(|(eigen, _)| name == eigen)).collect();
+            alle.extend(umgebung.iter().map(|(name, wert)| (OsString::from(name), OsString::from(wert))));
+            befehl = befehl.mit_umgebung(alle);
+        }
+        befehl.roh(&self.prozess).map_err(|fehlschlag| fehlschlag.to_string())
+    }
+
+    fn pflicht(&self, argumente: &[&str], umgebung: &[(&str, &str)], zeit: Duration) -> Result<String, String> {
+        let ausgabe = self.befehl(argumente, umgebung, zeit)?;
+        if ausgabe.code == 0 {
+            return Ok(ausgabe.aus);
+        }
+        let meldung = if ausgabe.fehler.trim().is_empty() { ausgabe.aus.trim() } else { ausgabe.fehler.trim() };
+        let zahl = meldung.chars().count();
+        let ende: String = meldung.chars().skip(zahl.saturating_sub(Self::MELDUNG)).collect();
+        Err(format!("{} scheiterte: {ende}", argumente.iter().take(4).copied().collect::<Vec<_>>().join(" ")))
+    }
+
+    fn gelingt(&self, argumente: &[&str]) -> bool {
+        self.befehl(argumente, &[], Self::ZEIT).is_ok_and(|ausgabe| ausgabe.code == 0)
+    }
+
+    fn knoten(&self, heim: &str) -> String {
+        format!("{heim}/.nvm/versions/node/{}/bin", self.werkzeug("node", Self::NODE))
+    }
+
+    fn als(&self, benutzer: &str, skript: &str) -> Result<String, String> {
+        let heim = format!("/srv/{benutzer}");
+        let pfad = format!("PATH={heim}/.cargo/bin:{heim}/.local/bin:{}:/usr/bin:/bin", self.knoten(&heim));
+        let heimat = format!("HOME={heim}");
+        self.pflicht(&["runuser", "-u", benutzer, "--", "env", "-i", &heimat, "TMPDIR=/tmp", "LANG=C.UTF-8", &pfad, "sh", "-c", skript], &[], Self::ALS_ZEIT)
+    }
+
+    fn lage(&self) -> Einrichtungslage {
+        let ubuntu = fs::read_to_string(self.ort(Self::OS)).is_ok_and(|text| text.to_lowercase().contains("ubuntu"));
+        let python = self.gelingt(&["python3", "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)"]);
+        Einrichtungslage { root: (self.root)(), ubuntu, python }
+    }
+
+    fn ausfuehren(&self, nur_pruefen: bool, aus: &mut dyn io::Write) -> Result<i32, String> {
+        let schreiben = |aus: &mut dyn io::Write, text: &str| writeln!(aus, "{text}").and_then(|()| aus.flush()).map_err(|fehler| format!("Ausgabe nicht möglich: {fehler}"));
+        let fehlt = self.lage().broken();
+        if !fehlt.is_empty() {
+            Self::log("ausfuehren", &[("ergebnis", &format!("Abbruch: {}", fehlt.join(", ")))]);
+            schreiben(aus, &format!("Abbruch: {}", fehlt.join(", ")))?;
+            return Ok(2);
+        }
+        let mut offen = 0_usize;
+        for (titel, noetig, tun) in Self::SCHRITTE {
+            if !noetig(self) {
+                schreiben(aus, &format!("- {titel}: fertig"))?;
+                continue;
+            }
+            offen += 1;
+            if nur_pruefen {
+                Self::log("schritt", &[("wo", titel), ("ergebnis", "fehlt")]);
+                schreiben(aus, &format!("- {titel}: fehlt"))?;
+                continue;
+            }
+            schreiben(aus, &format!("- {titel}: wird eingerichtet …"))?;
+            let beginn = Instant::now();
+            let ergebnis = tun(self);
+            let bericht = ergebnis.as_ref().map_or_else(Clone::clone, |()| "eingerichtet".to_string());
+            Self::log("schritt", &[("wo", titel), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &bericht)]);
+            ergebnis.map_err(|fehler| format!("{titel}: {fehler}"))?;
+            schreiben(aus, &format!("  {titel}: fertig"))?;
+        }
+        if nur_pruefen {
+            schreiben(aus, &if offen > 0 { format!("{offen} Schritte offen") } else { "Alles eingerichtet".to_string() })?;
+            return Ok(i32::from(offen > 0));
+        }
+        let adresse = Projektliste::wort(self.einstellungen().wert("adresse"));
+        schreiben(aus, &format!("Die Werft läuft: https://{adresse}  Schlüssel trägst du dort im Tresor ein."))?;
+        Ok(0)
+    }
+
+    fn pakete_fehlen(&self) -> bool {
+        Self::PAKETE.iter().any(|paket| !self.gelingt(&["dpkg", "-s", paket]))
+    }
+
+    fn pakete(&self) -> Result<(), String> {
+        let umgebung = [("DEBIAN_FRONTEND", "noninteractive")];
+        self.pflicht(&["apt-get", "update", "-q"], &umgebung, Self::ZEIT)?;
+        let mut argumente = vec!["apt-get", "install", "-y", "-q"];
+        argumente.extend_from_slice(Self::PAKETE);
+        self.pflicht(&argumente, &umgebung, Self::ZEIT).map(|_| ())
+    }
+
+    fn benutzer_fehlen(&self) -> bool {
+        Self::BENUTZER.iter().any(|(name, gruppen)| match self.befehl(&["id", "-nG", name], &[], Self::ZEIT) {
+            Ok(ausgabe) if ausgabe.code == 0 => !gruppen.iter().all(|gruppe| ausgabe.aus.split_whitespace().any(|vorhanden| vorhanden == *gruppe)),
+            _ => true,
+        })
+    }
+
+    fn benutzer(&self) -> Result<(), String> {
+        for (name, _) in Self::BENUTZER {
+            if !self.gelingt(&["id", name]) {
+                let heim = format!("/srv/{name}");
+                self.pflicht(&["useradd", "--system", "--home-dir", &heim, "--create-home", "--shell", "/usr/sbin/nologin", name], &[], Self::ZEIT)?;
+            }
+        }
+        for (name, gruppen) in Self::BENUTZER {
+            for gruppe in *gruppen {
+                self.pflicht(&["usermod", "-aG", gruppe, name], &[], Self::ZEIT)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn kennungen(&self, besitzer: &str, gruppe: &str) -> Option<(u32, u32)> {
+        let datenbank = Benutzerdatenbank::unter(&self.wurzel);
+        let kennung = Benutzerdatenbank::suchen(&fs::read(&datenbank.passwd).ok()?, besitzer)?;
+        let gruppe = Benutzerdatenbank::suchen(&fs::read(&datenbank.group).ok()?, gruppe)?;
+        Some((kennung, gruppe))
+    }
+
+    fn ordner_falsch(&self) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        Self::ORDNER.iter().any(|(pfad, besitzer, gruppe, modus)| {
+            let Some(art) = fs::metadata(self.ort(pfad)).ok().filter(fs::Metadata::is_dir) else { return true };
+            self.kennungen(besitzer, gruppe) != Some((art.uid(), art.gid())) || art.mode() & 0o7777 != *modus
+        })
+    }
+
+    fn ordner(&self) -> Result<(), String> {
+        for (pfad, besitzer, gruppe, modus) in Self::ORDNER {
+            let ziel = self.ort(pfad);
+            let fehler = |grund: io::Error| format!("{pfad}: {grund}");
+            fs::create_dir_all(&ziel).map_err(fehler)?;
+            let (kennung, gruppe) = self.kennungen(besitzer, gruppe).ok_or_else(|| format!("{pfad}: {besitzer} oder {gruppe} fehlt in der Benutzerdatenbank"))?;
+            self.besitzer.uebergeben(&ziel, kennung, gruppe).map_err(fehler)?;
+            fs::set_permissions(&ziel, fs::Permissions::from_mode(*modus)).map_err(fehler)?;
+        }
+        Ok(())
+    }
+
+    fn einstellungen_fehlen(&self) -> bool {
+        !self.ort(Ort::EINSTELLUNGEN).is_file()
+    }
+
+    fn erkennen(route: &str, schnitt: &str) -> Result<Einstellungen, String> {
+        let leer = |text: &str| if text.trim().is_empty() { "[]".to_string() } else { text.to_string() };
+        let route = JsonLeser::lesen(leer(route).as_bytes()).map_err(|grund| format!("ip route unlesbar: {grund}"))?;
+        let erste = match &route {
+            JsonWert::Liste(liste) => liste.first(),
+            _ => None,
+        };
+        let adresse = erste
+            .and_then(|erste| erste.feld("prefsrc"))
+            .filter(|wert| KiKasse::wahr(wert))
+            .map(|wert| Projektliste::wort(Some(wert)))
+            .ok_or("Keine Standardroute gefunden. Ist der Rechner im Netz?")?;
+        let schnitt = JsonLeser::lesen(leer(schnitt).as_bytes()).map_err(|grund| format!("ip addr unlesbar: {grund}"))?;
+        let teile = match &schnitt {
+            JsonWert::Liste(teile) => teile.as_slice(),
+            _ => &[],
+        };
+        let laenge = teile
+            .iter()
+            .filter_map(|teil| match teil.feld("addr_info") {
+                Some(JsonWert::Liste(eintraege)) => Some(eintraege),
+                _ => None,
+            })
+            .flatten()
+            .find(|eintrag| eintrag.feld("local").is_some_and(|lokal| Projektliste::wort(Some(lokal)) == adresse))
+            .and_then(|eintrag| eintrag.feld("prefixlen"))
+            .map(|laenge| Projektliste::wort(Some(laenge)))
+            .ok_or_else(|| format!("Für {adresse} fehlt die Netzlänge"))?;
+        let netz = Netz::cidr(&format!("{adresse}/{laenge}")).and_then(|netz| netz.v4_text()).ok_or_else(|| format!("{adresse}/{laenge} ist kein IPv4-Netz"))?;
+        let mut einstellungen = Einstellungen::standard();
+        einstellungen.mischen(vec![("adresse".into(), JsonWert::Text(adresse)), ("netze".into(), JsonWert::Liste(vec![JsonWert::Text(netz)]))]);
+        Ok(einstellungen)
+    }
+
+    fn einstellungen_anlegen(&self) -> Result<(), String> {
+        let route = self.pflicht(&["ip", "-4", "-j", "route", "show", "default"], &[], Self::KURZ)?;
+        let geraet = JsonLeser::lesen(route.trim().as_bytes()).ok().and_then(|route| match route {
+            JsonWert::Liste(liste) => liste.first().and_then(|erste| erste.feld("dev")).map(|geraet| Projektliste::wort(Some(geraet))),
+            _ => None,
+        });
+        let schnitt = match geraet {
+            Some(geraet) => self.pflicht(&["ip", "-4", "-j", "addr", "show", "dev", &geraet], &[], Self::KURZ)?,
+            None => String::new(),
+        };
+        let einstellungen = Self::erkennen(&route, &schnitt)?;
+        let datei = self.ort(Ort::EINSTELLUNGEN);
+        JsonSchreiber::DATEI.ablegen_mit(&datei, &einstellungen.json(), Some(Self::DATEIRECHT)).map_err(|fehler| format!("{} ließ sich nicht schreiben: {fehler}", datei.display()))
+    }
+
+    fn dateien(wurzel: &Path) -> BTreeMap<PathBuf, PathBuf> {
+        let mut dateien = BTreeMap::new();
+        let mut offen = vec![wurzel.to_path_buf()];
+        while let Some(ordner) = offen.pop() {
+            let Ok(eintraege) = fs::read_dir(&ordner) else { continue };
+            for pfad in eintraege.flatten().map(|eintrag| eintrag.path()) {
+                if pfad.file_name().is_some_and(|name| Self::WEG.iter().any(|weg| name == *weg)) {
+                    continue;
+                }
+                if pfad.is_dir() {
+                    offen.push(pfad);
+                } else if pfad.is_file()
+                    && let Ok(relativ) = pfad.strip_prefix(wurzel)
+                {
+                    dateien.insert(relativ.to_path_buf(), pfad);
+                }
+            }
+        }
+        dateien
+    }
+
+    fn code_anders(&self) -> bool {
+        let ziel = self.ort(Ort::PROGRAMM);
+        if self.code == ziel {
+            return false;
+        }
+        let (neu, alt) = (Self::dateien(&self.code), Self::dateien(&ziel));
+        !neu.keys().eq(alt.keys()) || neu.iter().any(|(name, pfad)| fs::read(pfad).ok() != alt.get(name).and_then(|anders| fs::read(anders).ok()))
+    }
+
+    fn code_einspielen(&self) -> Result<(), String> {
+        let (zwischen, ziel, alt) = (self.ort(Self::ZWISCHEN), self.ort(Ort::PROGRAMM), self.ort(Ort::PROGRAMM_ALT));
+        let fehler = |grund: io::Error| grund.to_string();
+        let _ = fs::remove_dir_all(&zwischen);
+        fs::create_dir_all(&zwischen).map_err(fehler)?;
+        let mut ordner: Vec<PathBuf> = vec![zwischen.clone()];
+        let dateien = Self::dateien(&self.code);
+        for (name, quelle) in &dateien {
+            let datei = zwischen.join(name);
+            if let Some(eltern) = datei.parent() {
+                fs::create_dir_all(eltern).map_err(fehler)?;
+                for vorfahr in eltern.ancestors().take_while(|vorfahr| vorfahr.starts_with(&zwischen) && *vorfahr != zwischen) {
+                    if !ordner.iter().any(|bekannt| bekannt == vorfahr) {
+                        ordner.push(vorfahr.to_path_buf());
+                    }
+                }
+            }
+            fs::copy(quelle, &datei).map_err(fehler)?;
+            self.besitzer.uebergeben(&datei, 0, 0).map_err(fehler)?;
+            fs::set_permissions(&datei, fs::Permissions::from_mode(Self::DATEIRECHT)).map_err(fehler)?;
+        }
+        for pfad in &ordner {
+            self.besitzer.uebergeben(pfad, 0, 0).map_err(fehler)?;
+            fs::set_permissions(pfad, fs::Permissions::from_mode(Self::ORDNERRECHT)).map_err(fehler)?;
+        }
+        let _ = fs::remove_dir_all(&alt);
+        if ziel.is_dir() {
+            fs::rename(&ziel, &alt).map_err(fehler)?;
+        }
+        fs::rename(&zwischen, &ziel).map_err(fehler)?;
+        Self::log("code", &[("wo", &ziel.to_string_lossy()), ("ergebnis", &format!("{} Dateien eingespielt", dateien.len()))]);
+        Ok(())
+    }
+
+    fn rust_fehlt(&self) -> bool {
+        !Self::RUST.iter().all(|(name, _)| self.ort(&format!("/srv/{name}/.cargo/bin/cargo")).is_file()) || !self.ort("/srv/pruef/.cargo/bin/cargo-miri").is_file()
+    }
+
+    fn rust(&self) -> Result<(), String> {
+        for (name, profil) in Self::RUST {
+            if !self.ort(&format!("/srv/{name}/.cargo/bin/cargo")).is_file() {
+                self.als(name, &format!("curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile {profil}"))?;
+            }
+        }
+        self.als("pruef", "rustup toolchain install nightly --profile minimal --component miri,rust-src && rustup target add wasm32-unknown-unknown").map(|_| ())
+    }
+
+    fn uv_fehlt(&self) -> bool {
+        !Self::UV.iter().all(|name| self.ort(&format!("/srv/{name}/.local/bin/uv")).is_file())
+    }
+
+    fn uv(&self) -> Result<(), String> {
+        for name in Self::UV {
+            if !self.ort(&format!("/srv/{name}/.local/bin/uv")).is_file() {
+                self.als(name, "curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn node_fehlt(&self) -> bool {
+        !self.ort(&format!("{}/pnpm", self.knoten(Ort::PRUEF))).is_file() || !self.ort("/srv/pruef/.local/bin/pyright").is_file()
+    }
+
+    fn node(&self) -> Result<(), String> {
+        let node = self.werkzeug("node", Self::NODE);
+        let pnpm = self.werkzeug("pnpm", Self::PNPM);
+        self.als(
+            "pruef",
+            &format!(
+                "curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | PROFILE=/dev/null bash && . $HOME/.nvm/nvm.sh && nvm install {} && corepack enable && corepack prepare pnpm@{pnpm} --activate",
+                node.trim_start_matches('v')
+            ),
+        )?;
+        self.als("pruef", "uv tool install pyright && pnpm dlx playwright@1 install chromium-headless-shell")?;
+        let knoten = self.knoten(Ort::PRUEF);
+        let programm = format!("{knoten}/pnpm");
+        let pfad = format!("{knoten}:/usr/bin:/bin");
+        let _ = self.befehl(&[&programm, "dlx", "playwright@1", "install-deps", "chromium"], &[("PATH", &pfad), ("HOME", "/root")], Self::ZEIT);
+        Ok(())
+    }
+
+    fn claude_fehlt(&self) -> bool {
+        !self.ort(Ort::CLAUDE).is_file()
+    }
+
+    fn claude(&self) -> Result<(), String> {
+        let heim = self.ort(Self::CLAUDE_HEIM);
+        let _ = fs::remove_dir_all(&heim);
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), Self::PRIVAT).create(&heim).map_err(|fehler| fehler.to_string())?;
+        let heimat = heim.to_string_lossy().into_owned();
+        let ergebnis = self.pflicht(&["sh", "-c", "curl -fsSL https://claude.ai/install.sh | bash"], &[("HOME", &heimat)], Self::ZEIT).and_then(|_| {
+            let programm = fs::canonicalize(heim.join(".local/bin/claude")).map_err(|fehler| format!("Claude Code fehlt nach der Installation: {fehler}"))?;
+            let ziel = self.ort(Ort::CLAUDE);
+            fs::copy(&programm, &ziel).and_then(|_| fs::set_permissions(&ziel, fs::Permissions::from_mode(Self::PROGRAMMRECHT))).map_err(|fehler| format!("{}: {fehler}", ziel.display()))
+        });
+        let _ = fs::remove_dir_all(&heim);
+        ergebnis
+    }
+
+    fn startpaket_fehlt(&self) -> bool {
+        !self.ort(Ort::PRUEF).join("claude").join("CLAUDE.md").is_file()
+    }
+
+    fn startpaket(&self) -> Result<(), String> {
+        let quelle = self.ort(Self::STARTPAKET_QUELLE);
+        let _ = fs::remove_dir_all(&quelle);
+        let adresse = Projektliste::wort(self.einstellungen().wert("startpaket"));
+        let ziel = quelle.to_string_lossy().into_owned();
+        let ergebnis = self.pflicht(&["git", "clone", "--quiet", "--depth", "1", &adresse, &ziel], &[], Self::ZEIT).and_then(|_| {
+            match Startpaket::mit(quelle.clone(), self.ort(Ort::PRUEF), self.root).einrichten(&mut io::sink())? {
+                0 => Ok(()),
+                code => Err(format!("Startpaket nicht eingerichtet (Code {code})")),
+            }
+        });
+        let _ = fs::remove_dir_all(&quelle);
+        ergebnis
+    }
+
+    fn einheitsdateien(&self) -> Vec<PathBuf> {
+        let mut dateien: Vec<PathBuf> = fs::read_dir(self.code.join("systemd"))
+            .map(|eintraege| {
+                eintraege.flatten().map(|eintrag| eintrag.path()).filter(|pfad| pfad.file_name().and_then(OsStr::to_str).is_some_and(|name| !name.starts_with('.') && name.contains('.'))).collect()
+            })
+            .unwrap_or_default();
+        dateien.sort();
+        dateien
+    }
+
+    fn sperren(&self) -> Vec<(PathBuf, String)> {
+        let pfade: Vec<String> = Self::texte(self.einstellungen().wert("gesperrt")).into_iter().map(|pfad| format!("-{pfad}")).collect();
+        let inhalt = if pfade.is_empty() { "[Service]\n".to_string() } else { format!("[Service]\nInaccessiblePaths={}\n", pfade.join(" ")) };
+        Self::GESCHUETZT.iter().map(|einheit| (self.ort(Self::EINHEITEN).join(format!("{einheit}.d")).join("werft-sperre.conf"), inhalt.clone())).collect()
+    }
+
+    fn einheiten_anders(&self) -> bool {
+        let ordner = self.ort(Self::EINHEITEN);
+        let anders = self.einheitsdateien().iter().any(|datei| datei.file_name().is_none_or(|name| fs::read(ordner.join(name)).ok() != fs::read(datei).ok()));
+        if anders || self.sperren().iter().any(|(datei, inhalt)| fs::read_to_string(datei).ok().as_deref() != Some(inhalt.as_str())) {
+            return true;
+        }
+        let mut argumente = vec!["systemctl", "is-enabled"];
+        argumente.extend_from_slice(Self::STARTEN);
+        let aktiv = self.befehl(&argumente, &[], Self::ZEIT).map(|ausgabe| ausgabe.aus.split_whitespace().map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
+        aktiv != vec!["enabled".to_string(); Self::STARTEN.len()]
+    }
+
+    fn einheiten(&self) -> Result<(), String> {
+        let ordner = self.ort(Self::EINHEITEN);
+        let fehler = |pfad: &Path, grund: io::Error| format!("{}: {grund}", pfad.display());
+        for datei in self.einheitsdateien() {
+            let Some(name) = datei.file_name() else { continue };
+            let ziel = ordner.join(name);
+            fs::copy(&datei, &ziel).and_then(|_| fs::set_permissions(&ziel, fs::Permissions::from_mode(Self::DATEIRECHT))).map_err(|grund| fehler(&ziel, grund))?;
+        }
+        for (datei, inhalt) in self.sperren() {
+            if let Some(eltern) = datei.parent()
+                && let Err(grund) = std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), Self::ORDNERRECHT).create(eltern)
+                && grund.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(fehler(eltern, grund));
+            }
+            fs::write(&datei, &inhalt).and_then(|()| fs::set_permissions(&datei, fs::Permissions::from_mode(Self::DATEIRECHT))).map_err(|grund| fehler(&datei, grund))?;
+        }
+        Vorschau::mit(self.wurzel.clone(), &self.einstellungen(), self.programm.to_string_lossy().into_owned(), None, self.prozess.clone(), Https).einrichten()?;
+        self.pflicht(&["systemctl", "daemon-reload"], &[], Self::ZEIT)?;
+        let mut argumente = vec!["systemctl", "enable", "--now"];
+        argumente.extend_from_slice(Self::STARTEN);
+        self.pflicht(&argumente, &[], Self::ZEIT).map(|_| ())
+    }
+
+    fn firewall_fehlt(&self) -> bool {
+        let stand = self.befehl(&["ufw", "status"], &[], Self::ZEIT).map(|ausgabe| ausgabe.aus).unwrap_or_default();
+        let netze = Self::texte(self.einstellungen().wert("netze"));
+        !stand.contains(Self::AKTIV) || Self::PORTE.iter().any(|port| netze.iter().any(|netz| !stand.lines().any(|zeile| zeile.contains(port) && zeile.contains(netz.as_str()))))
+    }
+
+    fn firewall(&self) -> Result<(), String> {
+        for netz in Self::texte(self.einstellungen().wert("netze")) {
+            for port in Self::PORTE {
+                let kommentar = format!("werft {port}");
+                self.pflicht(&["ufw", "allow", "from", &netz, "to", "any", "port", port, "proto", "tcp", "comment", &kommentar], &[], Self::ZEIT)?;
+            }
+        }
+        if !self.pflicht(&["ufw", "status"], &[], Self::ZEIT)?.contains(Self::AKTIV) {
+            self.pflicht(&["ufw", "--force", "enable"], &[], Self::ZEIT)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct Account {
     id: i64,
@@ -8278,7 +9310,30 @@ impl FreigabeBefehl {
     }
 }
 
-parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, StartpaketBefehl, VorschauBefehl, FreigabeBefehl);
+struct AktualisierungBefehl;
+
+impl AktualisierungBefehl {
+    const AKTUALISIEREN: &'static str = "Aufruf: werft aktualisieren";
+    const INSTALLIEREN: &'static str = "Aufruf: werft installieren [--pruefen]";
+
+    fn aktualisieren(args: &[String], _: &mut dyn io::Write) -> Result<i32, String> {
+        if !args.is_empty() {
+            return Err(Self::AKTUALISIEREN.into());
+        }
+        Ok(Aktualisierung::neu().alle())
+    }
+
+    fn installieren(args: &[String], aus: &mut dyn io::Write) -> Result<i32, String> {
+        let nur_pruefen = match args {
+            [] => false,
+            [schalter] if schalter == "--pruefen" => true,
+            _ => return Err(Self::INSTALLIEREN.into()),
+        };
+        Einrichtung::neu().ausfuehren(nur_pruefen, aus)
+    }
+}
+
+parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, StartpaketBefehl, VorschauBefehl, FreigabeBefehl, AktualisierungBefehl);
 
 struct Server;
 
@@ -8358,6 +9413,8 @@ impl Werft {
         ("werft.vorschau", VorschauBefehl::alle),
         ("werft.zeigen", VorschauBefehl::zeigen),
         ("werft.freigabe", FreigabeBefehl::run),
+        ("werft.aktualisieren", AktualisierungBefehl::aktualisieren),
+        ("werft.installieren", AktualisierungBefehl::installieren),
     ];
     const SCHREIBWEISEN: &'static [(&'static str, &'static str)] = &[("tresor-bestand", "tresorbestand")];
 
@@ -11752,6 +12809,158 @@ mod tests {
                 assert_eq!(roh, name.as_bytes(), "Runde {runde}");
             }
         }
+
+        pub(crate) mod archiv {
+            use std::{
+                fs,
+                path::{Component, Path, PathBuf},
+            };
+
+            use crate::{Archiv, Dice, Eintrag};
+
+            pub(crate) fn kopf(name: &str, art: u8, groesse: usize) -> Vec<u8> {
+                let mut kopf = vec![0_u8; 512];
+                let name = name.as_bytes();
+                kopf[..name.len().min(100)].copy_from_slice(&name[..name.len().min(100)]);
+                kopf[100..108].copy_from_slice(b"0000644\0");
+                kopf[124..136].copy_from_slice(format!("{groesse:011o}\0").as_bytes());
+                kopf[156] = art;
+                kopf[257..263].copy_from_slice(b"ustar\0");
+                kopf[263..265].copy_from_slice(b"00");
+                kopf[148..156].copy_from_slice(b"        ");
+                let summe: usize = kopf.iter().map(|byte| usize::from(*byte)).sum();
+                kopf[148..156].copy_from_slice(format!("{summe:06o}\0 ").as_bytes());
+                kopf
+            }
+
+            pub(crate) fn tar(eintraege: &[(&str, u8, &[u8])]) -> Vec<u8> {
+                let mut roh = Vec::new();
+                for (name, art, inhalt) in eintraege {
+                    roh.extend(kopf(name, *art, inhalt.len()));
+                    roh.extend_from_slice(inhalt);
+                    roh.resize(roh.len().div_ceil(512) * 512, 0);
+                }
+                roh.extend([0_u8; 1024]);
+                roh
+            }
+
+            fn sicher(pfad: &Path) -> bool {
+                !pfad.as_os_str().is_empty() && pfad.components().all(|teil| matches!(teil, Component::Normal(_)))
+            }
+
+            fn alles(wurzel: &Path) -> Vec<PathBuf> {
+                let mut alle = Vec::new();
+                let mut offen = vec![wurzel.to_path_buf()];
+                while let Some(ordner) = offen.pop() {
+                    for pfad in fs::read_dir(&ordner).expect("lesbar").flatten().map(|eintrag| eintrag.path()) {
+                        if pfad.is_dir() {
+                            offen.push(pfad.clone());
+                        }
+                        alle.push(pfad);
+                    }
+                }
+                alle.sort();
+                alle
+            }
+
+            #[test]
+            fn liest_git_archive_mit_erweiterten_koepfen() {
+                let pax = b"52 comment=0123456789abcdef0123456789abcdef01234567\n";
+                let lang = format!("strecke/{}/datei.txt", "x".repeat(120));
+                let langsatz = format!("path={lang}\n");
+                let satz = format!("{} {langsatz}", langsatz.len() + 4);
+                let roh =
+                    tar(&[("pax_global_header", b'g', pax), ("strecke/", b'5', b""), ("strecke/strecke.py", b'0', b"print(1)\n"), ("PaxHeader", b'x', satz.as_bytes()), ("kurz", b'0', b"lang\n")]);
+                let eintraege = Archiv::eintraege(&roh).expect("lesbar");
+                assert_eq!(
+                    eintraege,
+                    vec![Eintrag::Ordner("strecke".into()), Eintrag::Datei("strecke/strecke.py".into(), b"print(1)\n".to_vec()), Eintrag::Datei(PathBuf::from(&lang), b"lang\n".to_vec())]
+                );
+                let ziel = crate::tests::ordner("archiv-git");
+                assert_eq!(Archiv::auspacken(&roh, &ziel), Ok(3));
+                assert_eq!(fs::read(ziel.join(&lang)).expect("Datei"), b"lang\n");
+            }
+
+            #[test]
+            fn weist_pfade_ausserhalb_des_ziels_ab() {
+                for name in ["../x", "a/../../x", "strecke/../../x", "..", "./", "/"] {
+                    let roh = tar(&[(name, b'0', b"x")]);
+                    assert!(Archiv::eintraege(&roh).is_err(), "{name}");
+                }
+                assert_eq!(Archiv::eintraege(&tar(&[("/etc/passwd", b'0', b"x")])), Ok(vec![Eintrag::Datei("etc/passwd".into(), b"x".to_vec())]));
+                for art in *b"12346S" {
+                    assert!(Archiv::eintraege(&tar(&[("verweis", art, b"")])).expect_err("abgewiesen").contains("nicht ausgepackt"));
+                }
+                let ziel = crate::tests::ordner("archiv-ausbruch");
+                let innen = ziel.join("innen");
+                fs::create_dir_all(&innen).expect("Ordner");
+                assert!(Archiv::auspacken(&tar(&[("gut", b'0', b"x"), ("../boese", b'0', b"x")]), &innen).is_err());
+                assert_eq!(alles(&ziel), vec![innen]);
+            }
+
+            #[test]
+            fn kaputte_koepfe_sind_fehler() {
+                let gut = tar(&[("a", b'0', b"inhalt")]);
+                assert!(Archiv::eintraege(&gut[..300]).is_err());
+                let mut summe = gut.clone();
+                summe[0] = b'b';
+                assert!(Archiv::eintraege(&summe).expect_err("Prüfsumme").contains("Prüfsumme"));
+                let mut gross = kopf("a", b'0', 0);
+                gross[124..136].copy_from_slice(b"77777777777\0");
+                assert!(Archiv::eintraege(&tar_mit(&gross)).is_err());
+                assert_eq!(Archiv::eintraege(&[]), Ok(Vec::new()));
+            }
+
+            fn tar_mit(kopf: &[u8]) -> Vec<u8> {
+                let mut kopf = kopf.to_vec();
+                kopf[148..156].copy_from_slice(b"        ");
+                let summe: usize = kopf.iter().map(|byte| usize::from(*byte)).sum();
+                kopf[148..156].copy_from_slice(format!("{summe:06o}\0 ").as_bytes());
+                kopf
+            }
+
+            fn zufallsname(dice: &mut Dice) -> String {
+                const TEILE: &[&str] = &["a", "..", ".", "", "strecke", "ü", "x.py", "/"];
+                (0..1 + dice.bis(5)).map(|_| TEILE[dice.bis(TEILE.len() as u64) as usize]).collect::<Vec<_>>().join("/")
+            }
+
+            #[test]
+            fn eigenschaft_zufaellige_und_verdorbene_archive() {
+                let mut dice = Dice::new(0x7a12);
+                let ziel = crate::tests::ordner("archiv-zufall");
+                for runde in 0..Dice::rounds(300) {
+                    let zahl = dice.bis(4) as usize;
+                    let namen: Vec<String> = (0..zahl).map(|_| zufallsname(&mut dice)).collect();
+                    let inhalte: Vec<Vec<u8>> = (0..zahl).map(|_| (0..dice.bis(700)).map(|_| dice.bis(256) as u8).collect()).collect();
+                    let arten = [b'0', b'5', b'2', b'x', b'g', 0];
+                    let eintraege: Vec<(&str, u8, &[u8])> = namen.iter().zip(&inhalte).map(|(name, inhalt)| (name.as_str(), arten[dice.bis(arten.len() as u64) as usize], inhalt.as_slice())).collect();
+                    let mut roh = tar(&eintraege);
+                    match dice.bis(4) {
+                        0 => roh.truncate(dice.bis(roh.len() as u64 + 1) as usize),
+                        1 => {
+                            for _ in 0..1 + dice.bis(8) {
+                                let stelle = dice.bis(roh.len() as u64) as usize;
+                                roh[stelle] = dice.bis(256) as u8;
+                            }
+                        }
+                        2 => roh = (0..dice.bis(2048)).map(|_| dice.bis(256) as u8).collect(),
+                        _ => {}
+                    }
+                    if let Ok(eintraege) = Archiv::eintraege(&roh) {
+                        for eintrag in &eintraege {
+                            let (Eintrag::Datei(pfad, _) | Eintrag::Ordner(pfad)) = eintrag;
+                            assert!(sicher(pfad), "Runde {runde}: {}", pfad.display());
+                        }
+                    }
+                    let innen = ziel.join(format!("r{runde}"));
+                    fs::create_dir_all(&innen).expect("Ordner");
+                    let _ = Archiv::auspacken(&roh, &innen);
+                    assert!(alles(&ziel).iter().all(|pfad| pfad.starts_with(&ziel)), "Runde {runde}");
+                    fs::remove_dir_all(&innen).expect("aufräumen");
+                }
+                assert!(alles(&ziel).is_empty());
+            }
+        }
     }
 
     mod fach {
@@ -13425,6 +14634,388 @@ mod tests {
                 assert!(Werft::suchen("freigabe").is_some());
                 assert_eq!(Werft::ausfuehren(&["freigabe".into(), "x".into()], &mut Vec::new()).expect("Befehl"), Err(FreigabeBefehl::USAGE.to_string()));
                 assert_eq!(Ort::STAND, "/srv/auftrag/stand.json");
+            }
+        }
+
+        mod werft {
+            use std::{
+                cell::RefCell,
+                collections::BTreeMap,
+                fs,
+                os::unix::fs::PermissionsExt,
+                path::{Path, PathBuf},
+                time::Duration,
+            };
+
+            use crate::{
+                Aktualisierung, Aktualisierungsbrief, Antwort, Ausgabe, Befehl, Besitzer, Briefkasten, Einrichtung, Einrichtungslage, Fehlschlag, Foundation, Gesuch, JsonLeser, JsonWert, Netzfehler,
+                Ort, Part, Prozess, Tier, Werft, tests::leser::archiv::tar,
+            };
+
+            struct Anlage {
+                aufrufe: RefCell<Vec<Vec<String>>>,
+                antworten: Vec<(&'static str, i32, &'static str)>,
+            }
+
+            impl Part for Anlage {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Anlage";
+            }
+
+            impl Foundation for Anlage {}
+
+            impl Clone for Anlage {
+                fn clone(&self) -> Self {
+                    Self { aufrufe: RefCell::new(Vec::new()), antworten: self.antworten.clone() }
+                }
+            }
+
+            impl Prozess for Anlage {
+                fn starten(&self, befehl: &Befehl) -> Result<Ausgabe, Fehlschlag> {
+                    let teile: Vec<String> = befehl.argumente.iter().map(|teil| teil.to_string_lossy().into_owned()).collect();
+                    self.aufrufe.borrow_mut().push(teile.clone());
+                    let zeile = teile.join(" ");
+                    let (code, aus) = self.antworten.iter().find(|(anfang, _, _)| zeile.starts_with(anfang)).map_or((0, ""), |(_, code, aus)| (*code, *aus));
+                    Ok(Ausgabe { code, aus: aus.into(), fehler: String::new() })
+                }
+            }
+
+            struct Seite {
+                gut: bool,
+                gesuche: RefCell<Vec<String>>,
+            }
+
+            impl Part for Seite {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Seite";
+            }
+
+            impl Foundation for Seite {}
+
+            impl crate::Anfrage for Seite {
+                fn senden(&self, gesuch: &Gesuch) -> Result<Antwort, Netzfehler> {
+                    self.gesuche.borrow_mut().push(gesuch.adresse.clone());
+                    if !self.gut {
+                        return Err(Netzfehler::Verbindung { wo: gesuch.wo(), grund: "still".into() });
+                    }
+                    let inhalt = if gesuch.adresse.ends_with("/api/status") { br#"{"projekte": {}}"#.to_vec() } else { b"ok".to_vec() };
+                    Ok(Antwort { code: 200, inhalt })
+                }
+            }
+
+            struct Uebergabe(RefCell<Vec<(PathBuf, u32, u32)>>);
+
+            impl Part for Uebergabe {
+                type Level = Tier<1>;
+                const NAME: &'static str = "Uebergabe";
+            }
+
+            impl Foundation for Uebergabe {}
+
+            impl Besitzer for Uebergabe {
+                fn uebergeben(&self, pfad: &Path, benutzer: u32, gruppe: u32) -> std::io::Result<()> {
+                    self.0.borrow_mut().push((pfad.to_path_buf(), benutzer, gruppe));
+                    Ok(())
+                }
+            }
+
+            const PAKET: &str = "20261209-1-0123456789ab.tar";
+            const BENUTZER: &str = "root:x:0:0::/root:/bin/sh\npruef:x:901:901::/srv/pruef:/usr/sbin/nologin\nseite:x:902:902::/srv/seite:/usr/sbin/nologin\nfreigabe:x:903:903::/srv/freigabe:/usr/sbin/nologin\nvorschau:x:904:904::/srv/vorschau:/usr/sbin/nologin\n";
+            const GRUPPEN: &str = "root:x:0:\npruef:x:901:freigabe\nseite:x:902:\nfreigabe:x:903:\nvorschau:x:904:\n";
+
+            fn aktualisierung(name: &str, gut: bool, paket: &[u8]) -> (PathBuf, Aktualisierung<Anlage, Seite, Uebergabe>) {
+                let wurzel = crate::tests::ordner(&format!("aktualisierung-{name}"));
+                for ordner in ["opt/strecke", "srv/auftrag/aktualisierung", "srv/auftrag/pakete", "srv/auftrag/wunsch", "srv/seite", "etc"] {
+                    fs::create_dir_all(wurzel.join(ordner)).expect("Ordner");
+                }
+                fs::write(wurzel.join("opt/strecke/strecke.py"), "alt\n").expect("alt");
+                fs::write(wurzel.join("srv/seite/projekte.json"), r#"{"projekte": {"werft": {"titel": "Werft", "github": "beispiel/werft"}}}"#).expect("Liste");
+                fs::write(wurzel.join("etc/passwd"), BENUTZER).expect("passwd");
+                fs::write(wurzel.join("etc/group"), GRUPPEN).expect("group");
+                fs::write(wurzel.join("srv/auftrag/stand.json"), r#"{"werft": {"status": "läuft", "version": "0.1.17", "auftrag": "a1"}}"#).expect("Stand");
+                fs::write(wurzel.join("srv/auftrag/pakete").join(PAKET), paket).expect("Paket");
+                let brief = JsonLeser::lesen(format!(r#"{{"projekt": "werft", "sha": "0123456789ab", "paket": "{PAKET}", "version": "0.1.17"}}"#).as_bytes()).expect("Brief");
+                Briefkasten::neu(wurzel.join("srv/auftrag/aktualisierung")).einwerfen(&brief).expect("einwerfen");
+                let anlage = Anlage { aufrufe: RefCell::new(Vec::new()), antworten: Vec::new() };
+                let mut aktualisierung = Aktualisierung::mit(wurzel.clone(), 443, None, anlage, Seite { gut, gesuche: RefCell::new(Vec::new()) }, Uebergabe(RefCell::new(Vec::new())));
+                aktualisierung.uhr = || 1_796_807_730.5;
+                aktualisierung.root = || true;
+                aktualisierung.warten = Duration::from_millis(30);
+                aktualisierung.takt = Duration::from_millis(5);
+                (wurzel, aktualisierung)
+            }
+
+            fn werftpaket() -> Vec<u8> {
+                tar(&[
+                    ("strecke/", b'5', b""),
+                    ("strecke/strecke.py", b'0', b"neu\n"),
+                    ("strecke/seite/app.js", b'0', b"class App {}\n"),
+                    ("strecke/systemd/x.service", b'0', b"[Unit]\n"),
+                    ("strecke/tower-pruef", b'0', b"geheim"),
+                ])
+            }
+
+            fn stand(wurzel: &Path) -> JsonWert {
+                JsonLeser::lesen(&fs::read(wurzel.join("srv/auftrag/stand.json")).expect("Stand")).expect("JSON").feld("werft").cloned().expect("Eintrag")
+            }
+
+            fn wunsch(wurzel: &Path) -> JsonWert {
+                let briefe = Briefkasten::neu(wurzel.join("srv/auftrag/wunsch")).briefe().expect("Briefe");
+                assert_eq!(briefe.len(), 1);
+                JsonWert::Tafel(briefe[0].inhalt.clone().expect("lesbar"))
+            }
+
+            #[test]
+            fn paketnamen_wie_python() {
+                for gut in [PAKET, "1-abcdef012345.tar", "2026--12-000000000000.tar"] {
+                    assert!(Aktualisierungsbrief::paket_passt(gut), "{gut}");
+                }
+                for schlecht in [
+                    "",
+                    "-0123456789ab.tar",
+                    "x-0123456789ab.tar",
+                    "1-0123456789AB.tar",
+                    "1-0123456789a.tar",
+                    "1-0123456789ab.tgz",
+                    "../1-0123456789ab.tar",
+                    "1-0123456789ab.tar\n",
+                    "1_0123456789ab.tar",
+                    "ä-0123456789ab.tar",
+                ] {
+                    assert!(!Aktualisierungsbrief::paket_passt(schlecht), "{schlecht}");
+                }
+            }
+
+            #[test]
+            fn regeln_des_briefs_mit_gegenprobe() {
+                let gut = || Aktualisierungsbrief { root: true, paket: PAKET.into(), bekannt: true, selbst: true };
+                assert!(gut().broken().is_empty());
+                assert_eq!(Aktualisierungsbrief { root: false, ..gut() }.broken(), vec!["Das Einspielen läuft als root"]);
+                for kaputt in [Aktualisierungsbrief { paket: "x.tar".into(), ..gut() }, Aktualisierungsbrief { bekannt: false, ..gut() }, Aktualisierungsbrief { selbst: false, ..gut() }] {
+                    assert_eq!(kaputt.broken(), vec!["Der Brief nennt ein Paket der Werft"]);
+                }
+            }
+
+            #[test]
+            fn einspielen_schaltet_um_und_meldet() {
+                let (wurzel, aktualisierung) = aktualisierung("gut", true, &werftpaket());
+                assert_eq!(aktualisierung.alle(), 0);
+                assert_eq!(fs::read_to_string(wurzel.join("opt/strecke/strecke.py")).expect("neu"), "neu\n");
+                assert_eq!(fs::read_to_string(wurzel.join("opt/strecke.alt/strecke.py")).expect("alt"), "alt\n");
+                assert!(!wurzel.join("opt/strecke/systemd").exists() && !wurzel.join("opt/strecke/tower-pruef").exists());
+                assert_eq!(fs::metadata(wurzel.join("opt/strecke/seite/app.js")).expect("Datei").permissions().mode() & 0o7777, 0o644);
+                assert_eq!(fs::metadata(wurzel.join("opt/strecke/seite")).expect("Ordner").permissions().mode() & 0o7777, 0o755);
+                assert!(!wurzel.join("opt/strecke.paket").exists() && !wurzel.join("srv/auftrag/pakete").join(PAKET).exists());
+                assert!(Briefkasten::neu(wurzel.join("srv/auftrag/aktualisierung")).briefe().expect("Briefe").is_empty());
+                let eintrag = stand(&wurzel);
+                assert_eq!(eintrag.feld("status"), Some(&JsonWert::Text("veröffentlicht".into())));
+                assert_eq!(eintrag.feld("meldung"), Some(&JsonWert::Text(String::new())));
+                assert_eq!(aktualisierung.besitzer.0.borrow().as_slice(), &[(wurzel.join("srv/auftrag/stand.json"), 903, 903)]);
+                let wunsch = wunsch(&wurzel);
+                assert_eq!(wunsch.feld("ok"), Some(&JsonWert::Wahrheit(true)));
+                assert_eq!(wunsch.feld("version"), Some(&JsonWert::Text("0.1.17".into())));
+                let aufrufe = aktualisierung.prozess.aufrufe.borrow();
+                assert!(aufrufe.iter().any(|aufruf| aufruf[..4] == ["python3", "-m", "compileall", "-q"]));
+                let probe = aufrufe.iter().find(|aufruf| aufruf[0] == "systemd-run").expect("Probe");
+                assert!(probe.contains(&"--setenv=WERFT_PORT=8443".to_string()) && probe.contains(&"--uid=seite".to_string()) && probe.ends_with(&["seite".to_string()]));
+                assert!(aufrufe.iter().any(|aufruf| aufruf.join(" ") == "systemctl restart pruef-seite.service"));
+                let gesuche = aktualisierung.anfrage.gesuche.borrow();
+                assert!(gesuche.contains(&"https://127.0.0.1:8443/api/status".to_string()) && gesuche.contains(&"https://127.0.0.1:443/styles.css".to_string()));
+            }
+
+            #[test]
+            fn probe_ohne_antwort_laesst_die_alte_fassung() {
+                let (wurzel, aktualisierung) = aktualisierung("still", false, &werftpaket());
+                assert_eq!(aktualisierung.alle(), 0);
+                assert_eq!(fs::read_to_string(wurzel.join("opt/strecke/strecke.py")).expect("alt"), "alt\n");
+                assert!(!aktualisierung.prozess.aufrufe.borrow().iter().any(|aufruf| aufruf.join(" ") == "systemctl restart pruef-seite.service"));
+                let eintrag = stand(&wurzel);
+                assert_eq!(eintrag.feld("status"), Some(&JsonWert::Text("verworfen".into())));
+                assert_eq!(eintrag.feld("meldung"), Some(&JsonWert::Text("Die neue Werft antwortet im Probelauf nicht. Die alte läuft unverändert weiter".into())));
+                assert_eq!(wunsch(&wurzel).feld("ok"), Some(&JsonWert::Wahrheit(false)));
+            }
+
+            #[test]
+            fn rueckfall_nach_dem_umschalten() {
+                let (wurzel, aktualisierung) = aktualisierung("rueckfall", true, &werftpaket());
+                struct Nur8443;
+                impl Part for Nur8443 {
+                    type Level = Tier<1>;
+                    const NAME: &'static str = "Nur8443";
+                }
+                impl Foundation for Nur8443 {}
+                impl crate::Anfrage for Nur8443 {
+                    fn senden(&self, gesuch: &Gesuch) -> Result<Antwort, Netzfehler> {
+                        if !gesuch.adresse.contains(":8443/") {
+                            return Err(Netzfehler::Verbindung { wo: gesuch.wo(), grund: "still".into() });
+                        }
+                        Ok(Antwort { code: 200, inhalt: if gesuch.adresse.ends_with("/api/status") { br#"{"projekte": []}"#.to_vec() } else { Vec::new() } })
+                    }
+                }
+                let mut zweite = Aktualisierung::mit(wurzel.clone(), 443, None, aktualisierung.prozess.clone(), Nur8443, Uebergabe(RefCell::new(Vec::new())));
+                zweite.root = || true;
+                zweite.warten = Duration::from_millis(30);
+                zweite.takt = Duration::from_millis(5);
+                assert_eq!(zweite.alle(), 0);
+                assert_eq!(fs::read_to_string(wurzel.join("opt/strecke/strecke.py")).expect("alt"), "alt\n");
+                assert_eq!(fs::read_to_string(wurzel.join("opt/strecke.neu/strecke.py")).expect("neu"), "neu\n");
+                assert_eq!(stand(&wurzel).feld("meldung"), Some(&JsonWert::Text("Die neue Werft lief nach dem Umschalten nicht. Die alte Fassung läuft wieder".into())));
+                let neustarts = zweite.prozess.aufrufe.borrow().iter().filter(|aufruf| aufruf.join(" ") == "systemctl restart pruef-seite.service").count();
+                assert_eq!(neustarts, 2);
+            }
+
+            #[test]
+            fn kaputtes_paket_und_fremder_brief_aendern_nichts() {
+                let boese = tar(&[("strecke/strecke.py", b'0', b"neu\n"), ("../../ausbruch", b'0', b"x")]);
+                let (wurzel, aktualisierung) = aktualisierung("boese", true, &boese);
+                assert_eq!(aktualisierung.alle(), 0);
+                assert!(!wurzel.join("ausbruch").exists() && !wurzel.parent().expect("Eltern").join("ausbruch").exists());
+                assert_eq!(fs::read_to_string(wurzel.join("opt/strecke/strecke.py")).expect("alt"), "alt\n");
+                assert!(matches!(stand(&wurzel).feld("meldung"), Some(JsonWert::Text(text)) if text.contains("zeigt aus dem Ziel heraus")));
+                let (wurzel, mut fremd) = self::aktualisierung("ohne-root", true, &werftpaket());
+                fremd.root = || false;
+                assert_eq!(fremd.alle(), 0);
+                assert!(fremd.prozess.aufrufe.borrow().is_empty());
+                assert_eq!(stand(&wurzel).feld("status"), Some(&JsonWert::Text("läuft".into())));
+                assert!(!wurzel.join("srv/auftrag/pakete").join(PAKET).exists());
+            }
+
+            fn einrichtung(name: &str, antworten: Vec<(&'static str, i32, &'static str)>) -> (PathBuf, Einrichtung<Anlage, Uebergabe>) {
+                let wurzel = crate::tests::ordner(&format!("einrichtung-{name}"));
+                let code = wurzel.join("quelle/strecke");
+                fs::create_dir_all(code.join("systemd")).expect("Ordner");
+                fs::create_dir_all(wurzel.join("etc/werft")).expect("Ordner");
+                fs::create_dir_all(wurzel.join("etc/systemd/system")).expect("Ordner");
+                fs::create_dir_all(wurzel.join("opt")).expect("Ordner");
+                fs::create_dir_all(wurzel.join("root")).expect("Ordner");
+                fs::write(code.join("strecke.py"), "neu\n").expect("Code");
+                fs::write(code.join("systemd/pruef-seite.service"), "[Unit]\n").expect("Einheit");
+                fs::write(wurzel.join("etc/os-release"), "NAME=\"Ubuntu\"\n").expect("os-release");
+                fs::write(wurzel.join("etc/passwd"), BENUTZER).expect("passwd");
+                fs::write(wurzel.join("etc/group"), GRUPPEN).expect("group");
+                fs::write(wurzel.join("etc/werft/einstellungen.json"), r#"{"adresse": "10.1.2.3", "netze": ["10.1.2.0/24"], "gesperrt": ["/home/x"]}"#).expect("Einstellungen");
+                let anlage = Anlage { aufrufe: RefCell::new(Vec::new()), antworten };
+                let mut einrichtung = Einrichtung::mit(wurzel.clone(), code, PathBuf::from("/opt/strecke/werft"), anlage, Uebergabe(RefCell::new(Vec::new())));
+                einrichtung.root = || true;
+                (wurzel, einrichtung)
+            }
+
+            fn abdruck(wurzel: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32)> {
+                let mut abdruck = BTreeMap::new();
+                let mut offen = vec![wurzel.to_path_buf()];
+                while let Some(ordner) = offen.pop() {
+                    for eintrag in fs::read_dir(&ordner).expect("lesbar").flatten() {
+                        let pfad = eintrag.path();
+                        let art = fs::symlink_metadata(&pfad).expect("Art");
+                        if art.is_dir() {
+                            offen.push(pfad.clone());
+                        }
+                        abdruck.insert(pfad.clone(), (if art.is_file() { fs::read(&pfad).expect("Inhalt") } else { Vec::new() }, art.permissions().mode()));
+                    }
+                }
+                abdruck
+            }
+
+            #[test]
+            fn pruefen_beruehrt_nichts() {
+                let (wurzel, einrichtung) = einrichtung("pruefen", vec![("dpkg -s ufw", 1, ""), ("ufw status", 0, "Status: inactive\n")]);
+                let vorher = abdruck(&wurzel);
+                let mut aus = Vec::new();
+                assert_eq!(einrichtung.ausfuehren(true, &mut aus).expect("Lauf"), 1);
+                assert_eq!(abdruck(&wurzel), vorher);
+                assert!(einrichtung.besitzer.0.borrow().is_empty());
+                let lesend = ["python3 -c", "dpkg -s", "id -nG", "systemctl is-enabled", "ufw status"];
+                for aufruf in einrichtung.prozess.aufrufe.borrow().iter() {
+                    let zeile = aufruf.join(" ");
+                    assert!(lesend.iter().any(|anfang| zeile.starts_with(anfang)), "{zeile}");
+                }
+                let text = String::from_utf8(aus).expect("Text");
+                assert!(
+                    text.starts_with("- Systempakete: fehlt\n- Benutzer pruef, seite, freigabe, vorschau: fehlt\n- Ordner und Rechte unter /srv: fehlt\n- Einstellungen dieses Rechners: fertig\n"),
+                    "{text}"
+                );
+                assert!(text.ends_with("- Firewall für Seite, Vorschau und SSH aus dem Heimnetz: fehlt\n11 Schritte offen\n"), "{text}");
+            }
+
+            #[test]
+            fn abbruch_ohne_root_ubuntu_und_python() {
+                let (wurzel, mut einrichtung) = einrichtung("abbruch", vec![("python3 -c", 1, "")]);
+                einrichtung.root = || false;
+                fs::write(wurzel.join("etc/os-release"), "NAME=Debian\n").expect("os-release");
+                let mut aus = Vec::new();
+                assert_eq!(einrichtung.ausfuehren(false, &mut aus).expect("Lauf"), 2);
+                assert_eq!(String::from_utf8(aus).expect("Text"), "Abbruch: Die Einrichtung läuft als root, Der Rechner läuft mit Ubuntu, Python ist mindestens 3.12\n");
+                assert!(Einrichtungslage { root: true, ubuntu: true, python: true }.broken().is_empty());
+            }
+
+            #[test]
+            fn einrichten_geht_jeden_schritt() {
+                let (wurzel, einrichtung) = einrichtung("voll", vec![("id ", 1, ""), ("systemctl is-enabled", 0, ""), ("ufw status", 0, "Status: active\n"), ("sh -c curl -fsSL", 1, "")]);
+                einrichtung.pakete().expect("Pakete");
+                einrichtung.benutzer().expect("Benutzer");
+                einrichtung.code_einspielen().expect("Code");
+                einrichtung.rust().expect("Rust");
+                einrichtung.uv().expect("uv");
+                let fehler = einrichtung.claude().expect_err("Claude scheitert in der Attrappe");
+                assert!(fehler.starts_with("sh -c curl -fsSL"), "{fehler}");
+                assert!(!wurzel.join("root/werft-claude").exists());
+                assert!(!einrichtung.code_anders());
+                match einrichtung.ordner() {
+                    Ok(()) => assert_eq!(fs::metadata(wurzel.join("srv/auftrag/entscheidung")).expect("Ordner").permissions().mode() & 0o7777, 0o2770),
+                    Err(grund) => assert!(!crate::Startpaket::als_root() && grund == "/srv/auftrag/entscheidung: Operation not permitted (os error 1)", "{grund}"),
+                }
+                assert_eq!(fs::metadata(wurzel.join("srv/pruef")).expect("Ordner").permissions().mode() & 0o7777, 0o750);
+                assert_eq!(fs::metadata(wurzel.join("srv/freigabe/.config/freigabe")).expect("Ordner").permissions().mode() & 0o7777, 0o700);
+                assert!(einrichtung.besitzer.0.borrow().contains(&(wurzel.join("srv/auftrag/entscheidung"), 903, 902)));
+                assert_eq!(fs::read_to_string(wurzel.join("opt/strecke/strecke.py")).expect("Code"), "neu\n");
+                assert!(!wurzel.join("opt/strecke/systemd").exists());
+                let aufrufe: Vec<String> = einrichtung.prozess.aufrufe.borrow().iter().map(|aufruf| aufruf.join(" ")).collect();
+                assert!(aufrufe.iter().any(|zeile| zeile.starts_with("apt-get install -y -q git curl")));
+                assert!(aufrufe.iter().any(|zeile| zeile.starts_with("useradd --system --home-dir /srv/freigabe")));
+                assert!(aufrufe.iter().any(|zeile| zeile == "usermod -aG pruef freigabe"));
+                assert!(aufrufe.iter().any(|zeile| zeile.starts_with("runuser -u vorschau -- env -i HOME=/srv/vorschau")));
+            }
+
+            #[test]
+            fn dienste_und_firewall_aus_den_einstellungen() {
+                let (wurzel, einrichtung) = einrichtung("dienste", vec![("ufw status", 0, "Status: active\n22/tcp ALLOW 10.1.2.0/24\n")]);
+                assert!(einrichtung.einheiten_anders());
+                einrichtung.einheiten().expect("Dienste");
+                assert_eq!(fs::read_to_string(wurzel.join("etc/systemd/system/pruef-seite.service")).expect("Einheit"), "[Unit]\n");
+                assert_eq!(fs::read_to_string(wurzel.join("etc/systemd/system/freigabe.service.d/werft-sperre.conf")).expect("Sperre"), "[Service]\nInaccessiblePaths=-/home/x\n");
+                assert!(wurzel.join("etc/systemd/system/werft-vorschau@.service").is_file());
+                assert!(einrichtung.firewall_fehlt());
+                einrichtung.firewall().expect("Firewall");
+                let aufrufe: Vec<String> = einrichtung.prozess.aufrufe.borrow().iter().map(|aufruf| aufruf.join(" ")).collect();
+                assert!(aufrufe.contains(&"ufw allow from 10.1.2.0/24 to any port 9001:9020 proto tcp comment werft 9001:9020".to_string()));
+                assert!(!aufrufe.iter().any(|zeile| zeile == "ufw --force enable"));
+                assert!(aufrufe.iter().any(|zeile| zeile.starts_with("systemctl enable --now pruef-seite.service pruef-lauf.timer")));
+            }
+
+            #[test]
+            fn einstellungen_werden_erkannt() {
+                let route = r#"[{"dst":"default","gateway":"192.168.178.1","dev":"eno1","protocol":"dhcp","prefsrc":"192.168.178.38","metric":100,"flags":[]}]"#;
+                let schnitt = r#"[{"ifindex":2,"ifname":"eno1","addr_info":[{"family":"inet","local":"192.168.178.38","prefixlen":24}]}]"#;
+                let einstellungen = Einrichtung::<Anlage, Uebergabe>::erkennen(route, schnitt).expect("erkannt");
+                assert_eq!(einstellungen.wert("adresse"), Some(&JsonWert::Text("192.168.178.38".into())));
+                assert_eq!(einstellungen.wert("netze"), Some(&JsonWert::Liste(vec![JsonWert::Text("192.168.178.0/24".into())])));
+                assert_eq!(Einrichtung::<Anlage, Uebergabe>::erkennen("", "").err().as_deref(), Some("Keine Standardroute gefunden. Ist der Rechner im Netz?"));
+                assert!(Einrichtung::<Anlage, Uebergabe>::erkennen(route, "[]").is_err());
+                let (wurzel, einrichtung) = einrichtung("erkennen", vec![("ip -4 -j route", 0, route), ("ip -4 -j addr", 0, schnitt)]);
+                fs::remove_file(wurzel.join(Ort::EINSTELLUNGEN.trim_start_matches('/'))).expect("weg");
+                assert!(einrichtung.einstellungen_fehlen());
+                einrichtung.einstellungen_anlegen().expect("angelegt");
+                assert_eq!(einrichtung.einstellungen().wert("adresse"), Some(&JsonWert::Text("192.168.178.38".into())));
+                assert_eq!(fs::metadata(wurzel.join("etc/werft/einstellungen.json")).expect("Datei").permissions().mode() & 0o7777, 0o644);
+            }
+
+            #[test]
+            fn befehle_im_register() {
+                assert!(Werft::suchen("aktualisieren").is_some() && Werft::suchen("installieren").is_some());
+                assert!(Werft.broken().is_empty());
+                let mut aus = Vec::new();
+                assert_eq!(crate::AktualisierungBefehl::installieren(&["--nein".into()], &mut aus).err().as_deref(), Some("Aufruf: werft installieren [--pruefen]"));
+                assert_eq!(crate::AktualisierungBefehl::aktualisieren(&["x".into()], &mut aus).err().as_deref(), Some("Aufruf: werft aktualisieren"));
             }
         }
 
