@@ -595,6 +595,8 @@ class Briefkasten(Storage):
 
     def briefe(self):
         for pfad in sorted(self.ordner.glob("*.json")):
+            if pfad.name.startswith("."):
+                continue
             try:
                 daten = json.loads(pfad.read_text())
             except (OSError, ValueError):
@@ -743,17 +745,17 @@ class Stand(Storage):
         return dict(self.daten.get(kennung, {}))
 
     def offen(self, kennung):
-        return self.projekt(kennung).get("status") in self.OFFEN
+        eintrag = self.projekt(kennung)
+        return eintrag.get("status") in self.OFFEN or (eintrag.get("status") == "gescheitert"
+                                                      and bool(eintrag.get("zusammen")))
 
     def streichen(self, kennung):
-        if kennung in self.daten:
-            del self.daten[kennung]
-            zwischen = Ort.STAND.with_suffix(".tmp")
-            zwischen.write_text(json.dumps(self.daten, ensure_ascii=False, indent=1))
-            zwischen.chmod(0o644)
-            os.replace(zwischen, Ort.STAND)
+        self.aendern(lambda frisch: frisch.pop(kennung, None))
 
     def setzen(self, kennung, eintrag):
+        self.aendern(lambda frisch: frisch.__setitem__(kennung, dict(eintrag, zeit=time.time())))
+
+    def aendern(self, wie):
         griff = os.open(Ort.STAND.with_suffix(".lock"), os.O_RDONLY | os.O_CREAT, 0o644)
         try:
             fcntl.flock(griff, fcntl.LOCK_EX)
@@ -763,7 +765,7 @@ class Stand(Storage):
                 frisch = {}
             except (OSError, ValueError):
                 frisch = dict(self.daten)
-            frisch[kennung] = dict(eintrag, zeit=time.time())
+            wie(frisch)
             self.daten = frisch
             zwischen = Ort.STAND.with_name(f".stand-{os.getpid()}.tmp")
             zwischen.write_text(json.dumps(self.daten, ensure_ascii=False, indent=1))
@@ -3145,17 +3147,30 @@ class Lauf(Domain):
 
     HEILEN = 60 * 60
 
+    def eingeschaetzt_heilen(self, kennung, laufend):
+        if laufend.get("status") == "prüft":
+            if time.time() - float(laufend.get("zeit") or 0) < self.HEILEN:
+                return
+            laufend.update(status="eingeschätzt", einschaetzung={"status": "gescheitert",
+                                                                  "grund": "Die Einschätzung wurde unterbrochen."})
+            self.sichern(kennung, laufend)
+        self.tagebuch.schreiben("auftrag", "Einschätzung hing, der Auftrag wird ohne sie gebaut", kennung)
+        self.auftrag_freigeben({"projekt": kennung, "regeln": True})
+
     def heilen(self):
         offen = {str((brief or {}).get("projekt")) for _, brief in Briefkasten(Ort.VORSCHLAEGE).briefe()}
         for projekt in Projekt.alle():
             _, laufend = self.auftrag(projekt.kennung)
+            if laufend and laufend.get("status") in ("prüft", "eingeschätzt"):
+                self.eingeschaetzt_heilen(projekt.kennung, laufend)
+                continue
             if not laufend or laufend.get("status") != "veröffentlicht gerade" or projekt.kennung in offen:
                 continue
             teil = laufend["teile"][laufend["aktuell"]]
             gesendet = float(teil.get("gesendet") or laufend.get("zeit") or 0)
             stand = Stand().projekt(projekt.kennung)
             eigen = stand.get("auftrag") == laufend.get("id")
-            if time.time() - gesendet < self.HEILEN or (eigen and stand.get("status") in Stand.OFFEN):
+            if time.time() - gesendet < self.HEILEN or (eigen and Stand().offen(projekt.kennung)):
                 continue
             if eigen and float(stand.get("zeit") or 0) > gesendet:
                 self.tagebuch.schreiben("auftrag", "Rückmeldung der Freigabe fehlte, aus ihrem Stand nachgeholt",
@@ -3428,6 +3443,7 @@ class Lauf(Domain):
     ERLEDIGT = 10
     WARTESCHLANGE = 20
     aktiv = None
+    KURZ = 60
     AKTIV = ("neu", "baut", "veröffentlicht gerade", "pausiert")
     FREIGABE_FEHLER = 3
     FREIGABE_PAUSE = 2 * 60 * 60
@@ -3555,6 +3571,9 @@ class Lauf(Domain):
         kennung = str(brief.get("projekt", ""))
         if not Projekt.bekannt(kennung):
             return
+        if not brief.get("ok") and not brief.get("auftrag"):
+            self.zustand.setzen(kennung, dict(Zustand().projekt(kennung), ki_offen=True))
+            return
         if brief.get("ok"):
             projekt = Projekt(kennung)
             _, offen = self.auftrag(kennung)
@@ -3628,6 +3647,7 @@ class Lauf(Domain):
 
     def bauen(self, projekt):
         while True:
+            self.wuensche(nur_schnell=True)
             eintrag, auftrag = self.auftrag(projekt.kennung)
             if not auftrag or auftrag.get("status") not in ("neu", "baut", "pausiert"):
                 return
@@ -3682,12 +3702,18 @@ class Lauf(Domain):
             self.tagebuch.schreiben("auftrag", f"{modell.capitalize()} baut Teil "
                                                f"{auftrag['aktuell'] + 1} von {len(auftrag['teile'])}"
                                                f" (Versuch {teil.get('versuche', 0) + 1})", projekt.kennung)
+            beginn = time.time()
             try:
                 ergebnis = self.ki.bauen(projekt, auftrag["text"], teil["text"], teil.get("versuche", 0),
                                          teil.get("grund", ""), teil.get("bericht", ""), modell)
             except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
                 self.log(f"Bau gescheitert: {fehler!r}")
-                ergebnis = {"status": "fertig", "name": "", "patch": False, "gruen": False, "grund": str(fehler)}
+                ergebnis = {"status": "aufgeschoben", "grund": f"Der Bau ließ sich nicht ausführen: {str(fehler)[:300]}"}
+            if ergebnis and ergebnis["status"] != "aufgeschoben" and not ergebnis.get("gruen") \
+                    and time.time() - beginn < self.KURZ:
+                ergebnis = {"status": "aufgeschoben",
+                            "grund": f"Der Bau endete nach wenigen Sekunden ohne Ergebnis: "
+                                     f"{str(ergebnis.get('grund', ''))[:300]}"}
             if ergebnis is None or ergebnis["status"] == "aufgeschoben":
                 vorher = auftrag.get("grund", "")
                 teil["status"] = "wartet"
@@ -3910,10 +3936,41 @@ class Freigabe(Domain):
             self.wiederaufnehmen()
         return 0
 
+    HAENGT = 3 * 3600
+
+    def nachholen(self, projekt, eintrag):
+        if not eintrag.get("zusammen"):
+            _, github = self.werkzeuge(projekt)
+            pr = github("GET", f"/pulls/{eintrag['pr']}")
+            if not pr.get("merged") or not pr.get("merge_commit_sha"):
+                Stand().setzen(projekt.kennung, dict(eintrag, status="wartet", meldung=""))
+                self.automatisch(projekt)
+                return
+            eintrag = dict(eintrag, zusammen=pr["merge_commit_sha"])
+        self.tagebuch.schreiben("freigabe", f"{projekt.titel} {eintrag.get('version')}: ist schon auf GitHub, "
+                                            f"Veröffentlichen wird nachgeholt", projekt.kennung)
+        try:
+            self.veroeffentlichen(projekt, eintrag)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
+            Stand().setzen(projekt.kennung, dict(Stand().projekt(projekt.kennung), status="gescheitert",
+                                                 meldung=str(fehler)[:600]))
+            self.log(f"Nachholen {projekt.kennung} gescheitert: {fehler}")
+            return
+        self.zurueckmelden(projekt, eintrag, True, "")
+
     def wiederaufnehmen(self):
         for projekt in Projekt.alle():
             eintrag = Stand().projekt(projekt.kennung)
-            if eintrag.get("status") != "wartet" or not eintrag.get("pr") or not eintrag.get("sha"):
+            if not eintrag.get("pr") or not eintrag.get("sha"):
+                continue
+            haengt = eintrag.get("status") == "läuft" and time.time() - float(eintrag.get("zeit") or 0) > self.HAENGT
+            if haengt or (eintrag.get("status") == "gescheitert" and eintrag.get("zusammen")):
+                try:
+                    self.nachholen(projekt, eintrag)
+                except (RuntimeError, OSError, subprocess.SubprocessError, KeyError) as fehler:
+                    self.log(f"Nachholen {projekt.kennung} gescheitert: {fehler}")
+                continue
+            if eintrag.get("status") != "wartet":
                 continue
             self.tagebuch.schreiben("freigabe", f"{projekt.titel} {eintrag.get('version')}: Warten auf die "
                                                 f"GitHub-Prüfung wieder aufgenommen", projekt.kennung)
@@ -3933,6 +3990,7 @@ class Freigabe(Domain):
         self.tagebuch.schreiben("projekt", f"Arbeitskopie und Freigabe-Stand entfernt ({zahl} Ordner)", kennung)
 
     def bearbeiten(self, pfad, brief, register):
+        beginn = time.time()
         try:
             if brief and brief.get("art") == "entfernen" and "entfernen" in register:
                 register["entfernen"](str(brief.get("projekt", "")))
@@ -3949,9 +4007,13 @@ class Freigabe(Domain):
             self.log(text)
             self.tagebuch.schreiben("freigabe", text, projekt)
             self.melder.senden(f"Tower: Problem bei {projekt or 'der Freigabe'}", text, "high", "warning")
-            if projekt and Stand().projekt(projekt):
-                Stand().setzen(projekt, dict(Stand().projekt(projekt), meldung=str(fehler)[:600]))
-            if (brief or {}).get("art") in ("neu", "nacharbeit") and brief.get("auftrag") and Projekt.bekannt(projekt):
+            vorschlag = Stand().projekt(projekt) if Projekt.bekannt(projekt) else {}
+            schon = vorschlag.get("pr") and vorschlag.get("auftrag") == (brief or {}).get("auftrag") \
+                and float(vorschlag.get("zeit") or 0) >= beginn
+            if projekt and vorschlag:
+                Stand().setzen(projekt, dict(vorschlag, meldung=str(fehler)[:600]))
+            if (brief or {}).get("art") in ("neu", "nacharbeit") and brief.get("auftrag") and Projekt.bekannt(projekt) \
+                    and not schon:
                 self.zurueckmelden(Projekt(projekt), {"auftrag": brief["auftrag"], "version": ""}, False,
                                    f"Der Vorschlag ließ sich nicht auf den aktuellen Stand von GitHub anwenden, "
                                    f"baue auf dem neuen Stand weiter: {str(fehler)[:1200]}")
@@ -4104,8 +4166,10 @@ class Freigabe(Domain):
                     try:
                         self.veroeffentlichen(projekt, eintrag)
                     except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
-                        Stand().setzen(projekt.kennung, dict(eintrag, status="gescheitert", meldung=str(fehler)[:600]))
-                        self.zurueckmelden(projekt, eintrag, False, f"Veröffentlichen gescheitert: {fehler}")
+                        jetzt = Stand().projekt(projekt.kennung)
+                        Stand().setzen(projekt.kennung, dict(jetzt, status="gescheitert", meldung=str(fehler)[:600]))
+                        if not jetzt.get("zusammen"):
+                            self.zurueckmelden(projekt, eintrag, False, f"Veröffentlichen gescheitert: {fehler}")
                         raise
                     self.zurueckmelden(projekt, eintrag, True, "")
                     return
@@ -4187,10 +4251,15 @@ class Freigabe(Domain):
         git, github = self.werkzeuge(projekt)
         Stand().setzen(projekt.kennung, dict(eintrag, status="läuft", meldung="Wird veröffentlicht …"))
         paket = eintrag.get("paket", True)
-        zusammen = github("PUT", f"/pulls/{eintrag['pr']}/merge", {
-            "merge_method": "squash", "sha": eintrag["sha"],
-            "commit_title": f"{projekt.titel} {self.etikett(eintrag['version'], paket)}: {eintrag['titel']} "
-                            f"(#{eintrag['pr']})"})
+        if eintrag.get("zusammen"):
+            zusammen = {"sha": eintrag["zusammen"]}
+        else:
+            zusammen = github("PUT", f"/pulls/{eintrag['pr']}/merge", {
+                "merge_method": "squash", "sha": eintrag["sha"],
+                "commit_title": f"{projekt.titel} {self.etikett(eintrag['version'], paket)}: {eintrag['titel']} "
+                                f"(#{eintrag['pr']})"})
+            Stand().setzen(projekt.kennung, dict(eintrag, status="läuft", meldung="Wird veröffentlicht …",
+                                                 zusammen=zusammen["sha"]))
         if projekt.selbst:
             if paket:
                 self.release(projekt, github, eintrag, zusammen["sha"])
@@ -4208,7 +4277,11 @@ class Freigabe(Domain):
         git("checkout", "--quiet", "--detach", zusammen["sha"])
         git("clean", "-fdq")
         umgebung = dict(os.environ, CARGO_REGISTRY_TOKEN=self.schluessel(projekt, "crates-token"))
-        self.befehl.ausfuehren(["cargo", "publish", "--workspace", "--no-verify"], git.ordner, umgebung, zeit=3600)
+        try:
+            self.befehl.ausfuehren(["cargo", "publish", "--workspace", "--no-verify"], git.ordner, umgebung, zeit=3600)
+        except RuntimeError as fehler:
+            if "already exists" not in str(fehler) and "already uploaded" not in str(fehler):
+                raise
         Tresor().bestaetigen(projekt.kennung, "crates-token", f"von crates.io angenommen ({eintrag['version']} veröffentlicht)")
         self.release(projekt, github, eintrag, zusammen["sha"])
         Stand().setzen(projekt.kennung, dict(eintrag, status="veröffentlicht", meldung=""))

@@ -1,5 +1,16 @@
 # Changelog
 
+## Fehlerjagd Python-Werft und Seite (2026-12-10)
+
+- Sicherheit: Freigabe und Seite lesen Berichte und die CLAUDE.md eines Repos nur ohne Symlink und nur unterhalb des erwarteten Ordners; Schlüssel werden in Tagebuch und PR-Text geschwärzt; Lesezugriffe der Seite nur aus dem eigenen Netz; `.github`-Schutz prüft die tatsächlich geänderten Pfade.
+- Behoben: Absturz beim Übernehmen eines Regel-Vorschlags (`regelwerk` ist eine Eigenschaft); ein Fehler in einem Brief stoppt die anderen nicht mehr.
+- Behoben: hängende Zustände. „prüft“ und „eingeschätzt“ werden nach Unterbrechung ohne Rückfrage gebaut; „läuft“ beim Veröffentlichen wird nach 3 Stunden nachgeholt, ohne den Teil neu zu bauen; nach dem Merge wird nur noch Veröffentlichen wiederholt.
+- Behoben: Bauschleife ohne Kosten (fehlendes `claude`, ungültiger Schlüssel, volle Platte) pausiert jetzt statt endlos neu zu versuchen; Abbrechen wirkt schon vor dem nächsten Bauversuch.
+- Behoben: Freigabe meldet bei GitHub-Fehlern keinen falschen Fehlschlag mehr, wenn der PR schon offen ist; gescheiterte Reparatur ohne Auftrag wird beim nächsten Lauf wieder versucht.
+- Behoben: Zustand und Stand werden unter Sperre frisch gelesen geändert; halbe Brief-Dateien werden nicht mehr gelesen; unlesbare Projektliste wird nicht überschrieben.
+- Behoben: gescheiterte Momentaufnahme und Roadmap laufen erst bei neuem Stand wieder; Fehlerspur ohne Hashes und Zeiten; Console rechnet im Abrechnungszeitraum.
+- Seite: Regel-Knöpfe werden spätestens nach 10 Minuten wieder frei; Anfragen verschiedener Projekte brechen sich nicht mehr gegenseitig ab.
+
 ## 0.1.31 (2026-12-10)
 
 - Der Status liefert jetzt alle Bereiche: Fassung, Tagebuch, Gespräch, KI-Verlauf, Tresor mit Console-Schlüsseln und Besitzern, Gesamtwerte und Anweisungen.

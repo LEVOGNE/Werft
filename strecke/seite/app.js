@@ -2944,6 +2944,7 @@ class TowerView extends View {
   }
 
   static ASK = 90000;
+  static RULES_HOLD = 600000;
 
   draft(kennung) {
     if (!this.drafts.has(kennung)) this.drafts.set(kennung, { edits: new Map(), adds: new Map(), editing: null });
@@ -2992,7 +2993,7 @@ class TowerView extends View {
     const vorschlag = project.regeln.vorschlag;
     const chip = (action, text, primary = false) => Dom.el('button', { class: `setup__chip${primary ? ' setup__chip--primary' : ''}`, type: 'button', dataset: { action }, text });
     const sent = this.rulesSent.get(project.kennung);
-    if (sent && sent.mark !== TowerView.rulesMark(project)) this.rulesSent.delete(project.kennung);
+    if (sent && (sent.mark !== TowerView.rulesMark(project) || Date.now() - sent.zeit > TowerView.RULES_HOLD)) this.rulesSent.delete(project.kennung);
     else if (sent) return [Dom.el('div', { class: 'rules__note' }, [Dom.el('strong', { text: 'Wartet auf den Tower …' }), Dom.el('span', { class: 'setup__meta', text: TowerView.RULES_WAIT[sent.art] })])];
     if (vorschlag && vorschlag.status === 'läuft') return [Dom.el('div', { class: 'rules__note' }, [Dom.el('strong', { text: 'Sonnet sortiert die Regeln gerade ein …' }), Dom.el('span', { class: 'setup__meta', text: 'Das dauert ein paar Minuten. Du siehst das Ergebnis hier, bevor es gilt.' })])];
     if (vorschlag && vorschlag.status === 'vorschlag') {
@@ -3190,8 +3191,8 @@ class TowerView extends View {
     if (!project || target.hasAttribute('aria-busy') || this.rulesSent.has(project.kennung)) return;
     target.setAttribute('aria-busy', 'true');
     try {
-      await this.app.api.post(`/regeln/${art}`, { projekt: project.kennung, art: `regeln-${art}` }, { key: `regeln-${art}` });
-      this.rulesSent.set(project.kennung, { art, mark: TowerView.rulesMark(project) });
+      await this.app.api.post(`/regeln/${art}`, { projekt: project.kennung, art: `regeln-${art}` }, { key: `regeln-${art}:${project.kennung}` });
+      this.rulesSent.set(project.kennung, { art, mark: TowerView.rulesMark(project), zeit: Date.now() });
       this.app.ui.toast.show(message, 'success');
       this.redraw();
     } finally {
@@ -3614,7 +3615,7 @@ class TowerView extends View {
     }
     target.setAttribute('aria-busy', 'true');
     try {
-      await this.app.api.post('/auftrag', { projekt: project.kennung, text }, { key: 'auftrag' });
+      await this.app.api.post('/auftrag', { projekt: project.kennung, text }, { key: `auftrag:${project.kennung}` });
       this.orders.delete(project.kennung);
       this.queue(project);
       this.app.ui.toast.show('Sonnet schätzt den Auftrag ein, danach wird er von selbst gebaut.', 'success');
@@ -3628,7 +3629,7 @@ class TowerView extends View {
     if (!project || target.hasAttribute('aria-busy')) return;
     target.setAttribute('aria-busy', 'true');
     try {
-      await this.app.api.post(`/auftrag/${art}`, { projekt: project.kennung, art: `auftrag-${art}`, regeln: rules }, { key: 'auftrag-entscheiden' });
+      await this.app.api.post(`/auftrag/${art}`, { projekt: project.kennung, art: `auftrag-${art}`, regeln: rules }, { key: `auftrag-entscheiden:${project.kennung}` });
       this.queue(project);
       this.app.ui.toast.show(art === 'bauen' ? (rules ? 'Regel wird angepasst, der Auftrag ist freigegeben.' : 'Freigegeben. Opus plant beim nächsten grünen Lauf.') : 'Verworfen.', 'success');
     } finally {
@@ -3641,7 +3642,7 @@ class TowerView extends View {
     if (!project || target.hasAttribute('aria-busy')) return;
     target.setAttribute('aria-busy', 'true');
     try {
-      await this.app.api.post('/auftrag/abbrechen', { projekt: project.kennung }, { key: 'auftrag-abbrechen' });
+      await this.app.api.post('/auftrag/abbrechen', { projekt: project.kennung }, { key: `auftrag-abbrechen:${project.kennung}` });
       this.queue(project);
       this.app.ui.toast.show('Der Auftrag wird abgebrochen.', 'success');
     } finally {
@@ -3654,7 +3655,7 @@ class TowerView extends View {
     if (!project || target.hasAttribute('aria-busy')) return;
     target.setAttribute('aria-busy', 'true');
     try {
-      await this.app.api.post(path, { projekt: project.kennung, art }, { key: art });
+      await this.app.api.post(path, { projekt: project.kennung, art }, { key: `${art}:${project.kennung}` });
       this.app.ui.toast.show(message, 'success');
     } finally {
       target.removeAttribute('aria-busy');
@@ -3666,7 +3667,7 @@ class TowerView extends View {
     if (!project || target.hasAttribute('aria-busy')) return;
     target.setAttribute('aria-busy', 'true');
     try {
-      await this.app.api.post('/moment', { projekt: project.kennung }, { key: 'moment' });
+      await this.app.api.post('/moment', { projekt: project.kennung }, { key: `moment:${project.kennung}` });
       this.app.ui.toast.show('Sonnet liest das ganze Projekt neu. Das dauert ein paar Minuten.', 'success');
     } catch (failure) {
       target.removeAttribute('aria-busy');
