@@ -3333,6 +3333,7 @@ impl Modelltafel {
         ("gespraech", "sonnet"),
         ("einschaetzung", "sonnet"),
         ("moment", "sonnet"),
+        ("moment_nachtrag", "haiku"),
         ("roadmap", "sonnet"),
         ("regeln", "sonnet"),
         ("reparatur", "sonnet"),
@@ -22531,8 +22532,8 @@ mod tests {
             #[test]
             fn modelltafel_ist_wortgleich_mit_python() {
                 let python = python_aufgaben();
-                assert_eq!(python.len(), 13, "Python baut über die Leiter und hat keine Aufgabe bauen");
-                assert_eq!(Modelltafel::AUFGABEN.len(), 14, "Rust hat zusätzlich genau die Aufgabe bauen");
+                assert_eq!(python.len(), 14, "Python baut über die Leiter und hat keine Aufgabe bauen");
+                assert_eq!(Modelltafel::AUFGABEN.len(), 15, "Rust hat zusätzlich genau die Aufgabe bauen");
                 let rust: Vec<(String, String)> =
                     Modelltafel::AUFGABEN.iter().filter(|(aufgabe, _)| *aufgabe != "bauen").map(|(aufgabe, modell)| ((*aufgabe).to_owned(), (*modell).to_owned())).collect();
                 assert_eq!(rust, python);
