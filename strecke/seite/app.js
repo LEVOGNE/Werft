@@ -3406,7 +3406,7 @@ class TowerView extends View {
     const order = project.auftrag;
     const plan = project.roadmap && project.roadmap.plan;
     if (order) {
-      const states = { 'prüft': 'wird eingeschätzt', 'eingeschätzt': 'wartet auf dein Okay', neu: 'freigegeben', baut: 'wird gebaut', 'veröffentlicht gerade': 'wird veröffentlicht', pausiert: 'pausiert' };
+      const states = { 'prüft': 'wird eingeschätzt', 'eingeschätzt': 'eingeschätzt, wird gleich gebaut', neu: 'freigegeben', baut: 'wird gebaut', 'veröffentlicht gerade': 'wird veröffentlicht', pausiert: 'pausiert' };
       const parts = order.teile || [];
       return [
         this.goal(order),

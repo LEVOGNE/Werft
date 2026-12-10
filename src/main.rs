@@ -9755,7 +9755,7 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
             if code == 1 && (neu || eintrag.feld("ki_offen").is_some_and(KiKasse::wahr)) {
                 if Stand::oeffnen(&self.ki.orte.stand).offen(&kennung) {
                     eintrag.setzen("ki_offen", JsonWert::Wahrheit(true));
-                    self.eintragen("ki", "wartet, bis du über den offenen Vorschlag entschieden hast", &kennung);
+                    self.eintragen("ki", "wartet, bis der offene Vorschlag veröffentlicht ist", &kennung);
                 } else {
                     self.ki_einsetzen(projekt, &text, &mut eintrag, neu);
                 }
@@ -27508,7 +27508,7 @@ mod tests {
                 assert!(a.lauf.ki.ki.fragen().iter().all(|frage| !frage.2.contains("Du sortierst einen roten Bericht")), "keine Hilfe, solange ein Vorschlag offen ist");
                 let eintrag = zustand(&a, "rep");
                 assert_eq!(feld(&eintrag, "ki_offen"), "true");
-                assert!(tagebuch(&a).contains("wartet, bis du über den offenen Vorschlag entschieden hast"));
+                assert!(tagebuch(&a).contains("wartet, bis der offene Vorschlag veröffentlicht ist"));
                 a.lauf.einer(&projekt, false);
                 let eintrag = zustand(&a, "rep");
                 assert_eq!((feld(&eintrag, "code").as_str(), feld(&eintrag, "rot_spur").as_str(), feld(&eintrag, "ki_offen").as_str()), ("0", "fehlt", "fehlt"));

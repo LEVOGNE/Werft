@@ -3689,7 +3689,7 @@ class Lauf(Domain):
             if code == 1 and (neu or eintrag.get("ki_offen")):
                 if Stand().offen(projekt.kennung):
                     eintrag["ki_offen"] = True
-                    self.tagebuch.schreiben("ki", "wartet, bis du über den offenen Vorschlag entschieden hast",
+                    self.tagebuch.schreiben("ki", "wartet, bis der offene Vorschlag veröffentlicht ist",
                                             projekt.kennung)
                 else:
                     self.ki_einsetzen(projekt, text, eintrag, neu)
