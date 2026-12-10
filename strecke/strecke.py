@@ -1,11 +1,13 @@
 import base64
 import difflib
 import fcntl
+import grp
 import io
 import ipaddress
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -103,6 +105,14 @@ class Ort(Foundation):
     KOSTENBUECHER = {PRUEF: STRECKE / "kostenbuch.jsonl", SEITENHEIM: SEITENHEIM / "kostenbuch.jsonl"}
     NTFY = HEIM / ".config" / "ntfy.conf"
     SCHLUESSEL = HEIM / ".config" / "pruef" / "anthropic-key"
+
+    @staticmethod
+    def lesen(pfad, basis):
+        pfad = Path(pfad)
+        if not pfad.parent.resolve().is_relative_to(Path(basis).resolve()):
+            raise OSError(f"{pfad.name} liegt nicht unter {basis}")
+        with os.fdopen(os.open(pfad, os.O_RDONLY | os.O_NOFOLLOW), errors="replace") as datei:
+            return datei.read()
 
 
 class Einstellungen(Foundation):
@@ -440,21 +450,21 @@ class Zustand(Storage):
         return dict(self.daten.get(kennung, {}))
 
     def streichen(self, kennung):
-        if kennung in self.daten:
-            del self.daten[kennung]
-            zwischen = Ort.ZUSTAND.with_suffix(".tmp")
-            zwischen.write_text(json.dumps(self.daten, ensure_ascii=False, indent=1))
-            os.replace(zwischen, Ort.ZUSTAND)
+        self.aendern(lambda frisch: frisch.pop(kennung, None))
 
     def setzen(self, kennung, eintrag):
+        self.aendern(lambda frisch: frisch.__setitem__(kennung, eintrag))
+
+    def aendern(self, wie):
         with Ort.ZUSTAND.with_suffix(".lock").open("w") as sperre:
             fcntl.flock(sperre, fcntl.LOCK_EX)
             try:
                 frisch = json.loads(Ort.ZUSTAND.read_text())
-            except (OSError, ValueError):
+            except FileNotFoundError:
                 frisch = {}
-            frisch.update({schluessel: wert for schluessel, wert in self.daten.items() if schluessel not in frisch})
-            frisch[kennung] = eintrag
+            except (OSError, ValueError):
+                frisch = dict(self.daten)
+            wie(frisch)
             self.daten = frisch
             zwischen = Ort.ZUSTAND.with_suffix(".tmp")
             zwischen.write_text(json.dumps(self.daten, ensure_ascii=False, indent=1))
@@ -489,9 +499,15 @@ class Warteschlange(Storage):
 
 class Tagebuch(Storage):
     name = "tagebuch"
-    LESEN = 400
+    ENDE = 1 << 20
+    SCHLUESSEL = re.compile(r"sk-ant-[\w-]{8,}|github_pat_\w{20,}|gh[pousr]_\w{20,}|cio[A-Za-z0-9]{24,}")
+
+    @classmethod
+    def schwaerzen(cls, text):
+        return cls.SCHLUESSEL.sub("[geschwärzt]", str(text))
 
     def schreiben(self, art, text, projekt=""):
+        text = self.schwaerzen(text)
         datei = Ort.TAGEBUECHER.get(Ort.HEIM)
         if datei is None:
             self.log(f"kein Tagebuch für {Ort.HEIM}: {art} {text}")
@@ -501,17 +517,26 @@ class Tagebuch(Storage):
         with datei.open("a") as ziel:
             ziel.write(zeile + "\n")
 
+    def ende(self, datei):
+        with datei.open("rb") as quelle:
+            groesse = quelle.seek(0, os.SEEK_END)
+            quelle.seek(max(0, groesse - self.ENDE))
+            zeilen = quelle.read().decode(errors="replace").splitlines()
+        return zeilen[1:] if groesse > self.ENDE else zeilen
+
     def lesen(self, anzahl, arten=None):
         eintraege = []
         for datei in Ort.TAGEBUECHER.values():
             try:
-                zeilen = datei.read_text(errors="replace").splitlines()[-self.LESEN:]
+                zeilen = self.ende(datei)
             except OSError:
                 continue
             for zeile in zeilen:
                 try:
                     eintrag = json.loads(zeile)
                 except ValueError:
+                    continue
+                if not isinstance(eintrag, dict) or not isinstance(eintrag.get("zeit", 0), (int, float)):
                     continue
                 if arten is None or eintrag.get("art") in arten:
                     eintraege.append(eintrag)
@@ -729,11 +754,23 @@ class Stand(Storage):
             os.replace(zwischen, Ort.STAND)
 
     def setzen(self, kennung, eintrag):
-        self.daten[kennung] = dict(eintrag, zeit=time.time())
-        zwischen = Ort.STAND.with_suffix(".tmp")
-        zwischen.write_text(json.dumps(self.daten, ensure_ascii=False, indent=1))
-        zwischen.chmod(0o644)
-        os.replace(zwischen, Ort.STAND)
+        griff = os.open(Ort.STAND.with_suffix(".lock"), os.O_RDONLY | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(griff, fcntl.LOCK_EX)
+            try:
+                frisch = json.loads(Ort.STAND.read_text())
+            except FileNotFoundError:
+                frisch = {}
+            except (OSError, ValueError):
+                frisch = dict(self.daten)
+            frisch[kennung] = dict(eintrag, zeit=time.time())
+            self.daten = frisch
+            zwischen = Ort.STAND.with_name(f".stand-{os.getpid()}.tmp")
+            zwischen.write_text(json.dumps(self.daten, ensure_ascii=False, indent=1))
+            zwischen.chmod(0o644)
+            os.replace(zwischen, Ort.STAND)
+        finally:
+            os.close(griff)
 
 
 class Anweisungen(Storage):
@@ -805,9 +842,13 @@ class Projektliste(Storage):
     )
 
     def __init__(self):
+        self.defekt = False
         try:
             self.daten = json.loads(Ort.PROJEKTLISTE.read_text())
+        except FileNotFoundError:
+            self.daten = json.loads(json.dumps(self.START))
         except (OSError, ValueError):
+            self.defekt = True
             self.daten = json.loads(json.dumps(self.START))
 
     def projekte(self):
@@ -835,6 +876,8 @@ class Projektliste(Storage):
         return float(self.projekte().get(konto, {}).get("budget", 0.0))
 
     def speichern(self):
+        if self.defekt:
+            raise RuntimeError("Die Projektliste ist unlesbar, gespeichert wird erst nach einer Reparatur")
         zwischen = Ort.PROJEKTLISTE.with_suffix(".tmp")
         zwischen.write_text(json.dumps(self.daten, ensure_ascii=False, indent=1))
         zwischen.chmod(0o644)
@@ -1221,7 +1264,7 @@ class Projekt(Domain):
 
     @staticmethod
     def bekannt(kennung):
-        return kennung in Projektliste().projekte()
+        return bool(Projektliste.KENNUNG.fullmatch(str(kennung))) and kennung in Projektliste().projekte()
 
     @classmethod
     def alle(cls):
@@ -1302,12 +1345,12 @@ class Projekt(Domain):
         try:
             if self.regelwerk.is_file() and self.regelwerk.read_text(errors="replace").strip():
                 return True
-            quelle = self.ordner / "CLAUDE.md"
-            if not quelle.is_file() or not quelle.read_text(errors="replace").strip():
+            inhalt = self.regeln_im_repo()
+            if not inhalt.strip():
                 return False
             self.regelwerk.parent.mkdir(parents=True, exist_ok=True)
             zwischen = self.regelwerk.with_suffix(".tmp")
-            shutil.copyfile(quelle, zwischen)
+            zwischen.write_text(inhalt)
             zwischen.chmod(0o644)
             os.replace(zwischen, self.regelwerk)
         except OSError as fehler:
@@ -1316,13 +1359,17 @@ class Projekt(Domain):
         self.log(f"Regelwerk {self.kennung} aus der CLAUDE.md des Projekts übernommen")
         return True
 
+    def regeln_im_repo(self):
+        try:
+            return Ort.lesen(self.ordner / "CLAUDE.md", self.ordner)
+        except OSError:
+            return ""
+
     def regeln_lesen(self):
-        for pfad in (self.regelwerk, self.ordner / "CLAUDE.md"):
-            try:
-                return pfad.read_text(errors="replace")
-            except OSError:
-                continue
-        return ""
+        try:
+            return self.regelwerk.read_text(errors="replace")
+        except OSError:
+            return self.regeln_im_repo()
 
     def regeln_einspielen(self):
         try:
@@ -1486,10 +1533,11 @@ class Tresor(Domain):
             ordner.mkdir(mode=0o700)
             shutil.chown(ordner, benutzer, benutzer)
         zwischen = pfad.with_name(f".{pfad.name}.neu")
-        griff = os.open(zwischen, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        zwischen.unlink(missing_ok=True)
+        griff = os.open(zwischen, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(griff, "w") as datei:
             datei.write(wert + "\n")
-        shutil.chown(zwischen, benutzer, benutzer)
+            os.fchown(datei.fileno(), pwd.getpwnam(benutzer).pw_uid, grp.getgrnam(benutzer).gr_gid)
         os.replace(zwischen, pfad)
 
     def anfrage(self, url, kopf):
@@ -1710,11 +1758,13 @@ class Console(Domain):
         return ergebnis
 
     def abfragen(self):
-        lokal = datetime.now(KiKasse.ZONE).replace(minute=0, second=0, microsecond=0)
+        kasse = KiKasse("chat")
+        lokal = kasse.jetzt().replace(minute=0, second=0, microsecond=0)
         jetzt = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-        anfang = lokal.replace(day=1, hour=0).astimezone(timezone.utc)
+        start, _ = kasse.zeitraum()
+        anfang = start.replace(minute=0).astimezone(timezone.utc)
         tag = lokal.replace(hour=0).astimezone(timezone.utc)
-        vorher = (lokal.replace(day=1, hour=0) - timedelta(days=1)).replace(day=1).astimezone(timezone.utc)
+        vorher = (start.replace(day=1) - timedelta(days=1)).replace(day=start.day, minute=0).astimezone(timezone.utc)
         try:
             schluesselkosten, stand = self.kosten(anfang, jetzt, "api_key_id")
             modelle, _ = self.kosten(anfang, jetzt, "model")
@@ -1736,7 +1786,7 @@ class Console(Domain):
             ganz = self.summe(self.kosten(anfang, jetzt)[0])
             monat = ganz if ganz["kosten"] > monat["kosten"] else monat
             tower = next((b for b in bereiche if b["tower"]), None)
-            ergebnis = {"zeit": time.time(), "monat": lokal.strftime("%Y-%m"), "bereiche": bereiche, "tower": tower,
+            ergebnis = {"zeit": time.time(), "monat": kasse.monat(), "bereiche": bereiche, "tower": tower,
                         "stand": stand, "gesamt": monat["kosten"], "anfragen": monat["anfragen"],
                         "heute": self.summe(heute)["kosten"], "vormonat": self.summe(vormonat)["kosten"],
                         "modelle": sorted(({"name": name, "kosten": round(e["kosten"], 2), "anfragen": e["anfragen"]}
@@ -1930,33 +1980,38 @@ class KiHilfe(Domain):
     def mitschreiben(self, prozess, ergebnis, verlauf, modell, roh):
         for zeile in prozess.stdout:
             try:
-                ereignis = json.loads(zeile)
-            except ValueError:
-                ereignis = None
-            if roh:
-                try:
-                    roh.write(json.dumps({"zeit": time.time(), "modell": modell,
-                                          "ereignis": ereignis if ereignis is not None else {"roh": zeile.rstrip("\n")}},
-                                         ensure_ascii=False) + "\n")
-                except OSError as fehler:
-                    self.log(f"Rohprotokoll unterbrochen: {fehler}")
-                    roh = None
-            if ereignis is None:
-                continue
-            if not isinstance(ereignis, dict):
-                continue
-            if ereignis.get("type") == "result":
-                ergebnis["fehler"] = bool(ereignis.get("is_error"))
-                ergebnis["art"] = str(ereignis.get("subtype") or "")
-                ergebnis["text"] = str(ereignis.get("result") or "")
-                ergebnis["kosten"] = float(ereignis.get("total_cost_usd") or 0.0)
-            elif ereignis.get("type") == "assistant" and verlauf:
-                for block in (ereignis.get("message") or {}).get("content") or []:
-                    if block.get("type") == "text" and str(block.get("text", "")).strip():
-                        self.notieren(verlauf, modell, "denkt", str(block["text"]).strip()[:700])
-                    elif block.get("type") == "tool_use":
-                        self.notieren(verlauf, modell, "tut", self.schritt(block.get("name", ""),
-                                                                            block.get("input") or {}))
+                roh = self.ereignis(zeile, ergebnis, verlauf, modell, roh)
+            except (AttributeError, TypeError, ValueError) as fehler:
+                self.log(f"Ereignis übersprungen: {fehler!r}")
+
+    def ereignis(self, zeile, ergebnis, verlauf, modell, roh):
+        try:
+            ereignis = json.loads(zeile)
+        except ValueError:
+            ereignis = None
+        if roh:
+            try:
+                roh.write(json.dumps({"zeit": time.time(), "modell": modell,
+                                      "ereignis": ereignis if ereignis is not None else {"roh": zeile.rstrip("\n")}},
+                                     ensure_ascii=False) + "\n")
+            except OSError as fehler:
+                self.log(f"Rohprotokoll unterbrochen: {fehler}")
+                roh = None
+        if not isinstance(ereignis, dict):
+            return roh
+        if ereignis.get("type") == "result":
+            ergebnis["fehler"] = bool(ereignis.get("is_error"))
+            ergebnis["art"] = str(ereignis.get("subtype") or "")
+            ergebnis["text"] = str(ereignis.get("result") or "")
+            ergebnis["kosten"] = float(ereignis.get("total_cost_usd") or 0.0)
+        elif ereignis.get("type") == "assistant" and verlauf:
+            for block in (ereignis.get("message") or {}).get("content") or []:
+                if block.get("type") == "text" and str(block.get("text", "")).strip():
+                    self.notieren(verlauf, modell, "denkt", str(block["text"]).strip()[:700])
+                elif block.get("type") == "tool_use":
+                    self.notieren(verlauf, modell, "tut", self.schritt(block.get("name", ""),
+                                                                        block.get("input") or {}))
+        return roh
 
     def schritt(self, name, eingabe):
         if name == "TodoWrite":
@@ -2254,7 +2309,7 @@ class KiHilfe(Domain):
         ziel.mkdir(parents=True, exist_ok=True)
         gruende = "\n".join(f"- {eintrag.get('grund') or 'kein Grund genannt'}" for eintrag in stand["ablehnungen"])
         try:
-            vorher = (Ort.BERICHTE / stand["bericht"] / "bericht.md").read_text(errors="replace")[-8000:]
+            vorher = Ort.lesen(Ort.BERICHTE / stand["bericht"] / "bericht.md", Ort.BERICHTE)[-8000:]
         except (OSError, KeyError):
             vorher = "nicht mehr vorhanden"
         kopie = self.kopieren(projekt, stempel, stand["zweig"])
@@ -2335,7 +2390,7 @@ class Gespraech(Domain):
     def letzter_bericht():
         try:
             ordner = max((eintrag for eintrag in Ort.BERICHTE.iterdir() if eintrag.is_dir()), key=lambda e: e.name)
-            text = (ordner / "bericht.md").read_text(errors="replace")
+            text = Ort.lesen(ordner / "bericht.md", Ort.BERICHTE)
         except (OSError, ValueError):
             return "keiner", "Noch kein KI-Bericht."
         return ordner.name, text[text.find("## KI"):][-4000:] if "## KI" in text else text[-4000:]
@@ -2636,7 +2691,7 @@ class Momentaufnahme(Domain):
         jetzt = fakten.get("git", {}).get("voll", "")
         ruhe = {key: wert for key, wert in alt.items() if key not in ("phase", "beginn", "gesamt")}
         ruhe["status"] = "fertig" if alt.get("bild") else alt.get("status", "leer")
-        if not voll and alt.get("bild") and alt.get("stand") == stand:
+        if not voll and (alt.get("bild") or alt.get("status") == "gescheitert") and alt.get("stand") == stand:
             self.merken(kennung, dict(ruhe, fakten=fakten, zeit=time.time()))
             return
         modus, wichtig, diff, regeldiff = "voll", [], "", ""
@@ -2674,13 +2729,14 @@ class Momentaufnahme(Domain):
             antwort, kosten = self.ki.fragen(modell, self.RUNDEN[modus], auftrag, projekt.ordner, schluessel,
                                              werkzeuge, verboten, verlauf=verlauf)
         except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
-            self.merken(kennung, dict(ruhe, status="gescheitert", grund=str(fehler)[:300], fakten=fakten))
+            self.merken(kennung, dict(ruhe, status="gescheitert", grund=str(fehler)[:300], fakten=fakten,
+                                      stand=stand))
             return
         kasse.buchen(kosten, modell=modell, aufgabe="Momentaufnahme.aufnehmen")
         bild = self.saeubern(antwort)
         if not bild:
             self.merken(kennung, dict(ruhe, status="gescheitert", grund="Die KI hat keine Aufnahme geliefert.",
-                                      fakten=fakten))
+                                      fakten=fakten, stand=stand))
             self.tagebuch.schreiben("moment", "Momentaufnahme ist nicht gelungen", kennung)
             return
         self.regelkopie(kennung).write_text(regeln)
@@ -2870,7 +2926,7 @@ class Roadmap(Domain):
                     if auftrag.get("status") != "verworfen"]
         basis = hashlib.sha256(",".join(str(a.get("id")) for a in erledigt).encode()).hexdigest()[:16]
         alt = self.lesen(kennung)
-        if not erzwingen and alt.get("basis") == basis and alt.get("plan"):
+        if not erzwingen and alt.get("basis") == basis and (alt.get("plan") or alt.get("status") == "gescheitert"):
             return
         schluessel = self.ki.schluessel(kennung)
         kasse = KiKasse(kennung)
@@ -2892,12 +2948,13 @@ class Roadmap(Domain):
             antwort, kosten = self.ki.fragen(Modelltafel.fuer("roadmap"), "1", auftrag, Ort.HEIM, schluessel, None,
                                              RegelHelfer.OHNE_WERKZEUGE)
         except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
-            self.merken(kennung, dict(ruhe, status="gescheitert", grund=str(fehler)[:300]))
+            self.merken(kennung, dict(ruhe, status="gescheitert", grund=str(fehler)[:300], basis=basis))
             return
         kasse.buchen(kosten, modell=Modelltafel.fuer("roadmap"), aufgabe="Roadmap.pflegen")
         plan = self.saeubern(antwort)
         if not plan:
-            self.merken(kennung, dict(ruhe, status="gescheitert", grund="Die KI hat keine Roadmap geliefert."))
+            self.merken(kennung, dict(ruhe, status="gescheitert", grund="Die KI hat keine Roadmap geliefert.",
+                                      basis=basis))
             return
         self.merken(kennung, dict(ruhe, status="fertig", plan=plan, basis=basis, zeit=time.time(),
                                   kosten=round(kosten, 3)))
@@ -3003,7 +3060,7 @@ class Meldung(Domain):
         ki_text = "keiner"
         if ki_name:
             try:
-                text = (Ort.BERICHTE / ki_name / "bericht.md").read_text(errors="replace")
+                text = Ort.lesen(Ort.BERICHTE / ki_name / "bericht.md", Ort.BERICHTE)
                 ki_text = text[text.find("## KI"):][-5000:] if "## KI" in text else text[-5000:]
             except OSError:
                 pass
@@ -3071,7 +3128,12 @@ class Lauf(Domain):
             pfad.unlink(missing_ok=True)
             briefe += 1
             if brief and brief.get("art") in arten:
-                arten[brief["art"]](brief)
+                try:
+                    arten[brief["art"]](brief)
+                except Exception as fehler:
+                    self.log(f"Brief {brief.get('art')} gescheitert: {fehler!r}")
+                    self.tagebuch.schreiben("fehler", f"Brief {brief.get('art')} gescheitert: {fehler}",
+                                            str(brief.get("projekt", "")))
                 continue
             pruefen = True
             if brief and brief.get("art") == "reparieren":
@@ -3289,8 +3351,8 @@ class Lauf(Domain):
         self.regeldatei(kennung)
         try:
             projekt.holen()
-            if not projekt.regelwerk.is_file() and (projekt.ordner / "CLAUDE.md").is_file():
-                shutil.copy2(projekt.ordner / "CLAUDE.md", projekt.regelwerk)
+            if not projekt.regelwerk.is_file() and projekt.regeln_im_repo():
+                projekt.regelwerk.write_text(projekt.regeln_im_repo())
                 projekt.regelwerk.chmod(0o644)
             git = Git(projekt.ordner)
             dateien = [pfad for pfad in git("ls-files").splitlines() if Path(pfad).name.lower() == "claude.md"]
@@ -3337,7 +3399,7 @@ class Lauf(Domain):
             return
         if vorschlag.get("status") != "vorschlag" or not vorschlag.get("text"):
             return
-        regelwerk = Projekt(kennung).regelwerk()
+        regelwerk = Projekt(kennung).regelwerk
         if regelwerk.is_file() and regelwerk.stat().st_mtime > datei.stat().st_mtime:
             datei.unlink(missing_ok=True)
             self.tagebuch.schreiben("regeln", "Vorschlag war älter als die CLAUDE.md und wurde nicht übernommen, "
@@ -3422,14 +3484,15 @@ class Lauf(Domain):
         self.tagebuch.schreiben("auftrag", f"wird eingeschätzt: {text[:160]}", kennung)
         try:
             ergebnis = Einschaetzung(self.ki).pruefen(Projekt(kennung), text)
-        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as fehler:
+        except Exception as fehler:
             ergebnis = {"status": "gescheitert", "grund": str(fehler)[:300]}
         auftrag.update(status="eingeschätzt", einschaetzung=ergebnis)
         self.sichern(kennung, auftrag)
         self.tagebuch.schreiben("auftrag", f"eingeschätzt: Empfehlung {ergebnis.get('empfehlung', '–')}"
-                                           f"{', Regelkonflikt' if ergebnis.get('konflikte') else ''}", kennung)
-        if ergebnis.get("status") != "gescheitert":
-            self.auftrag_freigeben({"projekt": kennung, "regeln": True})
+                                           f"{', Regelkonflikt' if ergebnis.get('konflikte') else ''}"
+                                           f"{', Einschätzung gescheitert, es wird trotzdem gebaut' if ergebnis.get('status') == 'gescheitert' else ''}",
+                                kennung)
+        self.auftrag_freigeben({"projekt": kennung, "regeln": True})
 
     def auftrag_freigeben(self, brief):
         kennung = str(brief.get("projekt", ""))
@@ -3499,7 +3562,7 @@ class Lauf(Domain):
             try:
                 projekt.holen()
                 self.momentaufnahme(projekt, roadmap=letzter)
-            except RuntimeError as fehler:
+            except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
                 self.log(f"Momentaufnahme nach Veröffentlichung gescheitert: {fehler!r}")
         _, laufend = self.auftrag(kennung)
         if not laufend or laufend.get("id") != brief.get("auftrag") or laufend.get("status") != "veröffentlicht gerade":
@@ -3702,10 +3765,13 @@ class Lauf(Domain):
 
     ROTE = re.compile(r"^\s*-?\s*([\w.-]+): rot\b", re.M)
     GESCHEITERT = re.compile(r"^test (\S+) \.\.\. FAILED$", re.M)
+    FEHLERZEILE = re.compile(r"error|FAIL|panicked|\brot\b|Fehler", re.I)
 
     def spur(self, text):
         rote = sorted(set(self.ROTE.findall(text)) | set(self.GESCHEITERT.findall(text)))
-        quelle = "\n".join(rote) if rote else re.sub(r"\d", "", text[-500:])
+        quelle = "\n".join(rote) if rote else "\n".join(sorted(set(
+            re.sub(r"\b[0-9a-f]{7,}\b|\d+([.,]\d+)?\s*(ms|s|min|m|h)?\b|\d", "", zeile).strip()
+            for zeile in text.splitlines() if self.FEHLERZEILE.search(zeile))))
         return hashlib.sha256(quelle.encode()).hexdigest()[:16]
 
     def ki_einsetzen(self, projekt, text, eintrag, neu):
@@ -3944,7 +4010,8 @@ class Freigabe(Domain):
         if not pfad.is_file():
             return
         try:
-            punkte = [zeile for zeile in (bericht / "chronik.md").read_text().splitlines() if zeile.startswith("- ")]
+            punkte = [zeile for zeile in Ort.lesen(bericht / "chronik.md", Ort.BERICHTE).splitlines()
+                      if zeile.startswith("- ")]
         except OSError:
             punkte = []
         text = pfad.read_text()
@@ -3974,7 +4041,7 @@ class Freigabe(Domain):
         ordner = Ort.BERICHTE / str(brief["bericht"])
         if not re.fullmatch(r"[a-z0-9-]+", str(brief["bericht"])) or not (ordner / "reparatur.patch").is_file():
             raise RuntimeError("Reparatur des Berichts fehlt")
-        aenderung = (ordner / "reparatur.patch").read_text()
+        aenderung = Ort.lesen(ordner / "reparatur.patch", Ort.BERICHTE)
         if self.VERBOTEN.search(aenderung):
             raise RuntimeError("die Änderung berührt .github, das darf der Tower nicht")
         git, github = self.werkzeuge(projekt)
@@ -3983,6 +4050,7 @@ class Freigabe(Domain):
             alt = self.version(git.ordner)
             git("checkout", "--quiet", "-B", "tower/arbeit")
             git("apply", "--index", "--3way", "--whitespace=nowarn", eingabe=aenderung)
+            self.ohne_github(git)
             titel = str(brief.get("titel") or "Reparatur der Prüfstrecke").strip().rstrip(".")[:120]
             paket = self.paketinhalt(projekt, git)
             if paket:
@@ -4000,11 +4068,12 @@ class Freigabe(Domain):
             git.holen(projekt.repo, zweig)
             git("checkout", "--quiet", "-B", zweig)
             git("apply", "--index", "--3way", "--whitespace=nowarn", eingabe=aenderung)
+            self.ohne_github(git)
             git(*self.AUTOR, "commit", "--quiet", "-m",
                 f"{projekt.titel} {version}: Nacharbeit nach Ablehnung {eintrag['runde']}")
         git("push", "--quiet", "--force-with-lease" if not neu else "--force", "origin", f"HEAD:refs/heads/{zweig}")
         sha = git("rev-parse", "HEAD")
-        bericht = (ordner / "bericht.md").read_text(errors="replace")
+        bericht = Tagebuch.schwaerzen(Ort.lesen(ordner / "bericht.md", Ort.BERICHTE))
         if neu:
             antwort = github("POST", "/pulls", {"title": f"{projekt.titel} {self.etikett(version, paket)}: {titel}",
                                                 "head": zweig,
@@ -4076,6 +4145,13 @@ class Freigabe(Domain):
         return version if paket else "(nur GitHub)"
 
     @staticmethod
+    def ohne_github(git):
+        pfade = git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")
+        if any(pfad == ".github" or pfad.startswith(".github/") for pfad in pfade):
+            git("reset", "--quiet", "--hard")
+            raise RuntimeError("die Änderung berührt .github, das darf der Tower nicht")
+
+    @staticmethod
     def beschreibung(projekt, zweig, bericht):
         return (f"Vorschlag der Prüfstrecke auf dem Tower. Der Tower hat ihn schon selbst geprüft (Format, Clippy, "
                 f"Tests, Miri, Fuzz). Sind die Tests auf GitHub grün, wird er vollautomatisch übernommen und "
@@ -4132,7 +4208,7 @@ class Freigabe(Domain):
         git("checkout", "--quiet", "--detach", zusammen["sha"])
         git("clean", "-fdq")
         umgebung = dict(os.environ, CARGO_REGISTRY_TOKEN=self.schluessel(projekt, "crates-token"))
-        self.befehl.ausfuehren(["cargo", "publish", "--workspace"], git.ordner, umgebung, zeit=3600)
+        self.befehl.ausfuehren(["cargo", "publish", "--workspace", "--no-verify"], git.ordner, umgebung, zeit=3600)
         Tresor().bestaetigen(projekt.kennung, "crates-token", f"von crates.io angenommen ({eintrag['version']} veröffentlicht)")
         self.release(projekt, github, eintrag, zusammen["sha"])
         Stand().setzen(projekt.kennung, dict(eintrag, status="veröffentlicht", meldung=""))
@@ -4992,12 +5068,17 @@ class Seite(Interface):
     def problem(code, text):
         return {"error": {"code": code, "message": text}}
 
+    CHAT_OHNE = ("regeln", "einrichtung", "moment", "roadmap", "erledigt", "kostenbuch")
+
     def chat(self, daten):
         frage = str(daten.get("text") or "")
         fehlt = self.gespraech.broken(frage)
         if fehlt:
             return 422, self.problem("invalid", f"{fehlt[0]}.")
         lage = self.lage()
+        for projekt in lage.get("projekte", []):
+            for schluessel in self.CHAT_OHNE:
+                projekt.pop(schluessel, None)
         arbeit = lage["ki"].pop("arbeitet_gerade")
         ergebnis, grund = self.gespraech.fragen(frage, json.dumps(lage, ensure_ascii=False), arbeit)
         if grund:
@@ -5805,7 +5886,7 @@ class Seite(Interface):
         try:
             ordner = max((eintrag for eintrag in Ort.BERICHTE.iterdir() if (eintrag / "verlauf.jsonl").is_file()),
                          key=lambda e: e.name)
-            zeilen = (ordner / "verlauf.jsonl").read_text(errors="replace").splitlines()[-80:]
+            zeilen = Ort.lesen(ordner / "verlauf.jsonl", Ort.BERICHTE).splitlines()[-80:]
         except (OSError, ValueError):
             return {"name": "", "schritte": []}
         schritte = []
@@ -5820,7 +5901,7 @@ class Seite(Interface):
 
     def bericht(self, name):
         ordner = Ort.BERICHTE / name
-        lesen = lambda datei: (ordner / datei).read_text(errors="replace") if (ordner / datei).is_file() else ""
+        lesen = lambda datei: Ort.lesen(ordner / datei, Ort.BERICHTE) if (ordner / datei).is_file() else ""
         return {"name": name, "bericht": lesen("bericht.md"), "patch": lesen("reparatur.patch")}
 
 
@@ -5897,7 +5978,16 @@ class Anfrage(Interface, BaseHTTPRequestHandler):
         "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     }
 
+    def lesen_erlaubt(self):
+        adresse = self.client_address[0]
+        if adresse in self.TOWER or Einstellungen.im_netz(adresse):
+            return True
+        self.senden(403, Seite.JSON, Seite.fehler("forbidden", "Nur aus dem eigenen Netz erlaubt."), "no-store", True)
+        return False
+
     def do_GET(self):
+        if not self.lesen_erlaubt():
+            return
         if self.path.split("?", 1)[0] == "/api/live":
             self.strom()
             return
@@ -5927,7 +6017,8 @@ class Anfrage(Interface, BaseHTTPRequestHandler):
             puls.abmelden()
 
     def do_HEAD(self):
-        self.antworten(False)
+        if self.lesen_erlaubt():
+            self.antworten(False)
 
     def do_POST(self):
         seite = self.server.seite

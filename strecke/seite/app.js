@@ -2318,7 +2318,10 @@ class TowerView extends View {
     if ((typing instanceof HTMLInputElement || typing instanceof HTMLTextAreaElement) && this.shell.contains(typing)) {
       if (!typing.dataset.waiting) {
         typing.dataset.waiting = 'true';
-        typing.addEventListener('blur', () => this.render(), { once: true, passive: true });
+        typing.addEventListener('blur', () => {
+          delete typing.dataset.waiting;
+          this.render();
+        }, { once: true, passive: true });
       }
       return;
     }
@@ -3682,7 +3685,7 @@ class TowerView extends View {
     ends.forEach((name) => target.addEventListener(name, release, { once: true, passive: true }));
     Animate.run(fill, [{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], { duration: TowerView.HOLD, easing: 'linear' }).then((done) => {
       ends.forEach((name) => target.removeEventListener(name, release));
-      if (done && target.isConnected) this.commands[target.dataset.hold](target);
+      if (done && target.isConnected) Promise.resolve(this.commands[target.dataset.hold](target)).catch((error) => this.app.ui.fail(error));
     });
   }
 
