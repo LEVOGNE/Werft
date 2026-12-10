@@ -2,6 +2,18 @@
  "zeit": 1796813400.0,
  "monat": "2026-12",
  "stand": "2026-12-09T10:30:00Z",
+ "gesamt": 12.5,
+ "anfragen": 40,
+ "heute": 1.25,
+ "vormonat": 30.0,
+ "modelle": [{"modell": "sonnet", "kosten": 10.0}],
+ "schluessel": [
+  {"name": "Tower", "hinweis": "sk-ant-api03-abcd...xyz12", "status": "active", "kosten": 2.5, "anfragen": 30},
+  {"name": "Projekt", "hinweis": "sk-ant-api03-proj…bc999", "status": "inactive", "kosten": 1.0, "anfragen": 5},
+  {"name": "Alt", "hinweis": "sk-ant-api03-zzzz...000000", "status": "inactive", "kosten": 0, "anfragen": 0},
+  {"name": "Neu", "status": "active"}
+ ],
+ "bereiche": [{"name": "tower", "kosten": 2.5}],
  "tower": {
   "kosten": 2.5,
   "name": "tower"

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.31 (2026-12-10)
+
+- Der Status liefert jetzt alle Bereiche: Fassung, Tagebuch, Gespräch, KI-Verlauf, Tresor mit Console-Schlüsseln und Besitzern, Gesamtwerte und Anweisungen.
+- Neu ist die Abfrage einzelner Berichte über `/api/bericht/<name>`. Unbekannte Berichte melden „Diesen Bericht gibt es nicht.“
+- Der Abrechnungszeitraum richtet sich nach Reset-Tag und Uhrzeit aus der Projektliste, auch über die Zeitumstellung hinweg.
+- Zeilenenden in Berichten werden einheitlich umgewandelt.
+
 ## 0.1.30 (2026-12-09)
 
 - Behoben: Beispieldaten für die Lage (Statusdatei, Projektregeln und Berichte) fehlten im Repository, weil `.gitignore` sie ausschloss. Sie werden jetzt mitgeführt.
@@ -21,6 +28,7 @@
 
 ## Unveröffentlicht
 
+- Die Seite in Rust liefert `GET /api/status` vollständig wie Python: zusätzlich `fassung`, `tagebuch`, `gespraech`, `ki.verlauf`, `tresor` (mit Console-Schlüsseln und Besitzern), `gesamt` (Console-Stand, Modellanteile, Kostenbuch, Abrechnungszeitraum) und `anweisungen`. Neu ist `GET /api/bericht/<name>` mit 404, wenn der Ordner fehlt. Neu in Rust: `Projektliste.abrechnung`, `KiKasse.zeitraum` (Reset-Tag und Uhrzeit, Zeitumstellung wie Python) und `Modelltafel::QUOTEN`. Tests: `tests::server` gegen von Python erzeugte Beispiele mit Gegenprobe für verdorbene Dateien, `tests/vergleich.test.mjs` vergleicht den ganzen Status und vorhandene wie fehlende Berichte. Die Prüfstatusdatei des Beispielprojekts kommt in den Tests aus `tests/beispiele/lage/projekt-status.json`, weil `target/`-Ordner in Arbeitskopien weggeräumt werden. Python läuft unverändert weiter.
 - Die Seite in Rust beantwortet `GET /api/status` mit der Lage (`Lage`, Schicht Schnittstelle): Tower-Zahlen und Dienste, je Projekt Einrichtung mit crates.io, Kasse, Hochrechnung, Kostenbuch, Ergebnis, Prüfungen, Auftrag, Regeln, Momentaufnahme, Roadmap, Sprache, Veröffentlichung, Vorschau, Gründung, Erledigtes und Warteschlange, dazu Freigaben und der KI-Block, mit Schlüsselreihenfolge und Zahlenformat wie `json.dumps(ensure_ascii=False)`. Neue Umgebungsvariable `WERFT_WURZEL` (nur für Tests). Tests: `tests::server` gegen ein von Python erzeugtes Beispiel (`tests/beispiele/lage`), `tests/vergleich.test.mjs` vergleicht beide Seiten. Python läuft unverändert weiter.
 - Behoben: `KiKasse.lage` liefert `woche` wie Python als `0` (Ganzzahl), wenn in der Woche kein Tag gebucht ist; der Test erwartet das Python-Format jetzt ohne Umschreiben.
 - Das Kostenbuch gibt es jetzt auch in Rust (`Kostenbuch`, Schicht Speicher). Es liest dieselben Dateien wie Python, merkt sich jede Datei, bis sich Größe oder Zeit ändern, und rechnet `bericht` (gesamt und je Projekt) und `hochrechnung` (je Projekt und Auftrag) mit denselben Zahlen wie Python. Kaputte oder fremde Zeilen werden übersprungen, nie ein Absturz. Python läuft unverändert weiter.

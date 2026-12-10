@@ -1,0 +1,316 @@
+{
+ "fassung": "5fb130d24dabaffa",
+ "tagebuch": [
+  {
+   "zeit": "09.12. 09:30",
+   "art": "freigabe",
+   "projekt": "beispiel",
+   "text": "0.2.1 veröffentlicht"
+  },
+  {
+   "zeit": "09.12. 09:13",
+   "art": "regeln",
+   "projekt": "beispiel",
+   "text": "Regeln übernommen"
+  },
+  {
+   "zeit": "09.12. 08:59",
+   "art": "kasse",
+   "projekt": "oelmuehle",
+   "text": "0,01 $ gebucht"
+  },
+  {
+   "zeit": "09.12. 08:40",
+   "art": "ki",
+   "projekt": "",
+   "text": "ohne Projekt"
+  },
+  {
+   "zeit": "09.12. 08:11",
+   "art": "anweisung",
+   "projekt": "",
+   "text": "Anweisung gespeichert"
+  },
+  {
+   "zeit": "09.12. 08:06",
+   "art": "lauf",
+   "projekt": "beispiel",
+   "text": "Prüflauf beendet: grün"
+  }
+ ],
+ "gespraech": [
+  {
+   "zeit": "09.12. 08:58",
+   "art": "du",
+   "projekt": "",
+   "text": "Und jetzt? Ölmühle – „gut“"
+  },
+  {
+   "zeit": "09.12. 09:00",
+   "art": "antwort",
+   "projekt": "",
+   "text": "Jetzt läuft alles."
+  }
+ ],
+ "tresor": {
+  "allgemein": [
+   {
+    "art": "anthropic-key",
+    "titel": "API-Schlüssel (KI)",
+    "vorhanden": true,
+    "zeit": "08.12. 04:20",
+    "ok": true,
+    "pruefung": "gültig"
+   },
+   {
+    "art": "admin-key",
+    "titel": "Admin-Schlüssel (Console)",
+    "vorhanden": false,
+    "zeit": "–",
+    "ok": null,
+    "pruefung": "fehlt noch"
+   },
+   {
+    "art": "github-token",
+    "titel": "GitHub-Token",
+    "vorhanden": false,
+    "zeit": "–",
+    "ok": null,
+    "pruefung": "fehlt noch"
+   },
+   {
+    "art": "crates-token",
+    "titel": "crates.io-Token",
+    "vorhanden": false,
+    "zeit": "–",
+    "ok": null,
+    "pruefung": "fehlt noch"
+   }
+  ],
+  "projekte": [
+   {
+    "kennung": "beispiel",
+    "titel": "Beispiel",
+    "github": "besitzer/beispiel",
+    "budget": 25.0,
+    "schluessel": [
+     {
+      "art": "github-token",
+      "titel": "GitHub-Token",
+      "vorhanden": true,
+      "zeit": "08.12. 07:06",
+      "ok": false,
+      "pruefung": "abgelehnt"
+     },
+     {
+      "art": "crates-token",
+      "titel": "crates.io-Token",
+      "vorhanden": false,
+      "zeit": "–",
+      "ok": null,
+      "pruefung": "fehlt noch"
+     },
+     {
+      "art": "anthropic-key",
+      "titel": "API-Schlüssel (KI)",
+      "vorhanden": true,
+      "zeit": "08.12. 09:53",
+      "ok": true,
+      "pruefung": "gültig"
+     }
+    ]
+   },
+   {
+    "kennung": "oelmuehle",
+    "titel": "Ölmühle Süd",
+    "github": "besitzer/oelmuehle",
+    "budget": 12.35,
+    "schluessel": [
+     {
+      "art": "github-token",
+      "titel": "GitHub-Token",
+      "vorhanden": false,
+      "zeit": "–",
+      "ok": null,
+      "pruefung": "fehlt noch"
+     },
+     {
+      "art": "crates-token",
+      "titel": "crates.io-Token",
+      "vorhanden": false,
+      "zeit": "–",
+      "ok": null,
+      "pruefung": "fehlt noch"
+     },
+     {
+      "art": "anthropic-key",
+      "titel": "API-Schlüssel (KI)",
+      "vorhanden": false,
+      "zeit": "–",
+      "ok": null,
+      "pruefung": "fehlt noch"
+     }
+    ]
+   }
+  ],
+  "chat_budget": 10.0,
+  "console": {
+   "zeit": "09.12. 11:50",
+   "fehler": "",
+   "stand": "2026-12-09 10:30",
+   "gesamt": 12.5,
+   "anfragen": 40,
+   "heute": 1.25,
+   "vormonat": 30.0,
+   "modelle": [
+    {
+     "modell": "sonnet",
+     "kosten": 10.0
+    }
+   ],
+   "schluessel": [
+    {
+     "name": "Tower",
+     "kosten": 2.5,
+     "anfragen": 30,
+     "gehoert": "allgemein"
+    },
+    {
+     "name": "Projekt",
+     "kosten": 1.0,
+     "anfragen": 5,
+     "gehoert": "Beispiel"
+    },
+    {
+     "name": "Neu",
+     "kosten": 0.0,
+     "anfragen": 0,
+     "gehoert": ""
+    }
+   ],
+   "bereiche": [
+    {
+     "name": "tower",
+     "kosten": 2.5
+    }
+   ],
+   "tower": {
+    "kosten": 2.5,
+    "name": "tower"
+   }
+  }
+ },
+ "gesamt": {
+  "budget": 200.0,
+  "reserviert": 37.35,
+  "frei": 162.65,
+  "verbraucht": 3.64,
+  "rest": 196.36,
+  "quelle": "Tower",
+  "stand": "09.12. 12:00",
+  "console": {
+   "ok": true,
+   "fehler": "",
+   "kosten": 2.5,
+   "bereich": "tower",
+   "bis": "11:30",
+   "abgefragt": "09.12. 11:50"
+  },
+  "modelle": {
+   "anteile": {
+    "sonnet": 66.7,
+    "opus": 33.3
+   },
+   "ziel": {
+    "haiku": 15,
+    "sonnet": 55,
+    "opus": 25,
+    "fable": 5
+   },
+   "bauten": 3
+  },
+  "kostenbuch": {
+   "gesamt": 2.5,
+   "seit": 1796805000.0,
+   "buchungen": 3,
+   "projekte": {
+    "beispiel": 2.5
+   },
+   "modelle": {
+    "claude-sonnet-5-5": 1.75,
+    "claude-opus-5-5": 0.75
+   },
+   "ziele": {
+    "start": 2.5
+   },
+   "zeitraeume": {
+    "2026-12": 2.5
+   },
+   "posten": [
+    {
+     "titel": "Startseite",
+     "abschnitt": 1,
+     "ziel": "start",
+     "betrag": 2.5,
+     "teile": [
+      [
+       1,
+       1.25
+      ],
+      [
+       2,
+       1.25
+      ]
+     ]
+    }
+   ]
+  },
+  "abrechnung": {
+   "tag": 1,
+   "uhrzeit": "00:00"
+  },
+  "beginn": "2026-12-01T00:00+01:00",
+  "ende": "2027-01-01T00:00+01:00"
+ },
+ "anweisungen": [
+  {
+   "id": "a1b2c3d4e5",
+   "text": "Immer kurz antworten.",
+   "zeit": "08.12. 04:20"
+  },
+  {
+   "id": "f6e5d4c3b2",
+   "text": "Keine Emojis.",
+   "zeit": "09.12. 05:20"
+  }
+ ],
+ "verlauf": {
+  "name": "beispiel-20261209-101010",
+  "schritte": [
+   {
+    "zeit": "09.12. 10:56",
+    "modell": "",
+    "art": "ende",
+    "text": "fertig"
+   },
+   {
+    "zeit": "09.12. 10:55",
+    "modell": "None",
+    "art": "tut",
+    "text": "42"
+   },
+   {
+    "zeit": "09.12. 10:54",
+    "modell": "sonnet",
+    "art": "denkt",
+    "text": "Lese die Tests"
+   },
+   {
+    "zeit": "09.12. 10:53",
+    "modell": "sonnet",
+    "art": "start",
+    "text": "Reparatur beginnt"
+   }
+  ]
+ }
+}

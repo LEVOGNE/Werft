@@ -1,0 +1,5 @@
+{
+ "_:anthropic-key": {"zeit": 1796700000.0, "ok": true, "pruefung": "gültig", "hinweis": "sk-ant-api03-abcdefgh|wxyz12"},
+ "beispiel:github-token": {"zeit": 1796710000.0, "ok": false, "pruefung": "abgelehnt"},
+ "beispiel:anthropic-key": {"zeit": 1796720000, "ok": true, "pruefung": "gültig", "hinweis": "sk-ant-api03-projekt1|abc999"}
+}
