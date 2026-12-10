@@ -2285,8 +2285,8 @@ class Gespraech(Domain):
         "eigenen Teststeuerung (Format, Clippy, Tests, Miri, Fuzzing). Bei neuem Rot sichtet Haiku, Sonnet "
         "repariert in einer Kopie unter /srv/pruef/ki, Opus übernimmt schwere oder unfertige Fälle. Ist eine "
         "Reparatur grün, legt ein festes Programm (der Briefträger) einen Pull Request mit neuer Version an. "
-        "Veröffentlicht wird nur, wenn der Nutzer auf der Seite Freigeben klickt, nie durch eine KI. Lehnt er "
-        "ab, arbeitet Opus weiter. Budget 50 $ im Monat, höchstens 5 Reparaturen am Tag. Kosten werden erst "
+        "Sind die GitHub-Checks grün, veröffentlicht er vollautomatisch, nie eine KI. Grenzen setzt nur das "
+        "Budget, das auf der Seite steht, es gibt keine Tagesgrenze für Reparaturen. Kosten werden erst "
         "gebucht, wenn ein KI-Schritt fertig ist, laufende Arbeit kostet also schon, steht aber noch nicht in "
         "der Kasse.\n\n"
         "Regeln für deine Antwort:\n"
@@ -2679,7 +2679,7 @@ class Momentaufnahme(Domain):
         kasse.buchen(kosten, modell=modell, aufgabe="Momentaufnahme.aufnehmen")
         bild = self.saeubern(antwort)
         if not bild:
-            self.merken(kennung, dict(ruhe, status="gescheitert", grund="Sonnet hat keine Aufnahme geliefert.",
+            self.merken(kennung, dict(ruhe, status="gescheitert", grund="Die KI hat keine Aufnahme geliefert.",
                                       fakten=fakten))
             self.tagebuch.schreiben("moment", "Momentaufnahme ist nicht gelungen", kennung)
             return
@@ -5054,7 +5054,7 @@ class Seite(Interface):
             return 422, self.problem("invalid", "Die CLAUDE.md ist leer oder zu lang.")
         Briefkasten(Ort.WUENSCHE).einwerfen({"art": art, "projekt": kennung, "text": text,
                                              "hinweis": str(daten.get("hinweis") or "").strip()[:2000]})
-        texte = {"regeln": "du lässt die CLAUDE.md von Opus prüfen und ins Tower-System einsortieren",
+        texte = {"regeln": "du lässt die CLAUDE.md von Sonnet prüfen und ins Tower-System einsortieren",
                  "regeln-uebernehmen": "du übernimmst die neue CLAUDE.md",
                  "regeln-verwerfen": "du verwirfst den Vorschlag für die CLAUDE.md",
                  "regeln-speichern": "du speicherst deine bearbeitete CLAUDE.md",

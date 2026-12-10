@@ -2191,7 +2191,7 @@ class TowerView extends View {
       'regeln.neu': (target) => this.edit(`neu|${target.dataset.ziel}`),
       'regeln.zuruecksetzen': () => this.reset(),
       'regeln.speichern': (target) => this.saveRules(target),
-      'regeln.ordnen': (target) => this.rulesRequest(target, 'ordnen', 'Opus sortiert die Regeln ein. Das dauert ein paar Minuten.'),
+      'regeln.ordnen': (target) => this.rulesRequest(target, 'ordnen', 'Sonnet sortiert die Regeln ein. Das dauert ein paar Minuten.'),
       'regeln.uebernehmen': (target) => this.rulesRequest(target, 'uebernehmen', 'Übernommen.'),
       'regeln.verwerfen': (target) => this.rulesRequest(target, 'verwerfen', 'Vorschlag verworfen.'),
       'regeln.helfen': (target) => this.consult(target),
@@ -2991,10 +2991,10 @@ class TowerView extends View {
     const sent = this.rulesSent.get(project.kennung);
     if (sent && sent.mark !== TowerView.rulesMark(project)) this.rulesSent.delete(project.kennung);
     else if (sent) return [Dom.el('div', { class: 'rules__note' }, [Dom.el('strong', { text: 'Wartet auf den Tower …' }), Dom.el('span', { class: 'setup__meta', text: TowerView.RULES_WAIT[sent.art] })])];
-    if (vorschlag && vorschlag.status === 'läuft') return [Dom.el('div', { class: 'rules__note' }, [Dom.el('strong', { text: 'Opus sortiert die Regeln gerade ein …' }), Dom.el('span', { class: 'setup__meta', text: 'Das dauert ein paar Minuten. Du siehst das Ergebnis hier, bevor es gilt.' })])];
+    if (vorschlag && vorschlag.status === 'läuft') return [Dom.el('div', { class: 'rules__note' }, [Dom.el('strong', { text: 'Sonnet sortiert die Regeln gerade ein …' }), Dom.el('span', { class: 'setup__meta', text: 'Das dauert ein paar Minuten. Du siehst das Ergebnis hier, bevor es gilt.' })])];
     if (vorschlag && vorschlag.status === 'vorschlag') {
       return [Dom.el('div', { class: 'rules__note rules__note--ready' }, [
-        Dom.el('strong', { text: 'Vorschlag von Opus liegt bereit' }),
+        Dom.el('strong', { text: 'Vorschlag von Sonnet liegt bereit' }),
         Dom.el('span', { class: 'setup__meta', text: (vorschlag.abschnitte || []).map((section) => `${section.titel} ${section.zeilen.length}`).join(' · ') }),
         ...(vorschlag.aenderungen || []).slice(0, 5).map((text) => Dom.el('span', { class: 'setup__meta', text: `· ${text}` })),
         Dom.el('span', { class: 'rules__actions' }, [chip('regeln.verwerfen', 'Verwerfen'), chip('regeln.uebernehmen', 'Übernehmen', true)])
@@ -3004,7 +3004,7 @@ class TowerView extends View {
     if (ordered) return failed;
     return [...failed, Dom.el('div', { class: 'rules__note' }, [
       Dom.el('strong', { text: 'Noch nicht im Tower-System' }),
-      Dom.el('span', { class: 'setup__meta', text: 'Opus sortiert alle Regeln einmal in die fünf Kästen. Nichts geht verloren, und du siehst das Ergebnis, bevor es gilt.' }),
+      Dom.el('span', { class: 'setup__meta', text: 'Sonnet sortiert alle Regeln einmal in die fünf Kästen. Nichts geht verloren, und du siehst das Ergebnis, bevor es gilt.' }),
       Dom.el('span', { class: 'rules__actions' }, [chip('regeln.ordnen', 'Einsortieren lassen', true)])
     ])];
   }
@@ -3172,7 +3172,7 @@ class TowerView extends View {
   }
 
   static RULES_WAIT = {
-    ordnen: 'Dein Auftrag ist angekommen. Opus beginnt mit dem Einsortieren, sobald der Tower frei ist.',
+    ordnen: 'Dein Auftrag ist angekommen. Sonnet beginnt mit dem Einsortieren, sobald der Tower frei ist.',
     uebernehmen: 'Wird übernommen, sobald der Tower frei ist.',
     verwerfen: 'Wird verworfen, sobald der Tower frei ist.'
   };
@@ -3288,7 +3288,7 @@ class TowerView extends View {
   intake(project, moment) {
     const progress = moment.fortschritt || { phase: moment.phase || 'holen', prozent: 2, gelesen: 0, gesamt: 1, schritt: '', sekunden: 0 };
     const current = TowerView.PHASES.findIndex(([key]) => key === progress.phase);
-    const detail = progress.phase === 'lesen' ? `${progress.gelesen} von ~${progress.gesamt} Dateien gelesen` : progress.phase === 'schreiben' ? 'Sonnet schreibt die Aufnahme' : progress.phase === 'zählen' ? 'Zeilen, Tests und Pakete werden gezählt' : 'Neuester Stand kommt von GitHub';
+    const detail = progress.phase === 'lesen' ? `${progress.gelesen} von ~${progress.gesamt} Dateien gelesen` : progress.phase === 'schreiben' ? 'Die KI schreibt die Aufnahme' : progress.phase === 'zählen' ? 'Zeilen, Tests und Pakete werden gezählt' : 'Neuester Stand kommt von GitHub';
     return Dom.el('div', { class: 'intake', role: 'status', 'aria-live': 'polite' }, [
       Dom.el('div', { class: 'intake__panel' }, [
         Dom.el('div', { class: 'intake__top' }, [
@@ -3362,7 +3362,7 @@ class TowerView extends View {
         ])] : [])
       ]),
       Dom.el('div', { class: 'moment__foot' }, [
-        Dom.el('span', { class: 'setup__meta', text: picture ? `${TowerView.LAST[moment.modus] ? TowerView.LAST[moment.modus](moment) : 'Sonnet'} · ${TowerView.money(moment.kosten)} · gesamt ${TowerView.money(moment.gesamtkosten ?? moment.kosten)}` : 'Sonnet liest einmal alles, danach nur Neues' }),
+        Dom.el('span', { class: 'setup__meta', text: picture ? `${TowerView.LAST[moment.modus] ? TowerView.LAST[moment.modus](moment) : 'Sonnet'} · ${TowerView.money(moment.kosten)} · gesamt ${TowerView.money(moment.gesamtkosten ?? moment.kosten)}` : 'Sonnet liest einmal alles, Haiku danach nur Neues' }),
         Dom.el('button', { class: 'setup__chip', type: 'button', dataset: { action: 'moment.aufnehmen' }, 'aria-busy': busy ? 'true' : null, text: 'Alles neu lesen' })
       ])
     ]);
@@ -3614,7 +3614,7 @@ class TowerView extends View {
       await this.app.api.post('/auftrag', { projekt: project.kennung, text }, { key: 'auftrag' });
       this.orders.delete(project.kennung);
       this.queue(project);
-      this.app.ui.toast.show('Sonnet schätzt den Auftrag ein. Gebaut wird erst nach deinem Okay.', 'success');
+      this.app.ui.toast.show('Sonnet schätzt den Auftrag ein, danach wird er von selbst gebaut.', 'success');
     } finally {
       target.removeAttribute('aria-busy');
     }
