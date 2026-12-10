@@ -176,7 +176,19 @@ class Pruefung:
         freigabe.wiederaufnehmen()
         return aufrufe == [("pub", "m1"), ("melden", True)]
 
+    def konsole_spanne(self):
+        konsole = self.m.Console.__new__(self.m.Console)
+        aufrufe = []
+        konsole.holen = lambda pfad, parameter: (aufrufe.append(dict(parameter)),
+                                                 {"data": [{"cost": {"amount": 100, "requests": 1}}], "has_more": False})[1]
+        utc = self.m.timezone.utc
+        summen, _ = konsole.kosten(self.m.datetime(2026, 10, 17, 8, tzinfo=utc), self.m.datetime(2026, 11, 17, 9, tzinfo=utc))
+        lesen = lambda text: self.m.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
+        laengste = max(lesen(a["ending_at"]) - lesen(a["starting_at"]) for a in aufrufe)
+        return laengste <= self.m.timedelta(days=31) and summen["gesamt"]["anfragen"] == len(aufrufe)
+
     def lauf(self):
+        self.fall("Console fragt nie mehr als 31 Tage auf einmal ab", self.konsole_spanne)
         self.fall("Hängendes Veröffentlichen nach Merge wird nur nachgeholt", self.haengendes_veroeffentlichen)
         self.fall("Halbe Brief-Zwischendatei wird nicht gelesen", self.briefkasten_punktdatei)
         self.fall("Stand: gestrichen bleibt weg, gemergt-gescheitert ist offen", self.stand)

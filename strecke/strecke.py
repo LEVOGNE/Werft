@@ -1708,10 +1708,23 @@ class Console(Domain):
     def zeit(punkt):
         return punkt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    SPANNE = timedelta(days=30)
+
     def kosten(self, anfang, ende, gruppe=None):
+        summen, stand = {}, None
+        while anfang < ende:
+            stueck = min(ende, anfang + self.SPANNE)
+            teil, neu = self.kosten_stueck(anfang, stueck, gruppe)
+            for kennung, eintrag in teil.items():
+                ziel = summen.setdefault(kennung, {"kosten": 0.0, "anfragen": 0})
+                ziel["kosten"] += eintrag["kosten"]
+                ziel["anfragen"] += eintrag["anfragen"]
+            stand = neu or stand
+            anfang = stueck
+        return summen, stand
+
+    def kosten_stueck(self, anfang, ende, gruppe):
         summen, seite, stand = {}, None, None
-        if anfang >= ende:
-            return summen, stand
         while True:
             parameter = [("starting_at", self.zeit(anfang)), ("ending_at", self.zeit(ende)), ("limit", "1000")] \
                 + ([("group_by[]", gruppe)] if gruppe else []) + ([("page", seite)] if seite else [])
