@@ -48,12 +48,29 @@ def umbiegen(modul):
     modul.Tower.naechster_lauf = lambda self: 1796900400.0
 
 
+def pflanzen():
+    ziel = WURZEL / "srv" / "pruef" / "projekte" / "beispiel" / "target" / "strecke" / "status.json"
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+    ziel.write_bytes((WURZEL.parent / "projekt-status.json").read_bytes())
+
+
+def schreiben(name, daten):
+    text = json.dumps(daten, ensure_ascii=False, indent=1)
+    (WURZEL.parent / name).write_text(text.replace(str(WURZEL), "@") + "\n")
+
+
 def main():
+    pflanzen()
     modul = laden()
     umbiegen(modul)
-    seite = modul.Seite(modul.Tower(), modul.Uhr(), None, None)
-    text = json.dumps(seite.lage(), ensure_ascii=False, indent=1)
-    (WURZEL.parent / "erwartet.json").write_text(text.replace(str(WURZEL), "@") + "\n")
+    modul.Ort.SEITE = WURZEL.parent / "seite-fehlt"
+    uhr = modul.Uhr()
+    tagebuch = modul.Tagebuch()
+    seite = modul.Seite(modul.Tower(), uhr, tagebuch, modul.Gespraech(None, tagebuch, uhr))
+    schreiben("erwartet.json", seite.lage())
+    status = seite.status()
+    schreiben("erwartet-status.json", {name: status[name] for name in ("fassung", "tagebuch", "gespraech", "tresor", "gesamt", "anweisungen")} | {"verlauf": status["ki"]["verlauf"]})
+    schreiben("erwartet-bericht.json", [seite.bericht(name) for name in ("beispiel-20261209-101010", "beispiel-20261208-090000")])
 
 
 main()

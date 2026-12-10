@@ -13,7 +13,7 @@ class Vergleich {
   static pythonPort = 8471;
   static rustPort = 8472;
   static ignored = new Set(['date', 'connection', 'keep-alive', 'transfer-encoding']);
-  static extra = ['/', '/index.html', '/kunden/42', '/kunden/42?x=1', '/app.js?v=1', '/app.js/', '//app.js', '/fehlt.css', '/api', '/api?x=1', '/api/', '/api/gibtsnicht', '/api/chat', '/api/auftrag/x', '/a%20b', '/%2e%2e/etc/passwd'];
+  static extra = ['/', '/index.html', '/kunden/42', '/kunden/42?x=1', '/app.js?v=1', '/app.js/', '//app.js', '/fehlt.css', '/api', '/api?x=1', '/api/', '/api/gibtsnicht', '/api/chat', '/api/auftrag/x', '/a%20b', '/%2e%2e/etc/passwd', '/api/bericht/beispiel-20261209-101010', '/api/bericht/beispiel-20261208-090000', '/api/bericht/gibt-es-nicht', '/api/bericht/Gross', '/api/bericht/a_b', '/api/bericht/', '/api/bericht/beispiel-20261209-101010?x=1'];
   static wrapper = [
     'import importlib.util, pathlib, sys',
     'spec = importlib.util.spec_from_file_location("strecke", sys.argv[1])',
@@ -48,6 +48,9 @@ class Vergleich {
     this.temp = mkdtempSync(join(tmpdir(), 'werft-vergleich-'));
     this.wurzel = join(this.temp, 'wurzel');
     cpSync(join(Vergleich.root, 'tests', 'beispiele', 'lage', 'wurzel'), this.wurzel, { recursive: true });
+    const status = join(this.wurzel, 'srv', 'pruef', 'projekte', 'beispiel', 'target', 'strecke');
+    mkdirSync(status, { recursive: true });
+    copyFileSync(join(Vergleich.root, 'tests', 'beispiele', 'lage', 'projekt-status.json'), join(status, 'status.json'));
   }
 
   check(name, ok, detail = '') {
@@ -205,6 +208,7 @@ class Vergleich {
     copy.tower.messung = '~';
     copy.tower.dienste = copy.tower.dienste.map((dienst) => dienst.titel);
     copy.ki.arbeitet_gerade = '~';
+    if (copy.gesamt?.quelle === 'Tower') copy.gesamt.stand = '~';
     return copy;
   }
 
@@ -215,13 +219,14 @@ class Vergleich {
     if (python.status !== 200 || rust.status !== 200) return;
     for (const name of ['content-type', 'cache-control', 'content-security-policy', 'x-frame-options']) this.check(`/api/status: Kopf ${name}`, python.headers[name] === rust.headers[name], `Python ${python.headers[name]}, Rust ${rust.headers[name]}`);
     const links = this.parse(python.body);
-    delete links.ki.verlauf;
     const rechts = this.parse(rust.body);
     const keys = Object.keys(rechts);
-    this.check('/api/status: Rust liefert die Schlüssel der Lage in der Reihenfolge von Python', JSON.stringify(keys) === JSON.stringify(Object.keys(links).filter((name) => keys.includes(name))) && keys.length === 5, `${keys}`);
-    const left = this.unify(Object.fromEntries(keys.map((name) => [name, links[name]])));
+    this.check('/api/status: Rust liefert alle Schlüssel in der Reihenfolge von Python', JSON.stringify(keys) === JSON.stringify(Object.keys(links)) && keys.length === 11, `Python ${Object.keys(links)}, Rust ${keys}`);
+    this.check('/api/status: ki endet mit dem Verlauf wie in Python', JSON.stringify(Object.keys(links.ki)) === JSON.stringify(Object.keys(rechts.ki)) && Object.keys(rechts.ki).at(-1) === 'verlauf', `Python ${Object.keys(links.ki)}, Rust ${Object.keys(rechts.ki)}`);
+    this.check('/api/status: Beispiel trägt Tagebuch, Gespräch, Verlauf, Tresor und Anweisungen', rechts.tagebuch.length > 0 && rechts.gespraech.length > 0 && rechts.ki.verlauf.schritte.length > 0 && rechts.tresor.console.schluessel.length > 0 && rechts.anweisungen.length > 0);
+    const left = this.unify(links);
     const right = this.unify(rechts);
-    for (const name of keys) {
+    for (const name of new Set([...Object.keys(links), ...keys])) {
       const eins = JSON.stringify(left[name]);
       const zwei = JSON.stringify(right[name]);
       this.check(`/api/status: ${name}`, eins === zwei, `\n  Python ${eins.slice(0, 1500)}\n  Rust   ${zwei.slice(0, 1500)}`);

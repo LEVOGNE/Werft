@@ -1,0 +1,12 @@
+[
+ {
+  "name": "beispiel-20261209-101010",
+  "bericht": "Bericht\n",
+  "patch": "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-fn main() {}\n+fn main() { println!(\"grün\"); }\n"
+ },
+ {
+  "name": "beispiel-20261208-090000",
+  "bericht": "Bericht\n",
+  "patch": ""
+ }
+]

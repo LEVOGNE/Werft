@@ -1,0 +1,9 @@
+{"zeit": 1796800000.5, "art": "lauf", "projekt": "beispiel", "text": "Prüflauf beendet: grün"}
+{"zeit": 1796800600.0, "art": "du", "projekt": "", "text": "Wie steht es?"}
+{"zeit": 1796800660.0, "art": "antwort", "projekt": "", "text": "Alles grün."}
+kaputt
+{"zeit": 1796801000.0, "art": "intern", "projekt": "", "text": "nicht zeigen"}
+{"zeit": 1796802000, "art": "ki", "text": "ohne Projekt"}
+{"zeit": 1796803000.0, "art": "neu", "projekt": "", "text": "neues Gespräch"}
+{"zeit": 1796803100.0, "art": "du", "projekt": "", "text": "Und jetzt? Ölmühle – „gut“"}
+{"zeit": 1796803150.0, "art": "kasse", "projekt": "oelmuehle", "text": "0,01 $ gebucht"}

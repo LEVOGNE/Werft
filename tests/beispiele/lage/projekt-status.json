@@ -1,0 +1,1 @@
+{"checks": {"format": {"result": "ok", "success_iso": "2026-12-09T10:15:00+01:00", "next_due": "jeder Lauf", "attempt_at": 1796800000.0}, "tests": {"result": "fail", "success_iso": null, "next_due": "jeder Lauf", "attempt_at": 1796800100.0}}}

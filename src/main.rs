@@ -966,6 +966,22 @@ impl Uhr {
         [Self::WINTERZEIT, Self::SOMMERZEIT].into_iter().map(|versatz| lokal - versatz).find(|utc| lokal - Self::versatz(*utc) == *utc).unwrap_or(lokal - Self::WINTERZEIT)
     }
 
+    fn wandzeit(tage: i64, sekunde: i64) -> (i64, i64) {
+        let tage = tage.clamp(Self::ERSTE.div_euclid(Self::TAG), Self::LETZTE.div_euclid(Self::TAG));
+        let lokal = tage * Self::TAG + sekunde.clamp(0, Self::TAG - 1);
+        [Self::SOMMERZEIT, Self::WINTERZEIT]
+            .into_iter()
+            .find(|versatz| Self::versatz(lokal - versatz) == *versatz)
+            .map_or((lokal - Self::WINTERZEIT, Self::WINTERZEIT), |versatz| (lokal - versatz, versatz))
+    }
+
+    fn isominute(tage: i64, sekunde: i64) -> String {
+        let (_, versatz) = Self::wandzeit(tage, sekunde);
+        let sekunde = sekunde.clamp(0, Self::TAG - 1);
+        let minuten = versatz / 60;
+        format!("{}T{:02}:{:02}{}{:02}:{:02}", Self::tagtext(tage), sekunde / 3_600, sekunde % 3_600 / 60, if minuten < 0 { '-' } else { '+' }, minuten.abs() / 60, minuten.abs() % 60)
+    }
+
     fn utc_text(sekunden: i64) -> String {
         let sekunden = sekunden.clamp(Self::ERSTE, Self::LETZTE);
         let (jahr, monat, tag) = Self::datum(sekunden.div_euclid(Self::TAG));
@@ -3347,6 +3363,7 @@ impl Modelltafel {
     const DANACH: &'static str = "opus";
     const START: &'static [(&'static str, usize)] = &[("klein", 0), ("mittel", 1), ("groß", 1)];
     const FABLE_QUOTE: f64 = 5.0;
+    const QUOTEN: &'static [(&'static str, i64)] = &[("haiku", 15), ("sonnet", 55), ("opus", 25), ("fable", 5)];
 
     fn bauer(versuche: i64, aufwand: &str, anteile: &[(String, f64)]) -> &'static str {
         let start = Self::START.iter().find(|(name, _)| *name == aufwand).map_or(1, |(_, stelle)| *stelle);
@@ -4285,13 +4302,11 @@ impl Zustand {
 }
 
 #[derive(Clone)]
-#[cfg_attr(not(test), expect(dead_code))]
 struct Tagebuch {
     ziel: Option<PathBuf>,
     quellen: Vec<PathBuf>,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Tagebuch {
     const LESEN: usize = 400;
     const KUERZE: usize = 4_000;
@@ -4485,6 +4500,8 @@ impl Projektliste {
     const CHAT_BUDGET: f64 = 10.0;
     const GESAMT: f64 = 200.0;
     const GESAMT_GRENZE: f64 = 10_000.0;
+    const ABRECHNUNG: (i64, &'static str) = (1, "00:00");
+    const ABRECHNUNGSTAGE: std::ops::RangeInclusive<i64> = 1..=28;
     const KNAPP: f64 = 1e-9;
     const RECHT: u32 = 0o644;
     const KENNUNG_LAENGE: usize = 40;
@@ -4648,6 +4665,33 @@ impl Projektliste {
 
     fn gesamt(&self) -> f64 {
         self.daten.feld("gesamt_budget").and_then(Self::zahl).unwrap_or_else(|| Self::GESAMT.max(self.reserviert(None)))
+    }
+
+    fn abrechnung(&self) -> (i64, String, i64) {
+        let wert = self.daten.feld("abrechnung");
+        let tag = match wert.and_then(|wert| wert.feld("tag")) {
+            Some(JsonWert::Ganz(ziffern)) => ziffern.parse::<i64>().ok().filter(|tag| (Self::ABRECHNUNGSTAGE).contains(tag)),
+            _ => None,
+        };
+        let uhrzeit = match wert.and_then(|wert| wert.feld("uhrzeit")) {
+            Some(JsonWert::Text(uhrzeit)) => Self::uhrzeit(uhrzeit).map(|sekunde| (uhrzeit.clone(), sekunde)),
+            _ => None,
+        };
+        match (tag, uhrzeit) {
+            (Some(tag), Some((uhrzeit, sekunde))) => (tag, uhrzeit, sekunde),
+            _ => (Self::ABRECHNUNG.0, Self::ABRECHNUNG.1.to_owned(), 0),
+        }
+    }
+
+    fn uhrzeit(text: &str) -> Option<i64> {
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        let [h1, h2, b':', m1, m2] = *text.as_bytes() else { return None };
+        if ![h1, h2, m1, m2].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let stunde = i64::from(h1 - b'0') * 10 + i64::from(h2 - b'0');
+        let minute = i64::from(m1 - b'0') * 10 + i64::from(m2 - b'0');
+        (stunde < 24 && minute < 60).then_some(stunde * 3_600 + minute * 60)
     }
 
     fn reserviert(&self, ohne: Option<&str>) -> f64 {
@@ -4858,6 +4902,17 @@ impl KiKasse {
 
     fn monatsende(&self) -> i64 {
         Uhr::naechster_monat(self.heute())
+    }
+
+    fn zeitraum(&self, liste: &Projektliste) -> (String, String) {
+        let (tag, _, sekunde) = liste.abrechnung();
+        let (jahr, monat, _) = Uhr::datum(self.heute());
+        let mut start = Uhr::tage(jahr, monat, tag);
+        if Uhr::wandzeit(start, sekunde).0 > self.zeit {
+            start = Uhr::tage(jahr, monat - 1, tag);
+        }
+        let (jahr, monat, _) = Uhr::datum(start);
+        (Uhr::isominute(start, sekunde), Uhr::isominute(Uhr::tage(jahr, monat + 1, tag), sekunde))
     }
 
     fn wochenstart(&self) -> i64 {
@@ -14877,6 +14932,7 @@ struct Lage<P: Prozess = Prozesse, A: Anfrage = Https> {
     tower: Tower<P>,
     crates: Crates<A>,
     jetzt: fn() -> f64,
+    fassung: std::sync::OnceLock<String>,
 }
 
 impl<P: Prozess, A: Anfrage> Part for Lage<P, A> {
@@ -14907,9 +14963,23 @@ impl<P: Prozess, A: Anfrage> Lage<P, A> {
     const PFLICHT: &'static [&'static str] = &["jede", "jeder", "jedes", "immer", "pflicht"];
     const VERLAUFSARTEN: &'static [&'static str] = &["tut", "denkt", "start", "ende"];
     const BERICHTE: usize = 10;
+    const TAGEBUCHARTEN: &'static [&'static str] = &["lauf", "ki", "anweisung", "system", "freigabe", "entscheidung", "tresor", "projekt", "kasse", "auftrag", "regeln"];
+    const TAGEBUCHZEILEN: usize = 60;
+    const GESPRAECHSZEILEN: usize = 30;
+    const VERLAUFSZEILEN: usize = 80;
+    const VERLAUF: &'static str = "verlauf.jsonl";
+    const FASSUNG: &'static [&'static str] = &["index.html", "app.js", "styles.css"];
+    const FASSUNGSLAENGE: usize = 16;
+    const CONSOLE_FEHLT: &'static str = "noch keine Abfrage";
+    const CONSOLE_FEHLER: usize = 120;
+    const CONSOLE_STAND: usize = 16;
+    const UHRZEIT: usize = 5;
+    const SCHLUESSEL_FEHLT: &'static str = "fehlt noch";
+    const ALLGEMEIN: &'static str = "allgemein";
+    const BERICHTSDATEIEN: &'static [(&'static str, &'static str)] = &[("bericht", "bericht.md"), ("patch", "reparatur.patch")];
 
     fn mit(wurzel: PathBuf, kasse: PathBuf, andere: Vec<PathBuf>, schluessel: PathBuf, tower: Tower<P>, crates: Crates<A>, jetzt: fn() -> f64) -> Self {
-        Self { wurzel, kasse, andere, schluessel, tower, crates, jetzt }
+        Self { wurzel, kasse, andere, schluessel, tower, crates, jetzt, fassung: std::sync::OnceLock::new() }
     }
 
     fn ort(&self, fest: &str) -> PathBuf {
@@ -14998,9 +15068,7 @@ impl<P: Prozess, A: Anfrage> Lage<P, A> {
     }
 
     fn kassenzeit(tage: i64) -> String {
-        let utc = Uhr::mitternacht(tage);
-        let versatz = Uhr::versatz(utc) / 60;
-        format!("{}T00:00{}{:02}:{:02}", Uhr::tagtext(tage), if versatz < 0 { '-' } else { '+' }, versatz.abs() / 60, versatz.abs() % 60)
+        Uhr::isominute(tage, 0)
     }
 
     fn kassenlage(&self, kasse: &KiKasse, liste: &Projektliste) -> JsonWert {
@@ -15554,6 +15622,243 @@ impl<P: Prozess, A: Anfrage> Lage<P, A> {
         ])
     }
 
+    fn status(&self, seite: &Path) -> Result<JsonWert, String> {
+        let mut daten = self.lage()?;
+        let mut tagebuch: Vec<JsonWert> = self.tagebuch().lesen(Self::TAGEBUCHZEILEN, Some(Self::TAGEBUCHARTEN)).iter().map(Self::notiz).collect();
+        tagebuch.reverse();
+        let gespraech = Gespraech::neu(self.tagebuch(), self.jetzt).verlauf(Self::GESPRAECHSZEILEN).iter().map(Self::notiz).collect();
+        if let Some(ki) = daten.feld_mut("ki") {
+            ki.setzen("verlauf", self.ki_verlauf());
+        }
+        let liste = Projektliste::oeffnen(&self.ort(Ort::PROJEKTLISTE));
+        let anweisungen = Anweisungen::oeffnen(&self.ort(Ort::ANWEISUNGEN))
+            .alle()
+            .iter()
+            .filter(|eintrag| matches!(eintrag, JsonWert::Tafel(_)))
+            .map(|eintrag| {
+                Kostenbuch::tafel(vec![("id", Self::oder(eintrag, "id", JsonWert::Nichts)), ("text", Self::oder(eintrag, "text", JsonWert::Nichts)), ("zeit", Self::zeit(eintrag.feld("zeit")))])
+            })
+            .collect();
+        for (name, wert) in [
+            ("fassung", Self::text(&self.fassung(seite))),
+            ("tagebuch", JsonWert::Liste(tagebuch)),
+            ("gespraech", JsonWert::Liste(gespraech)),
+            ("tresor", self.tresorsicht(&liste)),
+            ("gesamt", self.gesamtsicht(&liste)),
+            ("anweisungen", JsonWert::Liste(anweisungen)),
+        ] {
+            daten.setzen(name, wert);
+        }
+        Ok(daten)
+    }
+
+    fn tagebuch(&self) -> Tagebuch {
+        Tagebuch { ziel: None, quellen: Ort::TAGEBUECHER.iter().map(|(_, datei)| self.ort(datei)).collect() }
+    }
+
+    fn notiz(eintrag: &JsonWert) -> JsonWert {
+        Kostenbuch::tafel(vec![
+            ("zeit", Self::zeit(eintrag.feld("zeit"))),
+            ("art", Self::oder(eintrag, "art", Self::text(""))),
+            ("projekt", Self::oder(eintrag, "projekt", Self::text(""))),
+            ("text", Self::oder(eintrag, "text", Self::text(""))),
+        ])
+    }
+
+    fn fassung(&self, seite: &Path) -> String {
+        self.fassung
+            .get_or_init(|| {
+                let mut summe = Sha256::new();
+                for name in Self::FASSUNG {
+                    match fs::read(seite.join(name)) {
+                        Ok(inhalt) => summe.update(&inhalt),
+                        Err(_) => summe.update(name.as_bytes()),
+                    }
+                }
+                Secret::hex(&summe.finalize()).chars().take(Self::FASSUNGSLAENGE).collect()
+            })
+            .clone()
+    }
+
+    fn ki_verlauf(&self) -> JsonWert {
+        let ordner =
+            fs::read_dir(self.ort(Ort::BERICHTE)).ok().and_then(|eintraege| eintraege.flatten().filter(|eintrag| eintrag.path().join(Self::VERLAUF).is_file()).max_by_key(fs::DirEntry::file_name));
+        let gelesen = ordner.and_then(|ordner| fs::read(ordner.path().join(Self::VERLAUF)).ok().map(|roh| (ordner.file_name().to_string_lossy().into_owned(), roh)));
+        let Some((name, roh)) = gelesen else {
+            return Kostenbuch::tafel(vec![("name", Self::text("")), ("schritte", JsonWert::Liste(Vec::new()))]);
+        };
+        let text = String::from_utf8_lossy(&roh);
+        let zeilen = Tagebuch::zeilen(&text);
+        let mut schritte: Vec<JsonWert> = zeilen[zeilen.len().saturating_sub(Self::VERLAUFSZEILEN)..]
+            .iter()
+            .filter_map(|zeile| match JsonLeser::lesen(zeile.as_bytes()) {
+                Ok(eintrag @ JsonWert::Tafel(_)) => Some(Kostenbuch::tafel(vec![
+                    ("zeit", Self::zeit(eintrag.feld("zeit"))),
+                    ("modell", Self::text(&Projektliste::wort(eintrag.feld("modell")))),
+                    ("art", Self::text(&Projektliste::wort(eintrag.feld("art")))),
+                    ("text", Self::text(&Projektliste::wort(eintrag.feld("text")))),
+                ])),
+                _ => None,
+            })
+            .collect();
+        schritte.reverse();
+        Kostenbuch::tafel(vec![("name", Self::text(&name)), ("schritte", JsonWert::Liste(schritte))])
+    }
+
+    fn hinweis(wert: Option<&JsonWert>) -> &str {
+        match wert.and_then(|wert| wert.feld("hinweis")) {
+            Some(JsonWert::Text(hinweis)) => hinweis,
+            _ => "",
+        }
+    }
+
+    fn tresorsicht(&self, liste: &Projektliste) -> JsonWert {
+        let stand = Tresor::<Https, Chown>::mit(self.wurzel.clone(), Https, Chown, self.jetzt).stand();
+        let platz = |projekt: &str, art: &str| {
+            let eintrag = stand.feld(&Tresor::<Https, Chown>::platz(projekt, art)).cloned().unwrap_or(JsonWert::Tafel(Vec::new()));
+            let titel = Schluesselbrief::ARTEN.iter().find(|(name, _)| *name == art).map_or("", |(_, titel)| titel);
+            Kostenbuch::tafel(vec![
+                ("art", Self::text(art)),
+                ("titel", Self::text(titel)),
+                ("vorhanden", JsonWert::Wahrheit(KiKasse::wahr(&eintrag))),
+                ("zeit", Self::zeit(eintrag.feld("zeit"))),
+                ("ok", Self::oder(&eintrag, "ok", JsonWert::Nichts)),
+                ("pruefung", Self::oder(&eintrag, "pruefung", Self::text(Self::SCHLUESSEL_FEHLT))),
+            ])
+        };
+        let console = JsonWert::Tafel(JsonLeser::datei_tafel::<Self>(&self.ort(Ort::CONSOLE)).unwrap_or_default());
+        let schluessel = |projekt: &str| Tresor::<Https, Chown>::platz(projekt, "anthropic-key");
+        let mut besitzer = vec![(Self::text(Self::ALLGEMEIN), Self::hinweis(stand.feld(&schluessel(""))).to_owned())];
+        besitzer.extend(liste.projekte().iter().map(|(kennung, eintrag)| (Self::oder(eintrag, "titel", JsonWert::Nichts), Self::hinweis(stand.feld(&schluessel(kennung))).to_owned())));
+        let konsolenschluessel = match console.feld("schluessel") {
+            Some(JsonWert::Liste(eintraege)) => eintraege
+                .iter()
+                .filter(|eintrag| {
+                    matches!(eintrag, JsonWert::Tafel(_)) && (eintrag.feld("kosten").is_some_and(KiKasse::wahr) || matches!(eintrag.feld("status"), Some(JsonWert::Text(status)) if status == "active"))
+                })
+                .map(|eintrag| {
+                    let gehoert = besitzer
+                        .iter()
+                        .find(|(_, hinweis)| !hinweis.is_empty() && Tresor::<Https, Chown>::gleich(hinweis, Self::hinweis(Some(eintrag))))
+                        .map_or_else(|| Self::text(""), |(name, _)| name.clone());
+                    Kostenbuch::tafel(vec![
+                        ("name", Self::oder(eintrag, "name", Self::text(""))),
+                        ("kosten", Self::oder(eintrag, "kosten", JsonWert::Komma(0.0))),
+                        ("anfragen", Self::oder(eintrag, "anfragen", Self::ganz(0))),
+                        ("gehoert", gehoert),
+                    ])
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Kostenbuch::tafel(vec![
+            ("allgemein", JsonWert::Liste(Schluesselbrief::ALLGEMEIN.iter().map(|art| platz("", art)).collect())),
+            (
+                "projekte",
+                JsonWert::Liste(
+                    liste
+                        .projekte()
+                        .iter()
+                        .map(|(kennung, eintrag)| {
+                            Kostenbuch::tafel(vec![
+                                ("kennung", Self::text(kennung)),
+                                ("titel", Self::oder(eintrag, "titel", JsonWert::Nichts)),
+                                ("github", Self::oder(eintrag, "github", JsonWert::Nichts)),
+                                ("budget", Self::oder(eintrag, "budget", JsonWert::Nichts)),
+                                ("schluessel", JsonWert::Liste(Schluesselbrief::PROJEKTARTEN.iter().map(|art| platz(kennung, art)).collect())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("chat_budget", JsonWert::Komma(liste.budget(Projektliste::CHAT))),
+            (
+                "console",
+                Kostenbuch::tafel(vec![
+                    ("zeit", Self::zeit(console.feld("zeit"))),
+                    ("fehler", Self::oder(&console, "fehler", Self::text(""))),
+                    ("stand", Self::text(&Self::kurz(console.feld("stand"), "", Self::CONSOLE_STAND).replace('T', " "))),
+                    ("gesamt", Self::oder(&console, "gesamt", JsonWert::Nichts)),
+                    ("anfragen", Self::oder(&console, "anfragen", JsonWert::Nichts)),
+                    ("heute", Self::oder(&console, "heute", JsonWert::Nichts)),
+                    ("vormonat", Self::oder(&console, "vormonat", JsonWert::Nichts)),
+                    ("modelle", Self::oder(&console, "modelle", JsonWert::Liste(Vec::new()))),
+                    ("schluessel", JsonWert::Liste(konsolenschluessel)),
+                    ("bereiche", Self::oder(&console, "bereiche", JsonWert::Liste(Vec::new()))),
+                    ("tower", Self::oder(&console, "tower", JsonWert::Nichts)),
+                ]),
+            ),
+        ])
+    }
+
+    fn betrag(zahl: f64, ganz: bool) -> JsonWert {
+        if ganz { Self::ganz(zahl.round() as i64) } else { JsonWert::Komma(Projektliste::runden(zahl)) }
+    }
+
+    fn gesamtsicht(&self, liste: &Projektliste) -> JsonWert {
+        let kasse = KiKasse::oeffnen(&self.kasse, &self.andere, Projektliste::CHAT, (self.jetzt)() as i64);
+        let console = JsonLeser::datei_tafel::<Self>(&self.ort(Ort::CONSOLE)).map_or_else(|| Kostenbuch::tafel(vec![("fehler", Self::text(Self::CONSOLE_FEHLT))]), JsonWert::Tafel);
+        let summe = kasse.gesamt();
+        let verbraucht = kasse.echt(&console);
+        let echt = verbraucht > summe;
+        let tower = console.feld("tower").filter(|tower| KiKasse::wahr(tower));
+        let ganz = if echt {
+            matches!(tower.and_then(|tower| tower.feld("kosten")), Some(JsonWert::Ganz(_)))
+        } else {
+            kasse.kassen().all(|daten| match daten.feld("konten") {
+                Some(JsonWert::Tafel(konten)) => konten.iter().all(|(_, konto)| matches!(konto.feld("kosten"), Some(JsonWert::Ganz(_)))),
+                _ => true,
+            })
+        };
+        let stand = console.feld("stand").filter(|stand| KiKasse::wahr(stand)).map(|stand| Self::iso(&Projektliste::wort(Some(stand))).map_or_else(|| Uhr::LEER.to_owned(), Uhr::text));
+        let bis = stand.as_deref().map_or(String::new(), |text| text.chars().skip(text.chars().count().saturating_sub(Self::UHRZEIT)).collect());
+        let anteile = kasse.anteile().into_iter().map(|(modell, anteil)| (modell, JsonWert::Komma(anteil))).collect();
+        let quoten = Modelltafel::QUOTEN.iter().map(|(modell, quote)| ((*modell).to_owned(), Self::ganz(*quote))).collect();
+        let bauten = kasse.bauten().iter().map(|(_, zahl)| *zahl).fold(0_i64, i64::saturating_add);
+        let (tag, uhrzeit, _) = liste.abrechnung();
+        let (beginn, ende) = kasse.zeitraum(liste);
+        let buch = Kostenbuch::neu(Ort::KOSTENBUECHER.iter().map(|(_, datei)| self.ort(datei)).collect());
+        Kostenbuch::tafel(vec![
+            ("budget", JsonWert::Komma(Projektliste::runden(liste.gesamt()))),
+            ("reserviert", if liste.projekte().is_empty() { Self::ganz(0) } else { JsonWert::Komma(liste.reserviert(None)) }),
+            ("frei", JsonWert::Komma(liste.frei(None))),
+            ("verbraucht", Self::betrag(verbraucht, ganz)),
+            ("rest", JsonWert::Komma(Projektliste::runden((liste.gesamt() - verbraucht).max(0.0)))),
+            ("quelle", Self::text(if echt { "Console" } else { "Tower" })),
+            ("stand", Self::text(&if echt && let Some(stand) = &stand { stand.clone() } else { Uhr::text((self.jetzt)()) })),
+            (
+                "console",
+                Kostenbuch::tafel(vec![
+                    ("ok", JsonWert::Wahrheit(!console.feld("fehler").is_some_and(KiKasse::wahr))),
+                    ("fehler", Self::text(&Self::kurz(console.feld("fehler"), "", Self::CONSOLE_FEHLER))),
+                    ("kosten", tower.and_then(|tower| tower.feld("kosten")).cloned().unwrap_or(JsonWert::Nichts)),
+                    ("bereich", tower.and_then(|tower| tower.feld("name")).cloned().unwrap_or_else(|| Self::text(""))),
+                    ("bis", Self::text(&bis)),
+                    ("abgefragt", Self::zeit(console.feld("zeit"))),
+                ]),
+            ),
+            ("modelle", Kostenbuch::tafel(vec![("anteile", JsonWert::Tafel(anteile)), ("ziel", JsonWert::Tafel(quoten)), ("bauten", Self::ganz(bauten))])),
+            ("kostenbuch", buch.bericht(None)),
+            ("abrechnung", Kostenbuch::tafel(vec![("tag", Self::ganz(tag)), ("uhrzeit", Self::text(&uhrzeit))])),
+            ("beginn", Self::text(&beginn)),
+            ("ende", Self::text(&ende)),
+        ])
+    }
+
+    fn bericht(&self, name: &str) -> Result<Option<JsonWert>, String> {
+        let ordner = self.ort(Ort::BERICHTE).join(name);
+        if !ordner.is_dir() {
+            return Ok(None);
+        }
+        let mut paare = vec![("name".to_owned(), Self::text(name))];
+        for (feld, datei) in Self::BERICHTSDATEIEN {
+            let pfad = ordner.join(datei);
+            let inhalt = if pfad.is_file() { fs::read(&pfad).map_err(|fehler| format!("{}: {fehler}", pfad.display()))? } else { Vec::new() };
+            paare.push(((*feld).to_owned(), Self::text(&String::from_utf8_lossy(&inhalt).replace("\r\n", "\n").replace('\r', "\n"))));
+        }
+        Ok(Some(JsonWert::Tafel(paare)))
+    }
+
     fn lage(&self) -> Result<JsonWert, String> {
         let jetzt = (self.jetzt)();
         let zahlen = self.tower.zahlen()?;
@@ -15616,9 +15921,12 @@ struct Seite {
     wurzel: PathBuf,
     zertifikate: PathBuf,
     lage: Option<Lieferant>,
+    berichte: Option<Berichtquelle>,
 }
 
 type Lieferant = Arc<dyn Fn() -> Result<JsonWert, String> + Send + Sync>;
+
+type Berichtquelle = Arc<dyn Fn(&str) -> Result<Option<JsonWert>, String> + Send + Sync>;
 
 impl Part for Seite {
     type Level = Tier<5>;
@@ -15638,6 +15946,8 @@ impl Seite {
     const HTML: &'static str = "text/html; charset=utf-8";
     const START: &'static str = "index.html";
     const STATUS: &'static str = "/api/status";
+    const BERICHT: &'static str = "/api/bericht/";
+    const KEIN_BERICHT: &'static str = "Diesen Bericht gibt es nicht.";
     const DATEI_CACHE: &'static str = "no-cache";
     const API_CACHE: &'static str = "no-store";
     const DATEIEN: &'static [(&'static str, &'static str, &'static str)] = &[
@@ -15659,7 +15969,7 @@ impl Seite {
     const NICHT_ANGESCHLOSSEN: &'static str = "Diese Anfrage wird von der Rust-Seite noch nicht beantwortet.";
 
     fn neu(wurzel: PathBuf, zertifikate: PathBuf) -> Self {
-        Self { wurzel, zertifikate, lage: None }
+        Self { wurzel, zertifikate, lage: None, berichte: None }
     }
 
     fn mit_lage(mut self, lage: Lieferant) -> Self {
@@ -15667,19 +15977,35 @@ impl Seite {
         self
     }
 
+    fn mit_berichten(mut self, berichte: Berichtquelle) -> Self {
+        self.berichte = Some(berichte);
+        self
+    }
+
     async fn status(&self) -> Teile {
         let Some(lage) = self.lage.clone() else { return Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT) };
-        match tokio::task::spawn_blocking(move || lage()).await {
-            Ok(Ok(wert)) => (StatusCode::OK, Self::JSON, JsonSchreiber::ZEILE.text(&wert).into_bytes(), Self::API_CACHE),
-            Ok(Err(fehler)) => {
-                Self::log("fehler", &[("wo", Self::STATUS), ("ergebnis", &fehler)]);
-                Self::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Self::NICHT_LESBAR)
-            }
-            Err(fehler) => {
-                Self::log("fehler", &[("wo", Self::STATUS), ("ergebnis", &fehler.to_string())]);
-                Self::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Self::NICHT_LESBAR)
-            }
-        }
+        Self::beantworten(Self::STATUS, move || lage().map(Some)).await
+    }
+
+    async fn bericht(&self, pfad: &str, name: &str) -> Teile {
+        let Some(berichte) = self.berichte.clone() else { return Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT) };
+        let name = name.to_owned();
+        Self::beantworten(pfad, move || berichte(&name)).await
+    }
+
+    async fn beantworten(wo: &str, arbeit: impl FnOnce() -> Result<Option<JsonWert>, String> + Send + 'static) -> Teile {
+        let fehler = match tokio::task::spawn_blocking(arbeit).await {
+            Ok(Ok(Some(wert))) => return (StatusCode::OK, Self::JSON, JsonSchreiber::ZEILE.text(&wert).into_bytes(), Self::API_CACHE),
+            Ok(Ok(None)) => return Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::KEIN_BERICHT),
+            Ok(Err(fehler)) => fehler,
+            Err(fehler) => fehler.to_string(),
+        };
+        Self::log("fehler", &[("wo", wo), ("ergebnis", &fehler)]);
+        Self::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Self::NICHT_LESBAR)
+    }
+
+    fn berichtname(pfad: &str) -> Option<&str> {
+        pfad.strip_prefix(Self::BERICHT).filter(|name| !name.is_empty() && name.bytes().all(|zeichen| zeichen.is_ascii_lowercase() || zeichen.is_ascii_digit() || zeichen == b'-'))
     }
 
     fn fehler(code: &str, text: &str) -> Vec<u8> {
@@ -15721,6 +16047,9 @@ impl Seite {
         }
         if pfad == Self::STATUS && self.lage.is_some() {
             return self.status().await;
+        }
+        if let Some(name) = Self::berichtname(pfad).filter(|_| self.berichte.is_some()) {
+            return self.bericht(pfad, name).await;
         }
         if pfad.starts_with("/api/") {
             return Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT);
@@ -15855,7 +16184,8 @@ impl SeiteBefehl {
             Self::log("zertifikat", &[("ergebnis", "Zertifikat der Seite erneuert")]);
         }
         let lage = Arc::new(Lage::fuer(&ort));
-        let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf()).mit_lage(Arc::new(move || lage.lage()));
+        let (ordner, fuer_status) = (ort.seite(), lage.clone());
+        let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf()).mit_lage(Arc::new(move || fuer_status.status(&ordner))).mit_berichten(Arc::new(move |name| lage.bericht(name)));
         let adresse = format!("{}:{}", Self::ADRESSE, ort.port());
         let laufzeit = tokio::runtime::Handle::try_current().map_err(|fehler| format!("Keine Laufzeit: {fehler}"))?;
         tokio::task::block_in_place(|| laufzeit.block_on(Bedienung::starten(&adresse, seite, zertifikat)))?;
@@ -21311,9 +21641,16 @@ mod tests {
             }
         }
 
+        fn pflanzen(wurzel: &Path) {
+            kopieren(&beispiel().join("wurzel"), wurzel);
+            let status = wurzel.join("srv/pruef/projekte/beispiel/target/strecke/status.json");
+            fs::create_dir_all(status.parent().expect("Ordner")).expect("Ordner");
+            fs::copy(beispiel().join("projekt-status.json"), status).expect("Prüfstatus");
+        }
+
         fn lage(name: &str, antworten: Vec<Result<crate::Antwort, crate::Netzfehler>>) -> (Testlage, PathBuf) {
             let wurzel = crate::tests::ordner(name).join("wurzel");
-            kopieren(&beispiel().join("wurzel"), &wurzel);
+            pflanzen(&wurzel);
             let tower = crate::Tower::mit(wurzel.clone(), &crate::Einstellungen::standard(), Towerattrappe);
             let crates = crate::Crates::mit(super::Netzattrappe::mit(antworten), jetzt);
             let lage = crate::Lage::mit(
@@ -21333,8 +21670,209 @@ mod tests {
         }
 
         fn erwartet() -> String {
-            let roh = fs::read(beispiel().join("erwartet.json")).expect("erwartet.json");
+            erwartet_aus("erwartet.json")
+        }
+
+        fn erwartet_aus(datei: &str) -> String {
+            let roh = fs::read(beispiel().join(datei)).expect("erwartete Datei");
             crate::JsonSchreiber::ZEILE.text(&crate::JsonLeser::lesen(&roh).expect("gültig"))
+        }
+
+        fn neue_teile(status: &crate::JsonWert) -> crate::JsonWert {
+            let mut teile: Vec<(String, crate::JsonWert)> = ["fassung", "tagebuch", "gespraech", "tresor", "gesamt", "anweisungen"]
+                .iter()
+                .map(|name| ((*name).to_owned(), status.feld(name).cloned().unwrap_or(crate::JsonWert::Nichts)))
+                .collect();
+            teile.push(("verlauf".to_owned(), status.feld("ki").and_then(|ki| ki.feld("verlauf")).cloned().unwrap_or(crate::JsonWert::Nichts)));
+            crate::JsonWert::Tafel(teile)
+        }
+
+        fn namen(wert: &crate::JsonWert) -> Vec<String> {
+            match wert {
+                crate::JsonWert::Tafel(paare) => paare.iter().map(|(name, _)| name.clone()).collect(),
+                _ => Vec::new(),
+            }
+        }
+
+        fn seite_fehlt() -> PathBuf {
+            beispiel().join("seite-fehlt")
+        }
+
+        #[test]
+        fn status_gleicht_dem_von_python_erzeugten_beispiel_zeichen_fuer_zeichen() {
+            let (lage, wurzel) = lage("status-beispiel", vec![super::Netzattrappe::antwort(200, CRATE)]);
+            let status = lage.status(&seite_fehlt()).expect("Status");
+            let rust = kompakt(&neue_teile(&status), &wurzel);
+            let python = erwartet_aus("erwartet-status.json");
+            assert!(rust == python, "{}", abweichung(&rust, &python));
+            assert_eq!(namen(&status), ["stand", "tower", "projekte", "freigaben", "ki", "fassung", "tagebuch", "gespraech", "tresor", "gesamt", "anweisungen"]);
+            assert_eq!(namen(status.feld("ki").expect("ki")).last().map(String::as_str), Some("verlauf"));
+            let mut lage_allein = status.clone();
+            if let crate::JsonWert::Tafel(paare) = &mut lage_allein {
+                paare.truncate(5);
+            }
+            if let Some(crate::JsonWert::Tafel(ki)) = lage_allein.feld_mut("ki") {
+                ki.retain(|(name, _)| name != "verlauf");
+            }
+            assert_eq!(kompakt(&lage_allein, &wurzel), erwartet(), "der Status beginnt mit der unveränderten Lage");
+        }
+
+        #[test]
+        fn status_uebersteht_verdorbene_dateien_ohne_panik_und_mit_python_rueckfall() {
+            let (heil, heil_wurzel) = lage("status-heil", vec![super::Netzattrappe::antwort(200, CRATE)]);
+            let heil = kompakt(&neue_teile(&heil.status(&seite_fehlt()).expect("Status")), &heil_wurzel);
+            let (lage, wurzel) = lage("status-verdorben", vec![super::Netzattrappe::antwort(200, CRATE)]);
+            for (datei, inhalt) in [
+                ("srv/pruef/strecke/tagebuch.jsonl", &b"\xff\xfe{kaputt\n[1, 2]\n{\"zeit\": \"x\", \"art\": \"lauf\"}\n"[..]),
+                ("srv/seite/tagebuch.jsonl", b"{\"zeit\": 1796803000.0, \"art\": \"neu\"}\n"),
+                ("srv/auftrag/tagebuch.jsonl", b"\x00\x01\x02"),
+                ("srv/pruef/berichte/beispiel-20261209-101010/verlauf.jsonl", b"\xff\n{\"art\": 1}\nnull\n"),
+                ("srv/auftrag/tresor.json", b"[1, 2"),
+                ("srv/auftrag/console.json", b"\"nur Text\""),
+                ("srv/seite/anweisungen.json", b"{\"id\": 1}"),
+            ] {
+                fs::write(wurzel.join(datei), inhalt).expect("verderben");
+            }
+            let status = lage.status(&seite_fehlt()).expect("verdorbene Dateien lassen den Status leben");
+            let text = kompakt(&neue_teile(&status), &wurzel);
+            assert_ne!(text, heil, "Gegenprobe: die verdorbenen Dateien wurden wirklich gelesen");
+            assert!(text.contains(r#""tagebuch": [{"zeit": "–", "art": "lauf", "projekt": "", "text": ""}]"#), "{text}");
+            assert!(text.contains(r#""gespraech": [], "#), "{text}");
+            assert!(text.contains(r#""anweisungen": []"#), "{text}");
+            assert!(text.contains(r#""schritte": [{"zeit": "–", "modell": "", "art": "1", "text": ""}]"#), "{text}");
+            assert!(text.contains(r#""ok": false, "fehler": "noch keine Abfrage", "kosten": null, "bereich": "", "bis": "", "abgefragt": "–""#), "{text}");
+            assert!(text.contains(r#""allgemein": [{"art": "anthropic-key", "titel": "API-Schlüssel (KI)", "vorhanden": false"#), "{text}");
+            fs::remove_dir_all(wurzel.join("srv/pruef/berichte")).expect("Berichte weg");
+            let ohne = kompakt(&lage.status(&seite_fehlt()).expect("ohne Berichte").feld("ki").expect("ki").feld("verlauf").expect("verlauf").clone(), &wurzel);
+            assert_eq!(ohne, r#"{"name": "", "schritte": []}"#);
+        }
+
+        #[test]
+        fn gesamt_nimmt_die_console_nur_wenn_sie_mehr_zaehlt() {
+            let (lage, wurzel) = lage("status-console", vec![super::Netzattrappe::antwort(200, CRATE)]);
+            let console = fs::read_to_string(wurzel.join("srv/auftrag/console.json")).expect("Console");
+            fs::write(wurzel.join("srv/auftrag/console.json"), console.replace("\"kosten\": 2.5,\n  \"name\"", "\"kosten\": 5,\n  \"name\"")).expect("Console");
+            let gesamt = kompakt(lage.status(&seite_fehlt()).expect("Status").feld("gesamt").expect("gesamt"), &wurzel);
+            assert!(gesamt.starts_with(r#"{"budget": 200.0, "reserviert": 37.35, "frei": 162.65, "verbraucht": 5, "rest": 195.0, "quelle": "Console", "stand": "09.12. 11:30""#), "{gesamt}");
+            let leer = crate::tests::ordner("status-leer").join("wurzel");
+            pflanzen(&leer);
+            fs::write(leer.join("srv/seite/projekte.json"), r#"{"projekte": {}, "abrechnung": {"tag": 17, "uhrzeit": "10:19"}}"#).expect("Liste");
+            let (lage, _) = lage_in(&leer);
+            let gesamt = kompakt(lage.status(&seite_fehlt()).expect("Status").feld("gesamt").expect("gesamt"), &leer);
+            assert!(gesamt.contains(r#""reserviert": 0, "#), "{gesamt}");
+            assert!(gesamt.ends_with(r#""abrechnung": {"tag": 17, "uhrzeit": "10:19"}, "beginn": "2026-11-17T10:19+01:00", "ende": "2026-12-17T10:19+01:00"}"#), "{gesamt}");
+        }
+
+        fn lage_in(wurzel: &Path) -> (Testlage, PathBuf) {
+            let tower = crate::Tower::mit(wurzel.to_path_buf(), &crate::Einstellungen::standard(), Towerattrappe);
+            let crates = crate::Crates::mit(super::Netzattrappe::mit(vec![super::Netzattrappe::antwort(200, CRATE)]), jetzt);
+            let kasse = wurzel.join("srv/pruef/strecke/ki-kasse.json");
+            (
+                crate::Lage::mit(wurzel.to_path_buf(), kasse, vec![wurzel.join("srv/seite/ki-kasse.json")], wurzel.join("srv/pruef/.config/pruef/anthropic-key"), tower, crates, jetzt),
+                wurzel.to_path_buf(),
+            )
+        }
+
+        #[test]
+        fn abrechnungszeitraum_rechnet_wie_python_auch_ueber_die_zeitumstellung() {
+            let liste = |abrechnung: &str| {
+                let datei = crate::tests::ordner("abrechnung").join(format!("{}.json", abrechnung.len()));
+                fs::create_dir_all(datei.parent().expect("Ordner")).expect("Ordner");
+                fs::write(&datei, format!(r#"{{"projekte": {{}}, "abrechnung": {abrechnung}}}"#)).expect("Liste");
+                crate::Projektliste::oeffnen(&datei)
+            };
+            let leer = crate::tests::ordner("abrechnung-kasse").join("fehlt.json");
+            let zeitraum = |zeit: i64, abrechnung: &str| crate::KiKasse::oeffnen(&leer, &[], "chat", zeit).zeitraum(&liste(abrechnung));
+            let paar = |beginn: &str, ende: &str| (beginn.to_owned(), ende.to_owned());
+            let normal = r#"{"tag": 17, "uhrzeit": "10:19"}"#;
+            assert_eq!(zeitraum(1_796_814_000, normal), paar("2026-11-17T10:19+01:00", "2026-12-17T10:19+01:00"));
+            assert_eq!(zeitraum(1_797_499_140, normal), paar("2026-12-17T10:19+01:00", "2027-01-17T10:19+01:00"), "genau zum Reset beginnt der neue Zeitraum");
+            assert_eq!(zeitraum(1_797_499_139, normal), paar("2026-11-17T10:19+01:00", "2026-12-17T10:19+01:00"), "Gegenprobe: eine Sekunde davor gilt der alte");
+            let nacht = r#"{"tag": 28, "uhrzeit": "02:30"}"#;
+            assert_eq!(zeitraum(1_800_000_000, nacht), paar("2026-12-28T02:30+01:00", "2027-01-28T02:30+01:00"));
+            assert_eq!(zeitraum(1_806_573_600, nacht), paar("2027-03-28T02:30+01:00", "2027-04-28T02:30+02:00"), "Lücke der Sommerzeit wie Python");
+            assert_eq!(zeitraum(1_804_244_400, nacht), paar("2027-02-28T02:30+01:00", "2027-03-28T02:30+01:00"));
+            assert_eq!(zeitraum(1_793_000_000, r#"{"tag": 25, "uhrzeit": "02:30"}"#), paar("2026-10-25T02:30+02:00", "2026-11-25T02:30+01:00"), "doppelte Stunde nimmt die erste");
+            assert_eq!(zeitraum(1_806_573_600, r#"{"tag": 28, "uhrzeit": "23:59\n"}"#), paar("2027-03-28T23:59+02:00", "2027-04-28T23:59+02:00"));
+            assert_eq!(zeitraum(1_767_225_600, r#"{"tag": 1, "uhrzeit": "00:00"}"#), paar("2026-01-01T00:00+01:00", "2026-02-01T00:00+01:00"));
+            for kaputt in [
+                r#"{"tag": 29, "uhrzeit": "10:19"}"#,
+                r#"{"tag": 0, "uhrzeit": "10:19"}"#,
+                r#"{"tag": 17.0, "uhrzeit": "10:19"}"#,
+                r#"{"tag": true, "uhrzeit": "10:19"}"#,
+                r#"{"tag": 17, "uhrzeit": "24:00"}"#,
+                r#"{"tag": 17, "uhrzeit": "1:19"}"#,
+                r#"{"tag": 17, "uhrzeit": "10:60"}"#,
+                r#"{"tag": 17, "uhrzeit": 1019}"#,
+                r#"{"tag": 99999999999999999999999, "uhrzeit": "10:19"}"#,
+                "[]",
+                "null",
+            ] {
+                assert_eq!(liste(kaputt).abrechnung(), (1, "00:00".to_owned(), 0), "{kaputt}");
+                assert_eq!(zeitraum(1_796_814_000, kaputt), paar("2026-12-01T00:00+01:00", "2027-01-01T00:00+01:00"), "{kaputt}");
+            }
+        }
+
+        #[test]
+        fn fassung_ist_der_sha256_der_drei_seitendateien_wie_python() {
+            let (lage, _) = lage("fassung", Vec::new());
+            let seite = crate::tests::ordner("fassung-seite");
+            fs::create_dir_all(&seite).expect("Seite");
+            fs::write(seite.join("index.html"), "<p>x</p>").expect("index");
+            fs::write(seite.join("styles.css"), "body{}").expect("styles");
+            assert_eq!(lage.fassung(&seite), "f176e904a488c38b", "fehlende app.js zählt mit ihrem Namen wie in Python");
+            fs::write(seite.join("app.js"), "neu").expect("app");
+            assert_eq!(lage.fassung(&seite), "f176e904a488c38b", "die Fassung bleibt für den Prozess fest wie in Python");
+            let (frisch, _) = self::lage("fassung-frisch", Vec::new());
+            assert_ne!(frisch.fassung(&seite), "f176e904a488c38b", "Gegenprobe: ein anderer Inhalt gibt eine andere Fassung");
+        }
+
+        #[test]
+        fn bericht_gleicht_python_und_fehlt_ohne_ordner() {
+            let (lage, wurzel) = lage("bericht-beispiel", Vec::new());
+            let berichte = crate::JsonWert::Liste(["beispiel-20261209-101010", "beispiel-20261208-090000"].iter().map(|name| lage.bericht(name).expect("lesbar").expect("vorhanden")).collect());
+            let rust = kompakt(&berichte, &wurzel);
+            let python = erwartet_aus("erwartet-bericht.json");
+            assert!(rust == python, "{}", abweichung(&rust, &python));
+            assert_eq!(lage.bericht("gibt-es-nicht"), Ok(None));
+            let ordner = wurzel.join("srv/pruef/berichte/zeilen");
+            fs::create_dir_all(&ordner).expect("Ordner");
+            fs::write(ordner.join("bericht.md"), b"eins\r\nzwei\rdrei\xff\n").expect("Bericht");
+            fs::create_dir_all(ordner.join("reparatur.patch")).expect("Ordner statt Datei");
+            let wert = lage.bericht("zeilen").expect("lesbar").expect("vorhanden");
+            assert_eq!(
+                crate::JsonSchreiber::ZEILE.text(&wert),
+                "{\"name\": \"zeilen\", \"bericht\": \"eins\\nzwei\\ndrei\u{fffd}\\n\", \"patch\": \"\"}",
+                "Zeilenenden und Ersatzzeichen wie read_text"
+            );
+        }
+
+        #[tokio::test]
+        async fn bericht_route_antwortet_wie_python() {
+            let (lage, wurzel) = lage("bericht-route", Vec::new());
+            let (seite, zertifikate) = aufbauen("bericht-route-seite");
+            let lage = std::sync::Arc::new(lage);
+            let router = Bedienung::router(Seite::neu(seite.clone(), zertifikate.clone()).mit_berichten(std::sync::Arc::new(move |name| lage.bericht(name))));
+            let (status, kopf, koerper) = holen(&router, Method::GET, "/api/bericht/beispiel-20261209-101010").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!((wert(&kopf, "content-type"), wert(&kopf, "cache-control")), ("application/json; charset=utf-8", "no-store"));
+            sicherheitskoepfe(&kopf);
+            let text = String::from_utf8(koerper).expect("UTF-8");
+            assert!(text.starts_with(r#"{"name": "beispiel-20261209-101010", "bericht": ""#) && text.contains("+fn main()"), "{text}");
+            let (status, _, koerper) = holen(&router, Method::HEAD, "/api/bericht/beispiel-20261209-101010").await;
+            assert!(status == StatusCode::OK && koerper.is_empty());
+            let (status, _, koerper) = holen(&router, Method::GET, "/api/bericht/gibt-es-nicht").await;
+            assert_eq!((status, koerper), (StatusCode::NOT_FOUND, br#"{"error": {"code": "not_found", "message": "Diesen Bericht gibt es nicht."}}"#.to_vec()));
+            for falsch in ["/api/bericht/", "/api/bericht/Gross", "/api/bericht/a_b", "/api/bericht/a/b", "/api/bericht/..", "/api/bericht/%2e%2e"] {
+                let (status, _, koerper) = holen(&router, Method::GET, falsch).await;
+                assert_eq!((status, koerper), (StatusCode::NOT_FOUND, UNBEKANNT.as_bytes().to_vec()), "{falsch}");
+            }
+            fs::write(wurzel.join("srv/pruef/berichte/datei"), "keine Mappe").expect("Datei");
+            let (status, _, _) = holen(&router, Method::GET, "/api/bericht/datei").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "nur Ordner sind Berichte");
+            let ohne = Bedienung::router(Seite::neu(seite, zertifikate));
+            let (status, _, koerper) = holen(&ohne, Method::GET, "/api/bericht/beispiel-20261209-101010").await;
+            assert_eq!((status, koerper), (StatusCode::NOT_FOUND, UNBEKANNT.as_bytes().to_vec()), "ohne Berichtquelle bleibt der alte 404");
         }
 
         fn abweichung(links: &str, rechts: &str) -> String {
@@ -21496,7 +22034,7 @@ mod tests {
         #[test]
         fn lage_fuer_liest_alles_unter_der_wurzel_aus_werft_wurzel() {
             let wurzel = crate::tests::ordner("lage-fuer").join("wurzel");
-            kopieren(&beispiel().join("wurzel"), &wurzel);
+            pflanzen(&wurzel);
             fs::remove_file(wurzel.join("srv/pruef/projekte/beispiel/Cargo.toml")).expect("kein Paket, kein Netz");
             let ort = Ort::aus(Some("/srv/pruef".into()), None, PathBuf::from(Ort::PROGRAMM)).expect("Ort");
             assert_eq!(ort.wurzel(), Path::new("/"));

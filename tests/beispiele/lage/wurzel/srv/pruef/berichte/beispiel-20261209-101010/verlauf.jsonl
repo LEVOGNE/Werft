@@ -1,0 +1,5 @@
+{"zeit": 1796810000.0, "modell": "sonnet", "art": "start", "text": "Reparatur beginnt"}
+{"zeit": 1796810060.0, "modell": "sonnet", "art": "denkt", "text": "Lese die Tests"}
+nicht json
+{"zeit": 1796810120.0, "modell": null, "art": "tut", "text": 42}
+{"zeit": 1796810180.0, "art": "ende", "text": "fertig"}
