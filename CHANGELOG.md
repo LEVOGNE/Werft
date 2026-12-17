@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.32 (2026-12-17)
+
+- Neu auf der Rust-Seite: `GET /api/live` liefert Änderungen am Stand sofort als Server-Sent Events, solange eine Verbindung offen ist.
+- Der Kanal nimmt höchstens 16 gleichzeitige Verbindungen an. Weitere Anfragen erhalten `503 busy`.
+- Alle 20 Sekunden ohne Änderung sendet der Kanal ein Lebenszeichen, damit offene Verbindungen bestehen bleiben.
+- Der Kanal wird nicht zwischengespeichert und trägt dieselben Sicherheits-Header wie die übrigen Antworten.
+
+## Live-Kanal und Puls in der Rust-Seite (2026-12-17)
+
+- Neu: `GET /api/live` als Server-Sent-Events-Strom. Die Klasse `Puls` (Schnittstelle) misst alle 2 Sekunden den Fingerabdruck des Status, nur solange jemand zuhört, und lässt höchstens 16 Hörer zu; der 17. bekommt 503 `busy`. Herzschlag `: puls` nach 20 Sekunden ohne Änderung, ein abgebrochener Hörer wird abgemeldet.
+- Abhängigkeit: `futures-util` (ohne Zusatzmerkmale, schon in `Cargo.lock`) für den Strom des Antwortkörpers.
+- Tests: Puls mit Messattrappe in `tests::server`; `tests/vergleich.test.mjs` vergleicht Köpfe, erste Ereignisse, 16 Hörer und den 503 beider Seiten.
+
 ## Fehlerjagd Python-Werft und Seite (2026-12-10)
 
 - Sicherheit: Freigabe und Seite lesen Berichte und die CLAUDE.md eines Repos nur ohne Symlink und nur unterhalb des erwarteten Ordners; Schlüssel werden in Tagebuch und PR-Text geschwärzt; Lesezugriffe der Seite nur aus dem eigenen Netz; `.github`-Schutz prüft die tatsächlich geänderten Pfade.
