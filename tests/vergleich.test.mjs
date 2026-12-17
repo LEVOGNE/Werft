@@ -290,6 +290,109 @@ class Vergleich {
     for (const answer of open.python) answer.close();
   }
 
+  origin() {
+    try {
+      const settings = JSON.parse(readFileSync('/etc/werft/einstellungen.json', 'utf8'));
+      return `https://${settings.adresse ?? '127.0.0.1'}`;
+    } catch {
+      return 'https://127.0.0.1';
+    }
+  }
+
+  post(port, path, headers, body, localAddress) {
+    return new Promise((done) => {
+      const request = https.request({ host: '127.0.0.1', port, method: 'POST', path, agent: false, rejectUnauthorized: false, localAddress, headers: { host: 'vergleich', 'content-length': String(Buffer.byteLength(body)), ...headers } }, (response) => {
+        const chunks = [];
+        response.on('data', (chunk) => chunks.push(chunk));
+        response.on('end', () => done({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks) }));
+        response.on('error', (error) => done({ error: error.code ?? error.message }));
+      });
+      request.setTimeout(10000, () => request.destroy(new Error('Zeitüberschreitung')));
+      request.on('error', (error) => done({ error: error.code ?? error.message }));
+      request.end(body);
+    });
+  }
+
+  async rejections() {
+    const origin = this.origin();
+    const json = { 'content-type': 'application/json' };
+    const good = { origin, ...json };
+    const big = JSON.stringify({ projekt: 'beispiel', text: 'x'.repeat(131100) });
+    const cases = [
+      ['Tower-Adresse', '/api/auftrag', good, '{}', '127.0.0.1'],
+      ['Tower-Adresse, unbekannter Pfad', '/api/gibtsnicht', good, '{}', '127.0.0.1'],
+      ['ohne Origin', '/api/moment', json, '{}'],
+      ['fremde Origin', '/api/moment', { origin: 'https://fremd.example', ...json }, '{}'],
+      ['Origin mit Port', '/api/moment', { origin: `${origin}:443`, ...json }, '{}'],
+      ['cross-site', '/api/moment', { ...good, 'sec-fetch-site': 'cross-site' }, '{}'],
+      ['same-site', '/api/moment', { ...good, 'sec-fetch-site': 'same-site' }, '{}'],
+      ['fremde Origin, unbekannter Pfad', '/api/gibtsnicht', { origin: 'https://fremd.example', ...json }, '{}'],
+      ['ohne Inhaltstyp', '/api/moment', { origin }, '{}'],
+      ['Text statt JSON', '/api/moment', { origin, 'content-type': 'text/plain' }, '{}'],
+      ['Großschreibung im Inhaltstyp', '/api/moment', { origin, 'content-type': 'Application/JSON' }, '{}'],
+      ['leerer Inhalt', '/api/moment', good, ''],
+      ['unlesbares JSON', '/api/moment', good, '{'],
+      ['Liste statt Objekt', '/api/moment', good, '[]'],
+      ['null statt Objekt', '/api/moment', good, 'null'],
+      ['Zahl statt Objekt', '/api/moment', good, '5'],
+      ['Text statt Objekt', '/api/moment', good, '"text"'],
+      ['unbekannter Pfad', '/api/gibtsnicht', good, '{}'],
+      ['Pfad mit Schrägstrich am Ende', '/api/auftrag/', good, '{}'],
+      ['doppelter Schrägstrich vorn', '//api/auftrag', good, '{}'],
+      ['Pfad der Statusseite', '/api/status', good, '{}'],
+      ['Auftrag ohne Projekt', '/api/auftrag', good, '{"text": "Baue den Kern der Seite"}'],
+      ['Auftrag, unbekanntes Projekt', '/api/auftrag', good, '{"projekt": "fremd", "text": "Baue den Kern der Seite"}'],
+      ['Auftrag, Projekt kein Text', '/api/auftrag', good, '{"projekt": 5, "text": "Baue den Kern der Seite"}'],
+      ['Auftrag, Text zu kurz', '/api/auftrag', good, '{"projekt": "beispiel", "text": "kurz"}'],
+      ['Auftrag, Text zu lang', '/api/auftrag', good, JSON.stringify({ projekt: 'beispiel', text: 'x'.repeat(2001) })],
+      ['Abbrechen, unbekanntes Projekt', '/api/auftrag/abbrechen', good, '{"projekt": "fremd"}'],
+      ['Bauen, falsche Art', '/api/auftrag/bauen', good, '{"projekt": "beispiel", "art": "bauen"}'],
+      ['Verwerfen, unbekanntes Projekt', '/api/auftrag/verwerfen', good, '{"projekt": "fremd", "art": "auftrag-verwerfen"}'],
+      ['Regeln, falsche Art', '/api/regeln', good, '{"projekt": "beispiel", "art": "regeln-helfen", "text": "x"}'],
+      ['Regeln, unbekanntes Projekt', '/api/regeln/uebernehmen', good, '{"projekt": "fremd", "art": "regeln-uebernehmen"}'],
+      ['Regeln speichern, zu kurz', '/api/regeln/speichern', good, '{"projekt": "beispiel", "art": "regeln-speichern", "text": "kurz"}'],
+      ['Regeln, zu lang', '/api/regeln', good, JSON.stringify({ projekt: 'beispiel', art: 'regeln', text: 'y'.repeat(60001) })],
+      ['Regeln ordnen, zu lang', '/api/regeln/ordnen', good, JSON.stringify({ projekt: 'beispiel', art: 'regeln-ordnen', text: 'y'.repeat(60001) })],
+      ['Regeln auslagern, unbekanntes Projekt', '/api/regeln/auslagern', good, '{"projekt": "fremd", "art": "regeln-auslagern"}'],
+      ['Moment, unbekanntes Projekt', '/api/moment', good, '{}'],
+      ['Roadmap, falsche Art', '/api/roadmap', good, '{"projekt": "beispiel", "art": "chronik2"}'],
+      ['Chronik, unbekanntes Projekt', '/api/chronik', good, '{"projekt": "fremd", "art": "chronik"}'],
+      ['Aktion, falsche Art', '/api/aktion', good, '{"projekt": "beispiel", "art": "loeschen"}'],
+      ['Aktion, unbekanntes Projekt', '/api/aktion', good, '{"projekt": "fremd", "art": "pruefen"}'],
+      ['Anweisung, zu kurz', '/api/anweisung', good, '{"text": "ab"}'],
+      ['Anweisung, zu lang', '/api/anweisung', good, JSON.stringify({ text: 'z'.repeat(501) })],
+      ['Anweisung löschen, unbekannte Kennung', '/api/anweisung/loeschen', good, '{"id": "gibtsnicht"}'],
+      ['Entscheidung, unbekannte Art', '/api/entscheidung', good, '{}'],
+      ['Entscheidung, veralteter Vorschlag', '/api/entscheidung', good, '{"art": "freigeben", "projekt": "beispiel", "sha": "nicht-der-stand"}'],
+      ['Entscheidung, unbekanntes Projekt', '/api/entscheidung', good, '{"art": "freigeben", "projekt": "fremd", "sha": "x"}']
+    ];
+    let spoof = true;
+    for (const [label, path, headers, body, from] of cases) {
+      const address = from ?? '127.0.0.2';
+      let python = await this.post(Vergleich.pythonPort, path, headers, body, address);
+      let rust = await this.post(Vergleich.rustPort, path, headers, body, address);
+      if (python.error === 'EADDRNOTAVAIL' || rust.error === 'EADDRNOTAVAIL') {
+        spoof = false;
+        python = await this.post(Vergleich.pythonPort, path, headers, body, undefined);
+        rust = await this.post(Vergleich.rustPort, path, headers, body, undefined);
+      }
+      const name = `POST ${path} (${label})`;
+      this.check(`${name}: beide Seiten antworten`, !python.error && !rust.error, `Python ${python.error}, Rust ${rust.error}`);
+      if (python.error || rust.error) continue;
+      this.check(`${name}: Status`, python.status === rust.status, `Python ${python.status}, Rust ${rust.status}`);
+      this.check(`${name}: Inhalt`, python.body.equals(rust.body), `\n  Python ${python.body.toString()}\n  Rust   ${rust.body.toString()}`);
+      const left = JSON.stringify(this.visible(python.headers));
+      const right = JSON.stringify(this.visible(rust.headers));
+      this.check(`${name}: Köpfe`, left === right, `\n  Python ${left}\n  Rust   ${right}`);
+      this.check(`${name}: Content-Length stimmt`, Number(rust.headers['content-length']) === rust.body.length);
+    }
+    const oversize = [await this.post(Vergleich.pythonPort, '/api/auftrag', good, big, '127.0.0.2'), await this.post(Vergleich.rustPort, '/api/auftrag', good, big, '127.0.0.2')];
+    this.check('POST über 131072 Bytes: 413 oder abgebrochene Verbindung auf beiden Seiten', oversize.every((answer) => answer.status === 413 || answer.status === 403 || answer.error), oversize.map((answer) => answer.status ?? answer.error).join(', '));
+    const tief = await this.post(Vergleich.pythonPort, '/api/gibtsnicht', good, '{}', '127.0.0.2');
+    if (spoof && tief.status !== 404) console.log('Hinweis: 127.0.0.2 liegt in den Einstellungen dieses Rechners nicht im Heimnetz, alle Ablehnungen waren Adressprüfungen; die tieferen Regeln prüfen die Rust-Tests in tests::server.');
+    if (!spoof) console.log('Hinweis: 127.0.0.2 ist auf diesem Rechner nicht verfügbar, die Ablehnungen kamen von 127.0.0.1.');
+  }
+
   contract() {
     return new Promise((done) => {
       const child = spawn(process.execPath, [join(Vergleich.root, 'tests', 'vertrag.test.mjs'), `https://127.0.0.1:${Vergleich.rustPort}`, 'seite'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, VERTRAG_SPUR: '1', NODE_TLS_REJECT_UNAUTHORIZED: '0' } });
@@ -312,6 +415,7 @@ class Vergleich {
       for (const path of paths) for (const method of ['GET', 'HEAD']) await this.compare(path, method);
       await this.status();
       await this.liveChannel();
+      await this.rejections();
       const vertrag = await this.contract();
       this.check('Vertragstest, Teil Seite, gegen die Rust-Seite', vertrag.status === 0, vertrag.output.split('\n').slice(-12).join('\n'));
       const index = await this.fetch(Vergleich.rustPort, true, 'GET', '/');
