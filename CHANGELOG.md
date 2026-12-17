@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.33 (2026-12-17)
+
+- Schreibende Anfragen werden jetzt auf Herkunft, Inhaltstyp, Größe und Lesbarkeit geprüft. Ungültige Anfragen werden mit einer klaren Fehlermeldung abgelehnt.
+- Die 18 Befehle ohne KI-Aufruf sind auf dem Rust-Server angeschlossen und verhalten sich wie zuvor: Briefe, Briefkästen und Tagebuchzeilen werden gleich geschrieben.
+- Unbekannte Pfade antworten jetzt mit 404. Funktionen, die noch nicht verfügbar sind (Chat, Regelhelfer, Tresor, Projekt, Budget), antworten mit 501.
+- Schreibfehler werden als 500 im einheitlichen Fehlerformat gemeldet. Die README beschreibt den neuen Stand.
+
 ## 0.1.32 (2026-12-17)
 
 - Neu auf der Rust-Seite: `GET /api/live` liefert Änderungen am Stand sofort als Server-Sent Events, solange eine Verbindung offen ist.

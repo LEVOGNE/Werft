@@ -1565,7 +1565,6 @@ impl Netz {
         Some(format!("{a}.{b}.{c}.{d}/{}", self.laenge))
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn enthaelt(&self, adresse: &Self) -> bool {
         self.breite == adresse.breite && adresse.zahl & self.maske() == self.zahl
     }
@@ -1740,7 +1739,6 @@ impl Einstellungen {
         self.werte.iter().find(|(name, _)| name == schluessel).map(|(_, wert)| wert)
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn im_netz(&self, adresse: &str) -> bool {
         let Some(adresse) = Netz::adresse(adresse) else { return false };
         matches!(self.wert("netze"), Some(JsonWert::Liste(netze)) if netze.iter().any(|netz| matches!(netz, JsonWert::Text(text) if Netz::cidr(text).is_some_and(|netz| netz.enthaelt(&adresse)))))
@@ -16100,12 +16098,398 @@ impl Puls {
     }
 }
 
+struct Herkunft {
+    tower: Vec<String>,
+    herkunft: String,
+    einstellungen: Einstellungen,
+}
+
+impl Part for Herkunft {
+    type Level = Tier<5>;
+    const NAME: &'static str = "Herkunft";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Die Herkunft ist eine https-Adresse", holds: |herkunft| herkunft.herkunft.starts_with("https://") && herkunft.herkunft.len() > "https://".len() },
+        Rule { text: "Die Tower-Adressen enthalten die eigene Adresse", holds: |herkunft| herkunft.tower.len() == Herkunft::TOWER.len() + 1 },
+    ];
+}
+
+impl Interface for Herkunft {}
+
+impl Herkunft {
+    const TOWER: &'static [&'static str] = &["127.0.0.1", "::1"];
+    const GROESSE: i64 = 131_072;
+    const FRIST: Duration = Duration::from_secs(30);
+    const NUR_EIGENES_NETZ: &'static str = "Nur aus dem eigenen Netz erlaubt.";
+    const FREMDE_HERKUNFT: &'static str = "Fremde Herkunft abgelehnt.";
+    const NUR_JSON: &'static str = "Nur JSON.";
+    const ZU_GROSS: &'static str = "Die Anfrage ist zu groß.";
+    const UNLESBAR: &'static str = "Unlesbare Anfrage.";
+    const JSON: &'static str = "application/json";
+    const GLEICHE_HERKUNFT: &'static str = "same-origin";
+
+    fn aus(einstellungen: Einstellungen) -> Self {
+        let adresse = Projektliste::wort(einstellungen.wert("adresse"));
+        let tower = Self::TOWER.iter().map(|eigene| (*eigene).to_owned()).chain([adresse.clone()]).collect();
+        Self { tower, herkunft: format!("https://{adresse}"), einstellungen }
+    }
+
+    fn kopf(kopf: &HeaderMap, name: impl header::AsHeaderName) -> Option<&str> {
+        kopf.get(name).and_then(|wert| wert.to_str().ok())
+    }
+
+    fn pruefen(&self, adresse: &str, kopf: &HeaderMap) -> Option<Teile> {
+        if self.tower.iter().any(|eigene| eigene == adresse) || !self.einstellungen.im_netz(adresse) {
+            return Some(Seite::fehlerteile(StatusCode::FORBIDDEN, "forbidden", Self::NUR_EIGENES_NETZ));
+        }
+        let fremd = Self::kopf(kopf, header::ORIGIN) != Some(self.herkunft.as_str()) || kopf.get("sec-fetch-site").is_some_and(|wert| wert.to_str().ok() != Some(Self::GLEICHE_HERKUNFT));
+        if fremd {
+            return Some(Seite::fehlerteile(StatusCode::FORBIDDEN, "forbidden", Self::FREMDE_HERKUNFT));
+        }
+        if !Self::kopf(kopf, header::CONTENT_TYPE).is_some_and(|typ| typ.starts_with(Self::JSON)) {
+            return Some(Seite::fehlerteile(StatusCode::UNSUPPORTED_MEDIA_TYPE, "type", Self::NUR_JSON));
+        }
+        None
+    }
+
+    fn laenge(kopf: &HeaderMap) -> i64 {
+        match kopf.get(header::CONTENT_LENGTH) {
+            None => 0,
+            Some(wert) => match wert.to_str().map(str::trim) {
+                Ok("") => 0,
+                Ok(text) => text.parse().unwrap_or(-1),
+                Err(_) => -1,
+            },
+        }
+    }
+
+    async fn inhalt(&self, kopf: &HeaderMap, koerper: Body) -> Result<JsonWert, Teile> {
+        let laenge = Self::laenge(kopf);
+        if !(1..=Self::GROESSE).contains(&laenge) {
+            return Err(Seite::fehlerteile(StatusCode::PAYLOAD_TOO_LARGE, "too_large", Self::ZU_GROSS));
+        }
+        let unlesbar = || Seite::fehlerteile(StatusCode::BAD_REQUEST, "format", Self::UNLESBAR);
+        let grenze = usize::try_from(laenge).map_err(|_| unlesbar())?;
+        let roh = match tokio::time::timeout(Self::FRIST, axum::body::to_bytes(koerper, grenze)).await {
+            Ok(Ok(roh)) => roh,
+            Ok(Err(fehler)) => {
+                Self::log("koerper", &[("ergebnis", &fehler.to_string())]);
+                return Err(unlesbar());
+            }
+            Err(_) => {
+                Self::log("koerper", &[("ergebnis", "Zeitlimit beim Lesen der Anfrage")]);
+                return Err(unlesbar());
+            }
+        };
+        match JsonLeser::lesen(&roh) {
+            Ok(daten @ JsonWert::Tafel(_)) => Ok(daten),
+            _ => Err(unlesbar()),
+        }
+    }
+}
+
+struct Annahme {
+    wurzel: PathBuf,
+    tagebuch: Tagebuch,
+    jetzt: fn() -> f64,
+}
+
+impl Part for Annahme {
+    type Level = Tier<5>;
+    const NAME: &'static str = "Annahme";
+    const RULES: &'static [Rule<Self>] = &[Rule { text: "Die Wurzel der Annahme ist ein Ordner", holds: |annahme| annahme.wurzel.is_dir() }];
+}
+
+impl Interface for Annahme {}
+
+type Ergebnis = Result<Teile, String>;
+
+impl Annahme {
+    const BEFEHLE: &'static [(&'static str, &'static str)] = &[
+        ("/api/aktion", "ki.aktion"),
+        ("/api/chat/neu", "ki.neu"),
+        ("/api/auftrag", "auftrag.geben"),
+        ("/api/auftrag/abbrechen", "auftrag.abbrechen"),
+        ("/api/regeln", "regeln.verbessern"),
+        ("/api/regeln/uebernehmen", "regeln.uebernehmen"),
+        ("/api/regeln/verwerfen", "regeln.verwerfen"),
+        ("/api/regeln/speichern", "regeln.speichern"),
+        ("/api/regeln/auslagern", "regeln.auslagern"),
+        ("/api/regeln/ordnen", "regeln.ordnen"),
+        ("/api/moment", "moment.aufnehmen"),
+        ("/api/auftrag/bauen", "auftrag.bauen"),
+        ("/api/auftrag/verwerfen", "auftrag.verwerfen"),
+        ("/api/roadmap", "roadmap.pflegen"),
+        ("/api/chronik", "chronik.einrichten"),
+        ("/api/anweisung", "anweisung.merken"),
+        ("/api/anweisung/loeschen", "anweisung.loeschen"),
+        ("/api/entscheidung", "freigabe.entscheiden"),
+    ];
+    const NOCH_NICHT: &'static [&'static str] =
+        &["/api/chat", "/api/regeln/helfer", "/api/tresor", "/api/projekt", "/api/projekt/entfernen", "/api/projekt/pruefen", "/api/projekt/aendern", "/api/budget"];
+    const UNGEKLAPPT: &'static str = "Das hat nicht geklappt. Details im Protokoll.";
+    const KEIN_PROJEKT: &'static str = "Dieses Projekt gibt es nicht.";
+    const KEINE_ANFRAGE: &'static str = "Diese Anfrage gibt es nicht.";
+    const REGELARTEN: &'static [(&'static str, &'static str)] = &[
+        ("regeln", "du lässt die CLAUDE.md von Sonnet prüfen und ins Tower-System einsortieren"),
+        ("regeln-uebernehmen", "du übernimmst die neue CLAUDE.md"),
+        ("regeln-verwerfen", "du verwirfst den Vorschlag für die CLAUDE.md"),
+        ("regeln-speichern", "du speicherst deine bearbeitete CLAUDE.md"),
+        ("regeln-auslagern", "du nimmst die CLAUDE.md aus GitHub, sie liegt nur noch auf dem Tower"),
+        ("regeln-ordnen", ""),
+    ];
+    const EINFACHE: &'static [(&'static str, &'static str)] = &[("roadmap", "du lässt die Roadmap neu einschätzen"), ("chronik", "du legst den CHANGELOG auf GitHub an")];
+    const ORDNEN_ANFANG: &'static str = "Baue die CLAUDE.md in das feste Tower-System um. Sie hat danach genau diese Abschnitte in dieser Reihenfolge, jeweils als Überschrift mit ##: ";
+    const ORDNEN_ENDE: &'static str = ". Jede Regel ist eine eigene Zeile mit \"- \" am Anfang, ein klarer Satz. Behalte jede bestehende Regel und jede Wächter-Angabe, sortiere sie nur in den passenden Kasten, fasse doppelte zusammen. Nichts erfinden.";
+    const AUFTRAG: std::ops::RangeInclusive<usize> = 10..=2000;
+    const HINWEIS: usize = 2000;
+    const REGELN_MINDEST: usize = 20;
+    const VORSCHAU: usize = 160;
+
+    fn fuer(ort: &Ort) -> Self {
+        let wurzel = ort.wurzel().to_path_buf();
+        let unter = |datei: &Path| wurzel.join(datei.strip_prefix("/").unwrap_or(datei));
+        let tagebuch = Tagebuch { ziel: ort.tagebuch().map(unter), quellen: Ort::TAGEBUECHER.iter().map(|(_, datei)| unter(Path::new(datei))).collect() };
+        Self::mit(wurzel.clone(), tagebuch, Uhr::jetzt)
+    }
+
+    fn mit(wurzel: PathBuf, tagebuch: Tagebuch, jetzt: fn() -> f64) -> Self {
+        Self { wurzel, tagebuch, jetzt }
+    }
+
+    fn befehl(pfad: &str) -> Option<&'static str> {
+        Self::BEFEHLE.iter().find(|(url, _)| *url == pfad).map(|(_, befehl)| *befehl)
+    }
+
+    fn ort(&self, fest: &str) -> PathBuf {
+        self.wurzel.join(fest.trim_start_matches('/'))
+    }
+
+    fn problem(status: StatusCode, code: &str, text: &str) -> Ergebnis {
+        Ok(Seite::fehlerteile(status, code, text))
+    }
+
+    fn ungueltig(text: &str) -> Ergebnis {
+        Self::problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid", text)
+    }
+
+    fn belegt(text: &str) -> Ergebnis {
+        Self::problem(StatusCode::CONFLICT, "busy", text)
+    }
+
+    fn antwort(wert: &JsonWert) -> Ergebnis {
+        Ok((StatusCode::OK, Seite::JSON, JsonSchreiber::ZEILE.text(wert).into_bytes(), Seite::API_CACHE))
+    }
+
+    fn erledigt() -> Ergebnis {
+        Self::antwort(&Auswertung::tafel(vec![("ok", JsonWert::Wahrheit(true))]))
+    }
+
+    fn wort(daten: &JsonWert, name: &str) -> String {
+        daten.feld(name).filter(|wert| KiKasse::wahr(wert)).map(|wert| Projektliste::wort(Some(wert))).unwrap_or_default()
+    }
+
+    fn gestrichen(daten: &JsonWert, name: &str) -> String {
+        Auswertung::gestrichen(&Self::wort(daten, name))
+    }
+
+    fn text(wert: &str) -> JsonWert {
+        JsonWert::Text(wert.to_owned())
+    }
+
+    fn anfang(text: &str, zeichen: usize) -> String {
+        text.chars().take(zeichen).collect()
+    }
+
+    fn bekannt(&self, kennung: &str) -> bool {
+        Projektliste::kennung_passt(kennung) && Projektliste::oeffnen(&self.ort(Ort::PROJEKTLISTE)).eintrag(kennung).is_some()
+    }
+
+    fn auftrag(&self, kennung: &str) -> JsonWert {
+        let eintrag = JsonWert::Tafel(Zustand::oeffnen(&self.ort(Ort::ZUSTAND)).projekt(kennung));
+        eintrag.feld("auftrag").filter(|auftrag| matches!(auftrag, JsonWert::Tafel(_))).cloned().unwrap_or(JsonWert::Tafel(Vec::new()))
+    }
+
+    fn status(auftrag: &JsonWert) -> Option<String> {
+        match auftrag.feld("status") {
+            Some(JsonWert::Text(status)) => Some(status.clone()),
+            _ => None,
+        }
+    }
+
+    fn einwerfen(&self, ordner: &str, felder: Vec<(&str, JsonWert)>) -> Result<(), String> {
+        self.einwerfen_brief(ordner, &Auswertung::tafel(felder))
+    }
+
+    fn notieren(&self, art: &str, text: &str, projekt: &str) -> Result<(), String> {
+        self.tagebuch.eintragen((self.jetzt)(), art, text, projekt).map_err(|fehler| format!("Tagebuch nicht geschrieben: {fehler}"))
+    }
+
+    fn wunsch(&self, felder: Vec<(&str, JsonWert)>, text: &str, kennung: &str) -> Ergebnis {
+        self.einwerfen(Ort::WUENSCHE, felder)?;
+        self.notieren("entscheidung", text, kennung)?;
+        Self::erledigt()
+    }
+
+    fn ausfuehren(&self, befehl: &str, daten: &JsonWert) -> Ergebnis {
+        match befehl {
+            "auftrag.geben" => self.geben(daten),
+            "auftrag.abbrechen" => self.abbrechen(daten),
+            "auftrag.bauen" | "auftrag.verwerfen" => self.entscheiden(daten),
+            "regeln.verbessern" | "regeln.uebernehmen" | "regeln.verwerfen" | "regeln.speichern" | "regeln.auslagern" | "regeln.ordnen" => self.regeln(daten),
+            "moment.aufnehmen" => self.moment(daten),
+            "roadmap.pflegen" | "chronik.einrichten" => self.einfach(daten),
+            "anweisung.merken" => self.merken(daten),
+            "anweisung.loeschen" => self.loeschen(daten),
+            "freigabe.entscheiden" => self.freigeben(daten),
+            "ki.aktion" => self.aktion(daten),
+            "ki.neu" => self.neu(),
+            anders => Err(format!("Befehl ohne Ausführung: {anders}")),
+        }
+    }
+
+    fn geben(&self, daten: &JsonWert) -> Ergebnis {
+        let (text, kennung) = (Self::gestrichen(daten, "text"), Self::wort(daten, "projekt"));
+        if !self.bekannt(&kennung) {
+            return Self::ungueltig(Self::KEIN_PROJEKT);
+        }
+        if !Self::AUFTRAG.contains(&text.chars().count()) {
+            return Self::ungueltig("Beschreibe den Auftrag in 10 bis 2000 Zeichen.");
+        }
+        let auftrag = self.auftrag(&kennung);
+        let status = Self::status(&auftrag);
+        if status.as_deref().is_some_and(|status| Lauf::<Claude, Prozesse, Https>::AKTIV.contains(&status)) {
+            return Self::belegt("Es läuft schon ein Auftrag. Der nächste geht, wenn er fertig ist.");
+        }
+        let seit = auftrag.feld("zeit").filter(|zeit| KiKasse::wahr(zeit)).and_then(Projektliste::zahl).unwrap_or(0.0);
+        if status.as_deref() == Some("prüft") && (self.jetzt)() - seit < Lage::<Prozesse, Https>::HAENGT {
+            return Self::belegt("Die Einschätzung läuft noch. Gleich ist sie fertig.");
+        }
+        let felder = vec![("art", Self::text("bauen")), ("projekt", Self::text(&kennung)), ("text", Self::text(&text))];
+        self.wunsch(felder, &format!("du hast beauftragt: {}", Self::anfang(&text, Self::VORSCHAU)), &kennung)
+    }
+
+    fn regeln(&self, daten: &JsonWert) -> Ergebnis {
+        let (kennung, art) = (Self::wort(daten, "projekt"), Self::wort(daten, "art"));
+        if !self.bekannt(&kennung) || !Self::REGELARTEN.iter().any(|(bekannt, _)| *bekannt == art) {
+            return Self::ungueltig(Self::KEINE_ANFRAGE);
+        }
+        let text = Self::gestrichen(daten, "text");
+        let (art, hinweis) = if art == "regeln-ordnen" {
+            let kaesten = RegelHelfer::KAESTEN.iter().map(|(titel, _, hilfe)| format!("{titel} ({hilfe})")).collect::<Vec<_>>().join("; ");
+            ("regeln".to_owned(), Auswertung::gestrichen(&format!("{}{kaesten}{}", Self::ORDNEN_ANFANG, Self::ORDNEN_ENDE)))
+        } else {
+            (art, Self::gestrichen(daten, "hinweis"))
+        };
+        if text.chars().count() > KiHilfe::<Claude, Prozesse>::GROESSE || (art == "regeln-speichern" && text.chars().count() < Self::REGELN_MINDEST) {
+            return Self::ungueltig("Die CLAUDE.md ist leer oder zu lang.");
+        }
+        let beschreibung = Self::REGELARTEN.iter().find(|(bekannt, _)| *bekannt == art).map_or("", |(_, beschreibung)| *beschreibung);
+        let felder = vec![("art", Self::text(&art)), ("projekt", Self::text(&kennung)), ("text", Self::text(&text)), ("hinweis", Self::text(&Self::anfang(&hinweis, Self::HINWEIS)))];
+        self.wunsch(felder, beschreibung, &kennung)
+    }
+
+    fn entscheiden(&self, daten: &JsonWert) -> Ergebnis {
+        let (kennung, art) = (Self::wort(daten, "projekt"), Self::wort(daten, "art"));
+        if !self.bekannt(&kennung) || !["auftrag-bauen", "auftrag-verwerfen"].contains(&art.as_str()) {
+            return Self::ungueltig(Self::KEINE_ANFRAGE);
+        }
+        if Self::status(&self.auftrag(&kennung)).as_deref() != Some("eingeschätzt") {
+            return Self::belegt("Es wartet kein eingeschätzter Auftrag.");
+        }
+        let regeln = daten.feld("regeln").is_some_and(KiKasse::wahr);
+        let text = if art == "auftrag-bauen" {
+            format!("du gibst den Auftrag zum Bauen frei{}", if regeln { " und passt die Regel an" } else { "" })
+        } else {
+            "du verwirfst den Auftrag nach der Einschätzung".to_owned()
+        };
+        self.wunsch(vec![("art", Self::text(&art)), ("projekt", Self::text(&kennung)), ("regeln", JsonWert::Wahrheit(regeln))], &text, &kennung)
+    }
+
+    fn einfach(&self, daten: &JsonWert) -> Ergebnis {
+        let (kennung, art) = (Self::wort(daten, "projekt"), Self::wort(daten, "art"));
+        let Some((_, text)) = Self::EINFACHE.iter().find(|(bekannt, _)| *bekannt == art) else { return Self::ungueltig(Self::KEINE_ANFRAGE) };
+        if !self.bekannt(&kennung) {
+            return Self::ungueltig(Self::KEINE_ANFRAGE);
+        }
+        self.wunsch(vec![("art", Self::text(&art)), ("projekt", Self::text(&kennung))], text, &kennung)
+    }
+
+    fn moment(&self, daten: &JsonWert) -> Ergebnis {
+        let kennung = Self::wort(daten, "projekt");
+        if !self.bekannt(&kennung) {
+            return Self::ungueltig(Self::KEIN_PROJEKT);
+        }
+        self.wunsch(vec![("art", Self::text("moment")), ("projekt", Self::text(&kennung))], "du lässt das ganze Projekt neu lesen", &kennung)
+    }
+
+    fn abbrechen(&self, daten: &JsonWert) -> Ergebnis {
+        let kennung = Self::wort(daten, "projekt");
+        if !self.bekannt(&kennung) {
+            return Self::ungueltig(Self::KEIN_PROJEKT);
+        }
+        self.wunsch(vec![("art", Self::text("abbrechen")), ("projekt", Self::text(&kennung))], "du hast den Auftrag abgebrochen", &kennung)
+    }
+
+    fn aktion(&self, daten: &JsonWert) -> Ergebnis {
+        let (art, kennung) = (Self::wort(daten, "art"), Self::wort(daten, "projekt"));
+        let Some((_, beschreibung)) = Gespraech::AKTIONEN.iter().find(|(bekannt, _)| *bekannt == art) else { return Self::ungueltig("Diese Aktion gibt es nicht.") };
+        if !self.bekannt(&kennung) {
+            return Self::ungueltig("Diese Aktion gibt es nicht.");
+        }
+        self.wunsch(vec![("art", Self::text(&art)), ("projekt", Self::text(&kennung))], &format!("du hast angestoßen: {beschreibung}"), &kennung)
+    }
+
+    fn merken(&self, daten: &JsonWert) -> Ergebnis {
+        let anweisungen = Anweisungen::oeffnen(&self.ort(Ort::ANWEISUNGEN));
+        let text = Self::wort(daten, "text");
+        if let Some(fehlt) = anweisungen.pruefen(&text).first() {
+            return Self::ungueltig(&format!("{fehlt}."));
+        }
+        let eintrag = anweisungen.hinzufuegen(&text, (self.jetzt)())?;
+        self.notieren("anweisung", &format!("neu: {}", Projektliste::wort(eintrag.feld("text"))), "")?;
+        Self::antwort(&eintrag)
+    }
+
+    fn loeschen(&self, daten: &JsonWert) -> Ergebnis {
+        let anweisungen = Anweisungen::oeffnen(&self.ort(Ort::ANWEISUNGEN));
+        let entfernt = anweisungen.entfernen(&Self::wort(daten, "id")).map_err(|fehler| format!("Anweisungen nicht geschrieben: {fehler}"))?;
+        let Some(eintrag) = entfernt else { return Self::problem(StatusCode::NOT_FOUND, "not_found", "Diese Anweisung gibt es nicht mehr.") };
+        self.notieren("anweisung", &format!("gelöscht: {}", Projektliste::wort(eintrag.feld("text"))), "")?;
+        Self::antwort(&Auswertung::tafel(vec![("id", eintrag.feld("id").cloned().unwrap_or(JsonWert::Nichts))]))
+    }
+
+    fn freigeben(&self, daten: &JsonWert) -> Ergebnis {
+        let (art, projekt) = (Self::wort(daten, "art"), Self::wort(daten, "projekt"));
+        let grund = Self::anfang(&Self::gestrichen(daten, "grund"), Self::HINWEIS);
+        let brief = Auswertung::tafel(vec![("art", Self::text(&art)), ("projekt", Self::text(&projekt)), ("sha", Self::text(&Self::wort(daten, "sha"))), ("grund", Self::text(&grund))]);
+        let stand = Stand::oeffnen(&self.ort(Ort::STAND));
+        if let Some(fehlt) = Entscheidung::aus(&brief, &stand.projekt(&projekt)).broken().first() {
+            return Self::problem(StatusCode::CONFLICT, "conflict", &format!("{fehlt}."));
+        }
+        self.einwerfen_brief(Ort::ENTSCHEIDUNGEN, &brief)?;
+        let text = if grund.is_empty() { art } else { format!("{art}: {grund}") };
+        self.notieren("entscheidung", &text, &projekt)?;
+        Self::erledigt()
+    }
+
+    fn einwerfen_brief(&self, ordner: &str, brief: &JsonWert) -> Result<(), String> {
+        Briefkasten::neu(self.ort(ordner)).einwerfen(brief).map(drop).map_err(|fehler| format!("Brief nicht eingeworfen ({ordner}): {fehler}"))
+    }
+
+    fn neu(&self) -> Ergebnis {
+        Gespraech::neu(self.tagebuch.clone(), self.jetzt).neu_beginnen()?;
+        Self::erledigt()
+    }
+}
+
 struct Seite {
     wurzel: PathBuf,
     zertifikate: PathBuf,
     lage: Option<Lieferant>,
     berichte: Option<Berichtquelle>,
     puls: Option<Arc<Puls>>,
+    herkunft: Option<Herkunft>,
+    annahme: Option<Arc<Annahme>>,
 }
 
 type Lieferant = Arc<dyn Fn() -> Result<JsonWert, String> + Send + Sync>;
@@ -16118,6 +16502,10 @@ impl Part for Seite {
     const RULES: &'static [Rule<Self>] = &[
         Rule { text: "Der Seitenordner ist ein Ordner", holds: |seite| seite.wurzel.is_dir() },
         Rule { text: "Der Seitenordner enthält index.html", holds: |seite| seite.wurzel.join(Seite::START).is_file() },
+        Rule {
+            text: "Die Herkunftsprüfung und die Annahme sind gültig",
+            holds: |seite| seite.herkunft.as_ref().is_none_or(|herkunft| herkunft.broken().is_empty()) && seite.annahme.as_ref().is_none_or(|annahme| annahme.broken().is_empty()),
+        },
     ];
 }
 
@@ -16155,7 +16543,43 @@ impl Seite {
     const NICHT_ANGESCHLOSSEN: &'static str = "Diese Anfrage wird von der Rust-Seite noch nicht beantwortet.";
 
     fn neu(wurzel: PathBuf, zertifikate: PathBuf) -> Self {
-        Self { wurzel, zertifikate, lage: None, berichte: None, puls: None }
+        Self { wurzel, zertifikate, lage: None, berichte: None, puls: None, herkunft: None, annahme: None }
+    }
+
+    fn mit_annahme(mut self, herkunft: Herkunft, annahme: Annahme) -> Self {
+        self.herkunft = Some(herkunft);
+        self.annahme = Some(Arc::new(annahme));
+        self
+    }
+
+    fn angenommen(&self) -> bool {
+        self.herkunft.is_some() && self.annahme.is_some()
+    }
+
+    async fn annehmen(&self, request: Request, adresse: &str) -> Teile {
+        let (Some(herkunft), Some(annahme)) = (&self.herkunft, &self.annahme) else { return Self::fehlerteile(StatusCode::NOT_IMPLEMENTED, "not_implemented", Self::NICHT_ANGESCHLOSSEN) };
+        let (kopf, koerper) = request.into_parts();
+        if let Some(abgelehnt) = herkunft.pruefen(adresse, &kopf.headers) {
+            return abgelehnt;
+        }
+        let daten = match herkunft.inhalt(&kopf.headers, koerper).await {
+            Ok(daten) => daten,
+            Err(abgelehnt) => return abgelehnt,
+        };
+        let pfad = kopf.uri.path();
+        if Annahme::NOCH_NICHT.contains(&pfad) {
+            return Self::fehlerteile(StatusCode::NOT_IMPLEMENTED, "not_implemented", Self::NICHT_ANGESCHLOSSEN);
+        }
+        let Some(befehl) = Annahme::befehl(pfad) else { return Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT) };
+        Annahme::log(befehl, &[("adresse", adresse)]);
+        let arbeit = Arc::clone(annahme);
+        let fehler = match tokio::task::spawn_blocking(move || arbeit.ausfuehren(befehl, &daten)).await {
+            Ok(Ok(teile)) => return teile,
+            Ok(Err(fehler)) => fehler,
+            Err(fehler) => fehler.to_string(),
+        };
+        Self::log("fehler", &[("wo", pfad), ("ergebnis", &fehler)]);
+        Self::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Annahme::UNGEKLAPPT)
     }
 
     fn mit_lage(mut self, lage: Lieferant) -> Self {
@@ -16329,6 +16753,10 @@ impl Bedienung {
         {
             return Seitenanfrage::strom(puls);
         }
+        if *request.method() == Method::POST && seite.angenommen() {
+            let adresse = Seitenanfrage::adresse(&request);
+            return Seitenanfrage::senden(&Method::POST, seite.annehmen(request, &adresse).await);
+        }
         let teile = seite.ausliefern(request.method(), request.uri().path()).await;
         Seitenanfrage::senden(request.method(), teile)
     }
@@ -16390,7 +16818,10 @@ impl SeiteBefehl {
         }
         let lage = Arc::new(Lage::fuer(&ort));
         let (ordner, fuer_status) = (ort.seite(), lage.clone());
-        let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf()).mit_lage(Arc::new(move || fuer_status.status(&ordner))).mit_berichten(Arc::new(move |name| lage.bericht(name)));
+        let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf())
+            .mit_lage(Arc::new(move || fuer_status.status(&ordner)))
+            .mit_berichten(Arc::new(move |name| lage.bericht(name)))
+            .mit_annahme(Herkunft::aus(Einstellungen::laden()), Annahme::fuer(&ort));
         let adresse = format!("{}:{}", Self::ADRESSE, ort.port());
         let laufzeit = tokio::runtime::Handle::try_current().map_err(|fehler| format!("Keine Laufzeit: {fehler}"))?;
         tokio::task::block_in_place(|| laufzeit.block_on(Bedienung::starten(&adresse, seite, zertifikat)))?;
@@ -21260,7 +21691,9 @@ mod tests {
         use http_body_util::BodyExt;
         use tower::ServiceExt;
 
-        use crate::{Bedienung, Messer, Ort, Part, Prozesse, Puls, Seite, SeiteBefehl, Seitenanfrage, TlsKontext, TlsListener, Werft, Zertifikat};
+        use crate::{
+            Annahme, Bedienung, Command, Einstellungen, Herkunft, JsonWert, Messer, Ort, Part, Prozesse, Puls, Seite, SeiteBefehl, Seitenanfrage, Tagebuch, TlsKontext, TlsListener, Werft, Zertifikat,
+        };
 
         use super::Opensslattrappe;
 
@@ -21453,6 +21886,564 @@ mod tests {
                 assert!(String::from_utf8_lossy(&koerper).contains(r#""code": "not_implemented""#), "{methode}");
                 assert_eq!(wert(&kopf, "cache-control"), "no-store");
                 sicherheitskoepfe(&kopf);
+            }
+        }
+
+        const HEIMNETZ: &str = "192.168.178.50";
+        const HERKUNFT: &str = "https://192.168.178.38";
+        const PROJEKTE: &str = r#"{"projekte": {"beispiel": {"titel": "Beispiel", "github": "a/beispiel", "budget": 10}}, "chat_budget": 10.0}"#;
+        const FEHLER_ADRESSE: &str = r#"{"error": {"code": "forbidden", "message": "Nur aus dem eigenen Netz erlaubt."}}"#;
+        const FEHLER_HERKUNFT: &str = r#"{"error": {"code": "forbidden", "message": "Fremde Herkunft abgelehnt."}}"#;
+        const FEHLER_TYP: &str = r#"{"error": {"code": "type", "message": "Nur JSON."}}"#;
+        const FEHLER_GROESSE: &str = r#"{"error": {"code": "too_large", "message": "Die Anfrage ist zu groß."}}"#;
+        const FEHLER_FORMAT: &str = r#"{"error": {"code": "format", "message": "Unlesbare Anfrage."}}"#;
+        const OK: &str = r#"{"ok": true}"#;
+
+        struct Postfach {
+            router: Router,
+            wurzel: PathBuf,
+        }
+
+        fn annahme(name: &str) -> Postfach {
+            let (seite, zertifikate) = aufbauen(name);
+            let wurzel = seite.parent().expect("Wurzel").to_path_buf();
+            for ordner in ["srv/auftrag/wunsch", "srv/auftrag/entscheidung", "srv/seite", "srv/pruef/strecke"] {
+                fs::create_dir_all(wurzel.join(ordner)).expect("Ordner");
+            }
+            fs::write(wurzel.join("srv/seite/projekte.json"), PROJEKTE).expect("Projekte");
+            let mut einstellungen = Einstellungen::standard();
+            let text = |wert: &str| JsonWert::Text(wert.to_owned());
+            einstellungen.mischen(vec![("adresse".into(), text("192.168.178.38")), ("netze".into(), JsonWert::Liste(vec![text("192.168.178.0/24"), text("10.8.0.0/24")]))]);
+            let buch = wurzel.join("srv/seite/tagebuch.jsonl");
+            let tagebuch = Tagebuch { ziel: Some(buch.clone()), quellen: vec![buch] };
+            let seite = Seite::neu(seite, zertifikate).mit_annahme(Herkunft::aus(einstellungen), Annahme::mit(wurzel.clone(), tagebuch, || 1_000_000.0));
+            Postfach { router: Bedienung::router(seite), wurzel }
+        }
+
+        impl Postfach {
+            async fn roh(&self, pfad: &str, adresse: Option<&str>, kopf: &[(&str, &str)], inhalt: &str) -> (StatusCode, HeaderMap, String) {
+                let mut anfrage = Request::builder().method(Method::POST).uri(pfad);
+                for (name, wert) in kopf {
+                    anfrage = anfrage.header(*name, *wert);
+                }
+                let mut anfrage = anfrage.body(Body::from(inhalt.to_owned())).expect("Anfrage");
+                if let Some(adresse) = adresse {
+                    anfrage.extensions_mut().insert(ConnectInfo(SocketAddr::new(adresse.parse().expect("Adresse"), 50_000)));
+                }
+                let antwort = self.router.clone().oneshot(anfrage).await.expect("Antwort");
+                let (kopf, koerper) = antwort.into_parts();
+                (kopf.status, kopf.headers, String::from_utf8(koerper.collect().await.expect("Körper").to_bytes().to_vec()).expect("UTF-8"))
+            }
+
+            async fn von(&self, adresse: &str, pfad: &str, inhalt: &str) -> (StatusCode, String) {
+                let laenge = inhalt.len().to_string();
+                let kopf = [("origin", HERKUNFT), ("content-type", "application/json"), ("content-length", laenge.as_str())];
+                let (status, antwort_kopf, text) = self.roh(pfad, Some(adresse), &kopf, inhalt).await;
+                sicherheitskoepfe(&antwort_kopf);
+                assert_eq!(wert(&antwort_kopf, "content-type"), "application/json; charset=utf-8");
+                assert_eq!(wert(&antwort_kopf, "cache-control"), "no-store");
+                (status, text)
+            }
+
+            async fn senden(&self, pfad: &str, inhalt: &str) -> (StatusCode, String) {
+                self.von(HEIMNETZ, pfad, inhalt).await
+            }
+
+            fn ordner(&self, ordner: &str) -> PathBuf {
+                self.wurzel.join(ordner)
+            }
+
+            fn datei(&self, datei: &str, inhalt: &str) {
+                fs::write(self.wurzel.join(datei), inhalt).expect("Datei");
+            }
+
+            fn briefe(&self, ordner: &str) -> Vec<String> {
+                let mut namen: Vec<PathBuf> = fs::read_dir(self.ordner(ordner)).expect("Ordner").map(|eintrag| eintrag.expect("Eintrag").path()).collect();
+                namen.sort();
+                let mut inhalte: Vec<String> = namen.iter().map(|pfad| fs::read_to_string(pfad).expect("Brief")).collect();
+                inhalte.sort();
+                inhalte
+            }
+
+            fn tagebuch(&self) -> Vec<String> {
+                fs::read_to_string(self.ordner("srv/seite/tagebuch.jsonl")).map(|text| text.lines().map(str::to_owned).collect()).unwrap_or_default()
+            }
+        }
+
+        fn fehler(code: &str, text: &str) -> String {
+            format!(r#"{{"error": {{"code": "{code}", "message": "{text}"}}}}"#)
+        }
+
+        #[tokio::test]
+        async fn post_ohne_heimnetz_adresse_gibt_403_und_nichts_wird_geschrieben() {
+            let post = annahme("post-adresse");
+            let inhalt = r#"{"projekt": "beispiel", "text": "Baue den Kern der Seite"}"#;
+            let kopf = [("origin", HERKUNFT), ("content-type", "application/json"), ("content-length", "52")];
+            for adresse in [Some("127.0.0.1"), Some("::1"), Some("192.168.178.38"), Some("8.8.8.8"), Some("192.168.179.5"), Some("2001:db8::1"), None] {
+                let (status, _, text) = post.roh("/api/auftrag", adresse, &kopf, inhalt).await;
+                assert_eq!((status, text.as_str()), (StatusCode::FORBIDDEN, FEHLER_ADRESSE), "{adresse:?}");
+            }
+            let (status, _, _) = post.roh("/api/gibtsnicht", Some("8.8.8.8"), &[], "").await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(post.briefe("srv/auftrag/wunsch").is_empty() && post.tagebuch().is_empty());
+            for adresse in [HEIMNETZ, "10.8.0.7", "192.168.178.1"] {
+                assert_eq!(post.von(adresse, "/api/auftrag", inhalt).await.0, StatusCode::OK, "{adresse}");
+            }
+        }
+
+        #[tokio::test]
+        async fn post_mit_fremder_herkunft_gibt_403() {
+            let post = annahme("post-herkunft");
+            let inhalt = r#"{"projekt": "beispiel"}"#;
+            let laenge = inhalt.len().to_string();
+            let gut = [("origin", HERKUNFT), ("content-type", "application/json"), ("content-length", laenge.as_str())];
+            let ohne_origin = [("content-type", "application/json"), ("content-length", laenge.as_str())];
+            let fremd = [("origin", "https://böse.example"), ("content-type", "application/json"), ("content-length", laenge.as_str())];
+            let mit_port = [("origin", "https://192.168.178.38:443"), ("content-type", "application/json"), ("content-length", laenge.as_str())];
+            let nur_http = [("origin", "http://192.168.178.38"), ("content-type", "application/json"), ("content-length", laenge.as_str())];
+            for kopf in [&ohne_origin[..], &fremd[..], &mit_port[..], &nur_http[..]] {
+                let (status, _, text) = post.roh("/api/moment", Some(HEIMNETZ), kopf, inhalt).await;
+                assert_eq!((status, text.as_str()), (StatusCode::FORBIDDEN, FEHLER_HERKUNFT), "{kopf:?}");
+            }
+            for seite in ["cross-site", "same-site", "none", ""] {
+                let mut kopf = gut.to_vec();
+                kopf.push(("sec-fetch-site", seite));
+                let (status, _, text) = post.roh("/api/moment", Some(HEIMNETZ), &kopf, inhalt).await;
+                assert_eq!((status, text.as_str()), (StatusCode::FORBIDDEN, FEHLER_HERKUNFT), "{seite}");
+            }
+            assert!(post.briefe("srv/auftrag/wunsch").is_empty());
+            let mut kopf = gut.to_vec();
+            kopf.push(("sec-fetch-site", "same-origin"));
+            assert_eq!(post.roh("/api/moment", Some(HEIMNETZ), &kopf, inhalt).await.0, StatusCode::OK);
+            assert_eq!(post.roh("/api/moment", Some(HEIMNETZ), &gut, inhalt).await.0, StatusCode::OK);
+            let (status, _, text) = post.roh("/api/gibtsnicht", Some(HEIMNETZ), &fremd, inhalt).await;
+            assert_eq!((status, text.as_str()), (StatusCode::FORBIDDEN, FEHLER_HERKUNFT));
+        }
+
+        #[tokio::test]
+        async fn post_ohne_json_gibt_415() {
+            let post = annahme("post-typ");
+            let inhalt = r#"{"projekt": "beispiel"}"#;
+            let laenge = inhalt.len().to_string();
+            for typ in [None, Some("text/plain"), Some("application/x-www-form-urlencoded"), Some("Application/JSON"), Some("text/json")] {
+                let mut kopf = vec![("origin", HERKUNFT), ("content-length", laenge.as_str())];
+                kopf.extend(typ.map(|typ| ("content-type", typ)));
+                let (status, _, text) = post.roh("/api/moment", Some(HEIMNETZ), &kopf, inhalt).await;
+                assert_eq!((status, text.as_str()), (StatusCode::UNSUPPORTED_MEDIA_TYPE, FEHLER_TYP), "{typ:?}");
+            }
+            for typ in ["application/json", "application/json; charset=utf-8", "application/jsonx"] {
+                let kopf = [("origin", HERKUNFT), ("content-type", typ), ("content-length", laenge.as_str())];
+                assert_eq!(post.roh("/api/moment", Some(HEIMNETZ), &kopf, inhalt).await.0, StatusCode::OK, "{typ}");
+            }
+            assert_eq!(post.briefe("srv/auftrag/wunsch").len(), 3);
+        }
+
+        #[tokio::test]
+        async fn post_ausserhalb_von_1_bis_131072_bytes_gibt_413() {
+            let post = annahme("post-groesse");
+            let kopf = |laenge: Option<&'static str>| {
+                let mut kopf = vec![("origin", HERKUNFT), ("content-type", "application/json")];
+                kopf.extend(laenge.map(|laenge| ("content-length", laenge)));
+                kopf
+            };
+            for laenge in [None, Some("0"), Some("131073"), Some("-1"), Some("abc"), Some("99999999999999999999999"), Some("")] {
+                let (status, _, text) = post.roh("/api/moment", Some(HEIMNETZ), &kopf(laenge), r#"{"projekt": "beispiel"}"#).await;
+                assert_eq!((status, text.as_str()), (StatusCode::PAYLOAD_TOO_LARGE, FEHLER_GROESSE), "{laenge:?}");
+            }
+            let fuellung = "x".repeat(131_072 - r#"{"projekt": "beispiel", "text": ""}"#.len());
+            let voll = format!(r#"{{"projekt": "beispiel", "text": "{fuellung}"}}"#);
+            assert_eq!(voll.len(), 131_072);
+            let (status, text) = post.senden("/api/auftrag", &voll).await;
+            assert_eq!((status, text), (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Beschreibe den Auftrag in 10 bis 2000 Zeichen.")));
+            let zu_viel = format!("{voll} ");
+            let laenge = zu_viel.len().to_string();
+            let (status, _, text) = post.roh("/api/auftrag", Some(HEIMNETZ), &[("origin", HERKUNFT), ("content-type", "application/json"), ("content-length", laenge.as_str())], &zu_viel).await;
+            assert_eq!((status, text.as_str()), (StatusCode::PAYLOAD_TOO_LARGE, FEHLER_GROESSE));
+            assert_eq!(post.senden("/api/moment", "{\"projekt\": \"beispiel\"}").await, (StatusCode::OK, OK.to_owned()));
+        }
+
+        #[tokio::test]
+        async fn post_mit_unlesbarem_inhalt_oder_ohne_objekt_gibt_400() {
+            let post = annahme("post-format");
+            for inhalt in ["{", "nicht json", "[]", "null", "5", "\"text\"", "[{\"projekt\": \"beispiel\"}]", "true", "{\"a\": 1,}", "{'a': 1}"] {
+                assert_eq!(post.senden("/api/moment", inhalt).await, (StatusCode::BAD_REQUEST, FEHLER_FORMAT.to_owned()), "{inhalt}");
+            }
+            assert!(post.briefe("srv/auftrag/wunsch").is_empty());
+            assert_eq!(post.senden("/api/moment", "{}").await, (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Dieses Projekt gibt es nicht.")));
+            assert_eq!(post.senden("/api/moment", "{\"projekt\": \"beispiel\", \"projekt\": \"fremd\"}").await.0, StatusCode::UNPROCESSABLE_ENTITY, "letzter Wert gewinnt wie in Python");
+        }
+
+        #[tokio::test]
+        async fn post_auf_unbekannten_und_noch_nicht_angeschlossenen_pfaden() {
+            let post = annahme("post-pfade");
+            for pfad in ["/api/gibtsnicht", "/", "/app.js", "/api/auftrag/", "//api/auftrag", "/api/Auftrag", "/api/status", "/api/live"] {
+                assert_eq!(post.senden(pfad, "{}").await, (StatusCode::NOT_FOUND, fehler("not_found", "Unbekannte Anfrage.")), "{pfad}");
+            }
+            for pfad in Annahme::NOCH_NICHT {
+                let (status, text) = post.senden(pfad, "{}").await;
+                assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{pfad}");
+                assert!(text.contains(r#""code": "not_implemented""#), "{pfad}");
+            }
+            assert_eq!(post.senden("/api/moment?x=1", "{}").await.0, StatusCode::UNPROCESSABLE_ENTITY, "Anfrageteil wird abgetrennt");
+        }
+
+        #[tokio::test]
+        async fn auftrag_geben_wirft_den_brief_und_schreibt_das_tagebuch() {
+            let post = annahme("auftrag-geben");
+            let text = "Baue den Kern der Seite mit Ümläuten";
+            assert_eq!(post.senden("/api/auftrag", &format!(r#"{{"projekt": "beispiel", "text": "  {text}  "}}"#)).await, (StatusCode::OK, OK.to_owned()));
+            assert_eq!(post.briefe("srv/auftrag/wunsch"), vec![format!(r#"{{"art": "bauen", "projekt": "beispiel", "text": "{text}"}}"#)]);
+            let buch = post.tagebuch();
+            assert_eq!(buch.len(), 1);
+            assert!(buch[0].contains(r#""art": "entscheidung""#) && buch[0].contains(r#""projekt": "beispiel""#) && buch[0].contains(&format!("du hast beauftragt: {text}")), "{}", buch[0]);
+            let lang = "ä".repeat(200);
+            post.senden("/api/auftrag", &format!(r#"{{"projekt": "beispiel", "text": "{lang}"}}"#)).await;
+            assert!(post.tagebuch()[1].contains(&format!("du hast beauftragt: {}\"", "ä".repeat(160))));
+        }
+
+        #[tokio::test]
+        async fn auftrag_geben_lehnt_jede_regel_einzeln_ab_mit_gegenprobe() {
+            let post = annahme("auftrag-regeln");
+            let kein_projekt = fehler("invalid", "Dieses Projekt gibt es nicht.");
+            let kurz = fehler("invalid", "Beschreibe den Auftrag in 10 bis 2000 Zeichen.");
+            for inhalt in [
+                r#"{"text": "Baue den Kern der Seite"}"#,
+                r#"{"projekt": "fremd", "text": "Baue den Kern der Seite"}"#,
+                r#"{"projekt": "../x", "text": "Baue den Kern der Seite"}"#,
+                r#"{"projekt": 5, "text": "Baue den Kern der Seite"}"#,
+                r#"{"projekt": ["beispiel"], "text": "Baue den Kern der Seite"}"#,
+            ] {
+                assert_eq!(post.senden("/api/auftrag", inhalt).await, (StatusCode::UNPROCESSABLE_ENTITY, kein_projekt.clone()), "{inhalt}");
+            }
+            let lang = "x".repeat(2001);
+            for text in ["", "         ", "kurz", "123456789", &lang] {
+                let (status, antwort) = post.senden("/api/auftrag", &format!(r#"{{"projekt": "beispiel", "text": "{text}"}}"#)).await;
+                assert_eq!((status, antwort), (StatusCode::UNPROCESSABLE_ENTITY, kurz.clone()), "{text}");
+            }
+            assert_eq!(post.senden("/api/auftrag", r#"{"projekt": "beispiel"}"#).await, (StatusCode::UNPROCESSABLE_ENTITY, kurz.clone()));
+            assert_eq!(post.senden("/api/auftrag", r#"{"projekt": "beispiel", "text": 1234567890}"#).await.0, StatusCode::OK, "Zahl wird zum Text wie in Python");
+            let genau = "x".repeat(2000);
+            let (status, _) = post.senden("/api/auftrag", &format!(r#"{{"projekt": "beispiel", "text": "{genau}"}}"#)).await;
+            assert_eq!(status, StatusCode::OK);
+            let zehn = "x".repeat(10);
+            let (status, _) = post.senden("/api/auftrag", &format!(r#"{{"projekt": "beispiel", "text": "{zehn}"}}"#)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(post.briefe("srv/auftrag/wunsch").len(), 3);
+            assert_eq!(post.tagebuch().len(), 3);
+        }
+
+        #[tokio::test]
+        async fn auftrag_geben_wartet_bei_laufendem_auftrag_und_haengender_einschaetzung() {
+            let post = annahme("auftrag-belegt");
+            let inhalt = r#"{"projekt": "beispiel", "text": "Baue den Kern der Seite"}"#;
+            let belegt = fehler("busy", "Es läuft schon ein Auftrag. Der nächste geht, wenn er fertig ist.");
+            for status in ["neu", "baut", "veröffentlicht gerade", "pausiert"] {
+                post.datei("srv/pruef/strecke/zustand.json", &format!(r#"{{"beispiel": {{"auftrag": {{"status": "{status}"}}}}}}"#));
+                assert_eq!(post.senden("/api/auftrag", inhalt).await, (StatusCode::CONFLICT, belegt.clone()), "{status}");
+            }
+            let schaetzt = fehler("busy", "Die Einschätzung läuft noch. Gleich ist sie fertig.");
+            post.datei("srv/pruef/strecke/zustand.json", r#"{"beispiel": {"auftrag": {"status": "prüft", "zeit": 999000.0}}}"#);
+            assert_eq!(post.senden("/api/auftrag", inhalt).await, (StatusCode::CONFLICT, schaetzt.clone()));
+            post.datei("srv/pruef/strecke/zustand.json", r#"{"beispiel": {"auftrag": {"status": "prüft"}}}"#);
+            assert_eq!(post.senden("/api/auftrag", inhalt).await, (StatusCode::OK, OK.to_owned()), "ohne Zeit gilt sie als hängend");
+            post.datei("srv/pruef/strecke/zustand.json", r#"{"beispiel": {"auftrag": {"status": "prüft", "zeit": 996999.0}}}"#);
+            assert_eq!(post.senden("/api/auftrag", inhalt).await, (StatusCode::OK, OK.to_owned()), "nach 3000 Sekunden hängt sie");
+            post.datei("srv/pruef/strecke/zustand.json", r#"{"beispiel": {"auftrag": {"status": "fertig"}}}"#);
+            assert_eq!(post.senden("/api/auftrag", inhalt).await.0, StatusCode::OK);
+            post.datei("srv/pruef/strecke/zustand.json", r#"{"beispiel": {"auftrag": {"status": "eingeschätzt"}}}"#);
+            assert_eq!(post.senden("/api/auftrag", inhalt).await.0, StatusCode::OK);
+            assert_eq!(post.briefe("srv/auftrag/wunsch").len(), 4);
+        }
+
+        #[tokio::test]
+        async fn auftrag_bauen_und_verwerfen_brauchen_einen_eingeschaetzten_auftrag() {
+            let post = annahme("auftrag-entscheiden");
+            let nichts = (StatusCode::CONFLICT, fehler("busy", "Es wartet kein eingeschätzter Auftrag."));
+            let unbekannt = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Diese Anfrage gibt es nicht."));
+            assert_eq!(post.senden("/api/auftrag/bauen", r#"{"projekt": "beispiel", "art": "auftrag-bauen"}"#).await, nichts);
+            post.datei("srv/pruef/strecke/zustand.json", r#"{"beispiel": {"auftrag": {"status": "eingeschätzt"}}}"#);
+            for inhalt in [r#"{"projekt": "beispiel", "art": "bauen"}"#, r#"{"projekt": "beispiel"}"#, r#"{"projekt": "fremd", "art": "auftrag-bauen"}"#, r#"{"art": "auftrag-bauen"}"#] {
+                assert_eq!(post.senden("/api/auftrag/bauen", inhalt).await, unbekannt, "{inhalt}");
+            }
+            assert!(post.briefe("srv/auftrag/wunsch").is_empty());
+            assert_eq!(post.senden("/api/auftrag/bauen", r#"{"projekt": "beispiel", "art": "auftrag-bauen", "regeln": true}"#).await, (StatusCode::OK, OK.to_owned()));
+            assert_eq!(post.senden("/api/auftrag/bauen", r#"{"projekt": "beispiel", "art": "auftrag-bauen"}"#).await.0, StatusCode::OK);
+            assert_eq!(post.senden("/api/auftrag/verwerfen", r#"{"projekt": "beispiel", "art": "auftrag-verwerfen", "regeln": 0}"#).await.0, StatusCode::OK);
+            assert_eq!(
+                post.briefe("srv/auftrag/wunsch"),
+                vec![
+                    r#"{"art": "auftrag-bauen", "projekt": "beispiel", "regeln": false}"#,
+                    r#"{"art": "auftrag-bauen", "projekt": "beispiel", "regeln": true}"#,
+                    r#"{"art": "auftrag-verwerfen", "projekt": "beispiel", "regeln": false}"#,
+                ]
+            );
+            let buch = post.tagebuch().join("\n");
+            for text in ["du gibst den Auftrag zum Bauen frei und passt die Regel an", "du gibst den Auftrag zum Bauen frei\"", "du verwirfst den Auftrag nach der Einschätzung"] {
+                assert!(buch.contains(text), "{text}");
+            }
+        }
+
+        #[tokio::test]
+        async fn einfache_wuensche_werfen_denselben_brief_wie_python() {
+            let post = annahme("einfache-wuensche");
+            for (pfad, inhalt, brief, text) in [
+                ("/api/auftrag/abbrechen", r#"{"projekt": "beispiel"}"#, r#"{"art": "abbrechen", "projekt": "beispiel"}"#, "du hast den Auftrag abgebrochen"),
+                ("/api/moment", r#"{"projekt": "beispiel"}"#, r#"{"art": "moment", "projekt": "beispiel"}"#, "du lässt das ganze Projekt neu lesen"),
+                ("/api/roadmap", r#"{"projekt": "beispiel", "art": "roadmap"}"#, r#"{"art": "roadmap", "projekt": "beispiel"}"#, "du lässt die Roadmap neu einschätzen"),
+                ("/api/chronik", r#"{"projekt": "beispiel", "art": "chronik"}"#, r#"{"art": "chronik", "projekt": "beispiel"}"#, "du legst den CHANGELOG auf GitHub an"),
+                ("/api/aktion", r#"{"projekt": "beispiel", "art": "pruefen"}"#, r#"{"art": "pruefen", "projekt": "beispiel"}"#, "du hast angestoßen: Prüfung jetzt starten"),
+                ("/api/aktion", r#"{"projekt": "beispiel", "art": "reparieren"}"#, r#"{"art": "reparieren", "projekt": "beispiel"}"#, "du hast angestoßen: KI jetzt reparieren lassen"),
+            ] {
+                let vorher = post.briefe("srv/auftrag/wunsch").len();
+                assert_eq!(post.senden(pfad, inhalt).await, (StatusCode::OK, OK.to_owned()), "{pfad}");
+                let briefe = post.briefe("srv/auftrag/wunsch");
+                assert_eq!((briefe.len(), briefe.iter().filter(|eintrag| eintrag.as_str() == brief).count()), (vorher + 1, 1), "{pfad}: {briefe:?}");
+                assert!(post.tagebuch().last().expect("Zeile").contains(text), "{pfad}");
+            }
+            let wunsch = post.briefe("srv/auftrag/wunsch").len();
+            let buch = post.tagebuch().len();
+            for (pfad, inhalt, soll) in [
+                ("/api/auftrag/abbrechen", r#"{"projekt": "fremd"}"#, "Dieses Projekt gibt es nicht."),
+                ("/api/moment", r#"{}"#, "Dieses Projekt gibt es nicht."),
+                ("/api/roadmap", r#"{"projekt": "beispiel", "art": "chronik2"}"#, "Diese Anfrage gibt es nicht."),
+                ("/api/roadmap", r#"{"projekt": "beispiel", "art": "regeln"}"#, "Diese Anfrage gibt es nicht."),
+                ("/api/chronik", r#"{"projekt": "fremd", "art": "chronik"}"#, "Diese Anfrage gibt es nicht."),
+                ("/api/aktion", r#"{"projekt": "beispiel", "art": "loeschen"}"#, "Diese Aktion gibt es nicht."),
+                ("/api/aktion", r#"{"projekt": "fremd", "art": "pruefen"}"#, "Diese Aktion gibt es nicht."),
+                ("/api/aktion", r#"{"projekt": "beispiel"}"#, "Diese Aktion gibt es nicht."),
+            ] {
+                assert_eq!(post.senden(pfad, inhalt).await, (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", soll)), "{pfad} {inhalt}");
+            }
+            assert_eq!((post.briefe("srv/auftrag/wunsch").len(), post.tagebuch().len()), (wunsch, buch));
+        }
+
+        #[tokio::test]
+        async fn regeln_befehle_werfen_briefe_mit_text_und_hinweis() {
+            let post = annahme("regeln-befehle");
+            let datei = "# Regeln\\n\\n- Immer prüfen und sauber arbeiten\\n";
+            for (pfad, art, tagebuch) in [
+                ("/api/regeln", "regeln", "du lässt die CLAUDE.md von Sonnet prüfen und ins Tower-System einsortieren"),
+                ("/api/regeln/uebernehmen", "regeln-uebernehmen", "du übernimmst die neue CLAUDE.md"),
+                ("/api/regeln/verwerfen", "regeln-verwerfen", "du verwirfst den Vorschlag für die CLAUDE.md"),
+                ("/api/regeln/speichern", "regeln-speichern", "du speicherst deine bearbeitete CLAUDE.md"),
+                ("/api/regeln/auslagern", "regeln-auslagern", "du nimmst die CLAUDE.md aus GitHub, sie liegt nur noch auf dem Tower"),
+            ] {
+                let inhalt = format!(r#"{{"projekt": "beispiel", "art": "{art}", "text": " {datei}", "hinweis": " nur kurz "}}"#);
+                assert_eq!(post.senden(pfad, &inhalt).await, (StatusCode::OK, OK.to_owned()), "{pfad}");
+                let briefe = post.briefe("srv/auftrag/wunsch");
+                let soll = format!(r##"{{"art": "{art}", "projekt": "beispiel", "text": "# Regeln\n\n- Immer prüfen und sauber arbeiten", "hinweis": "nur kurz"}}"##);
+                assert!(briefe.contains(&soll), "{pfad}: {briefe:?}");
+                assert!(post.tagebuch().last().expect("Zeile").contains(tagebuch), "{pfad}");
+            }
+        }
+
+        #[tokio::test]
+        async fn regeln_ordnen_wird_zu_regeln_mit_festem_hinweis() {
+            let post = annahme("regeln-ordnen");
+            assert_eq!(post.senden("/api/regeln/ordnen", r#"{"projekt": "beispiel", "art": "regeln-ordnen", "text": "- Eine Regel", "hinweis": "wird ersetzt"}"#).await.0, StatusCode::OK);
+            let briefe = post.briefe("srv/auftrag/wunsch");
+            let brief = &briefe[0];
+            assert!(brief.starts_with(r#"{"art": "regeln", "projekt": "beispiel", "text": "- Eine Regel", "hinweis": "Baue die CLAUDE.md in das feste Tower-System um. Sie hat danach genau diese Abschnitte in dieser Reihenfolge, jeweils als Überschrift mit ##: Projekt (Was das Projekt ist und wofür es da ist); Muss (Was jede KI immer tun muss); Verboten (Was nie passieren darf); Befehle (Wie man baut, testet und prüft); "#), "{brief}");
+            assert!(brief.ends_with(r#". Jede Regel ist eine eigene Zeile mit \"- \" am Anfang, ein klarer Satz. Behalte jede bestehende Regel und jede Wächter-Angabe, sortiere sie nur in den passenden Kasten, fasse doppelte zusammen. Nichts erfinden."}"#), "{brief}");
+            assert!(!brief.contains("wird ersetzt"));
+            assert!(post.tagebuch()[0].contains("du lässt die CLAUDE.md von Sonnet prüfen und ins Tower-System einsortieren"));
+        }
+
+        #[tokio::test]
+        async fn regeln_lehnen_jede_regel_einzeln_ab_mit_gegenprobe() {
+            let post = annahme("regeln-regeln");
+            let unbekannt = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Diese Anfrage gibt es nicht."));
+            for inhalt in [
+                r#"{"projekt": "fremd", "art": "regeln", "text": "x"}"#,
+                r#"{"projekt": "beispiel", "art": "regeln-helfen"}"#,
+                r#"{"projekt": "beispiel"}"#,
+                r#"{"art": "regeln"}"#,
+                r#"{"projekt": "beispiel", "art": "auftrag-bauen"}"#,
+            ] {
+                assert_eq!(post.senden("/api/regeln", inhalt).await, unbekannt, "{inhalt}");
+            }
+            let zu = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Die CLAUDE.md ist leer oder zu lang."));
+            let kurz = "y".repeat(19);
+            let genau = "y".repeat(20);
+            let gross = "y".repeat(60_001);
+            let grenze = "y".repeat(60_000);
+            for text in [kurz.as_str(), "", "   ", gross.as_str()] {
+                let art = if text.len() > 100 { "regeln" } else { "regeln-speichern" };
+                assert_eq!(post.senden("/api/regeln/speichern", &format!(r#"{{"projekt": "beispiel", "art": "{art}", "text": "{text}"}}"#)).await, zu, "{}", text.len());
+            }
+            assert_eq!(post.senden("/api/regeln/speichern", &format!(r#"{{"projekt": "beispiel", "art": "regeln-speichern", "text": "{genau}"}}"#)).await.0, StatusCode::OK);
+            assert_eq!(post.senden("/api/regeln", &format!(r#"{{"projekt": "beispiel", "art": "regeln", "text": "{grenze}"}}"#)).await.0, StatusCode::OK);
+            assert_eq!(post.senden("/api/regeln/verwerfen", r#"{"projekt": "beispiel", "art": "regeln-verwerfen"}"#).await.0, StatusCode::OK, "leerer Text ist beim Verwerfen erlaubt");
+            let lang = "h".repeat(2500);
+            assert_eq!(post.senden("/api/regeln/uebernehmen", &format!(r#"{{"projekt": "beispiel", "art": "regeln-uebernehmen", "hinweis": "{lang}"}}"#)).await.0, StatusCode::OK);
+            let briefe = post.briefe("srv/auftrag/wunsch");
+            assert_eq!(briefe.len(), 4);
+            assert!(
+                briefe.iter().any(|brief| brief.contains(r#""art": "regeln-uebernehmen""#) && brief.ends_with(&format!(r#""hinweis": "{}"}}"#, "h".repeat(2000)))),
+                "Hinweis wird auf 2000 Zeichen gekürzt"
+            );
+        }
+
+        #[tokio::test]
+        async fn anweisungen_merken_und_loeschen_wie_python() {
+            let post = annahme("anweisungen");
+            let (status, text) = post.senden("/api/anweisung", r#"{"text": "  Immer Tests schreiben  "}"#).await;
+            assert_eq!(status, StatusCode::OK);
+            let kennung = text.split('"').nth(3).expect("Kennung").to_owned();
+            assert_eq!(kennung.len(), 10);
+            assert_eq!(text, format!(r#"{{"id": "{kennung}", "text": "Immer Tests schreiben", "zeit": 1000000.0}}"#));
+            let gespeichert = fs::read_to_string(post.ordner("srv/seite/anweisungen.json")).expect("Anweisungen");
+            assert!(gespeichert.contains("Immer Tests schreiben"), "{gespeichert}");
+            assert!(post.tagebuch()[0].contains(r#""art": "anweisung""#) && post.tagebuch()[0].contains("neu: Immer Tests schreiben"));
+            let (status, text) = post.senden("/api/anweisung/loeschen", &format!(r#"{{"id": "{kennung}"}}"#)).await;
+            assert_eq!((status, text), (StatusCode::OK, format!(r#"{{"id": "{kennung}"}}"#)));
+            assert!(post.tagebuch()[1].contains("gelöscht: Immer Tests schreiben"));
+            let weg = (StatusCode::NOT_FOUND, fehler("not_found", "Diese Anweisung gibt es nicht mehr."));
+            assert_eq!(post.senden("/api/anweisung/loeschen", &format!(r#"{{"id": "{kennung}"}}"#)).await, weg);
+            for inhalt in ["{}", r#"{"id": 5}"#, r#"{"id": ""}"#] {
+                assert_eq!(post.senden("/api/anweisung/loeschen", inhalt).await, weg, "{inhalt}");
+            }
+            assert_eq!(post.tagebuch().len(), 2);
+        }
+
+        #[tokio::test]
+        async fn anweisung_merken_lehnt_jede_regel_einzeln_ab_mit_gegenprobe() {
+            let post = annahme("anweisung-regeln");
+            let laenge = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Die Anweisung ist 3 bis 500 Zeichen lang."));
+            for text in ["", "ab", "  ab  ", &"z".repeat(501)] {
+                assert_eq!(post.senden("/api/anweisung", &format!(r#"{{"text": "{text}"}}"#)).await, laenge, "{}", text.len());
+            }
+            assert_eq!(post.senden("/api/anweisung", "{}").await, laenge);
+            assert_eq!(post.senden("/api/anweisung", r#"{"text": "abc"}"#).await.0, StatusCode::OK);
+            assert_eq!(post.senden("/api/anweisung", &format!(r#"{{"text": "{}"}}"#, "z".repeat(500))).await.0, StatusCode::OK);
+            let liste: Vec<String> = (0..29).map(|nummer| format!(r#"{{"id": "{nummer}", "text": "Regel {nummer}", "zeit": 1.0}}"#)).collect();
+            post.datei("srv/seite/anweisungen.json", &format!("[{}]", liste.join(", ")));
+            assert_eq!(post.senden("/api/anweisung", r#"{"text": "Die dreißigste"}"#).await.0, StatusCode::OK);
+            let voll = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Es gibt höchstens 30 Anweisungen."));
+            assert_eq!(post.senden("/api/anweisung", r#"{"text": "Die einunddreißigste"}"#).await, voll);
+            assert_eq!(post.tagebuch().len(), 3);
+        }
+
+        #[tokio::test]
+        async fn freigabe_entscheiden_prueft_art_status_und_sha() {
+            let post = annahme("freigabe-entscheiden");
+            let art = (StatusCode::CONFLICT, fehler("conflict", "Diese Entscheidung gibt es nicht."));
+            let alt = (StatusCode::CONFLICT, fehler("conflict", "Der Vorschlag hat sich inzwischen geändert. Bitte die Seite neu laden."));
+            post.datei("srv/auftrag/stand.json", r#"{"beispiel": {"status": "wartet", "sha": "abc123"}}"#);
+            for inhalt in ["{}", r#"{"art": "loeschen", "projekt": "beispiel", "sha": "abc123"}"#, r#"{"projekt": "beispiel", "sha": "abc123"}"#] {
+                assert_eq!(post.senden("/api/entscheidung", inhalt).await, art, "{inhalt}");
+            }
+            for inhalt in [
+                r#"{"art": "freigeben", "projekt": "beispiel", "sha": "anders"}"#,
+                r#"{"art": "freigeben", "projekt": "beispiel"}"#,
+                r#"{"art": "freigeben", "projekt": "fremd", "sha": "abc123"}"#,
+                r#"{"art": "nochmal", "projekt": "beispiel", "sha": "abc123"}"#,
+            ] {
+                assert_eq!(post.senden("/api/entscheidung", inhalt).await, alt, "{inhalt}");
+            }
+            assert!(post.briefe("srv/auftrag/entscheidung").is_empty() && post.tagebuch().is_empty());
+            assert_eq!(post.senden("/api/entscheidung", r#"{"art": "ablehnen", "projekt": "beispiel", "sha": "abc123", "grund": "  zu laut  "}"#).await, (StatusCode::OK, OK.to_owned()));
+            assert_eq!(post.senden("/api/entscheidung", r#"{"art": "freigeben", "projekt": "beispiel", "sha": "abc123"}"#).await.0, StatusCode::OK);
+            assert_eq!(
+                post.briefe("srv/auftrag/entscheidung"),
+                vec![r#"{"art": "ablehnen", "projekt": "beispiel", "sha": "abc123", "grund": "zu laut"}"#, r#"{"art": "freigeben", "projekt": "beispiel", "sha": "abc123", "grund": ""}"#]
+            );
+            let buch = post.tagebuch();
+            assert!(buch[0].contains("ablehnen: zu laut") && buch[0].contains(r#""projekt": "beispiel""#), "{}", buch[0]);
+            assert!(buch[1].contains(r#""text": "freigeben""#), "{}", buch[1]);
+            post.datei("srv/auftrag/stand.json", r#"{"beispiel": {"status": "frage", "sha": "abc123"}}"#);
+            assert_eq!(post.senden("/api/entscheidung", r#"{"art": "freigeben", "projekt": "beispiel", "sha": "abc123"}"#).await, alt);
+            assert_eq!(post.senden("/api/entscheidung", r#"{"art": "nochmal", "projekt": "beispiel", "sha": "abc123"}"#).await.0, StatusCode::OK);
+            assert_eq!(post.senden("/api/entscheidung", r#"{"art": "verwerfen", "projekt": "beispiel", "sha": "abc123"}"#).await.0, StatusCode::OK);
+        }
+
+        #[tokio::test]
+        async fn neues_gespraech_schreibt_die_tagebuchzeile_neu() {
+            let post = annahme("gespraech-neu");
+            assert_eq!(post.senden("/api/chat/neu", "{}").await, (StatusCode::OK, OK.to_owned()));
+            let buch = post.tagebuch();
+            assert_eq!(buch.len(), 1);
+            assert!(buch[0].contains(r#""art": "neu""#) && buch[0].contains("neues Gespräch"), "{}", buch[0]);
+            assert!(post.briefe("srv/auftrag/wunsch").is_empty());
+        }
+
+        #[tokio::test]
+        async fn fehlender_briefkasten_gibt_500_im_fehlerformat_ohne_tagebuchzeile() {
+            let post = annahme("briefkasten-fehlt");
+            fs::remove_dir_all(post.ordner("srv/auftrag/wunsch")).expect("löschen");
+            let (status, text) = post.senden("/api/moment", r#"{"projekt": "beispiel"}"#).await;
+            assert_eq!((status, text), (StatusCode::INTERNAL_SERVER_ERROR, fehler("server", "Das hat nicht geklappt. Details im Protokoll.")));
+            assert!(post.tagebuch().is_empty());
+            fs::create_dir_all(post.ordner("srv/auftrag/wunsch")).expect("anlegen");
+            assert_eq!(post.senden("/api/moment", r#"{"projekt": "beispiel"}"#).await.0, StatusCode::OK);
+        }
+
+        #[tokio::test]
+        async fn ohne_annahme_bleibt_post_nicht_angeschlossen() {
+            let (router, _, _) = router("post-ohne-annahme");
+            let antwort = router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/moment")
+                        .header("origin", HERKUNFT)
+                        .header("content-type", "application/json")
+                        .header("content-length", "2")
+                        .body(Body::from("{}"))
+                        .expect("Anfrage"),
+                )
+                .await
+                .expect("Antwort");
+            assert_eq!(antwort.status(), StatusCode::NOT_IMPLEMENTED);
+        }
+
+        #[test]
+        fn befehle_der_seite_haben_dieselben_pfade_und_namen_wie_python() {
+            let python = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("strecke/strecke.py")).expect("strecke.py");
+            let anfang = python.find("self.routen = {").expect("Routentafel");
+            let tafel = &python[anfang..anfang + python[anfang..].find("        }\n").expect("Ende")];
+            for (pfad, befehl) in Annahme::BEFEHLE {
+                assert!(tafel.contains(&format!("\"{pfad}\": (\"{befehl}\", ")), "{pfad} {befehl} weicht von strecke.py ab");
+                assert!(Command::named(befehl), "{befehl}");
+            }
+            for pfad in Annahme::NOCH_NICHT {
+                assert!(tafel.contains(&format!("\"{pfad}\": (\"")), "{pfad} fehlt in strecke.py");
+            }
+            assert_eq!(tafel.matches("\"/api/").count(), Annahme::BEFEHLE.len() + Annahme::NOCH_NICHT.len());
+            for (stelle, (pfad, befehl)) in Annahme::BEFEHLE.iter().enumerate() {
+                assert!(Annahme::BEFEHLE.iter().skip(stelle + 1).all(|(anderer, name)| anderer != pfad && name != befehl), "{pfad} doppelt");
+                assert!(!Annahme::NOCH_NICHT.contains(pfad));
+            }
+        }
+
+        #[test]
+        fn herkunft_und_annahme_haben_ihre_regeln_je_einmal_gebrochen_und_erfuellt() {
+            let gut = Herkunft::aus(Einstellungen::standard());
+            assert!(gut.broken().is_empty());
+            assert_eq!((gut.herkunft.as_str(), gut.tower.as_slice()), ("https://127.0.0.1", &["127.0.0.1".to_owned(), "::1".to_owned(), "127.0.0.1".to_owned()][..]));
+            let kaputt = Herkunft { tower: vec!["127.0.0.1".into()], herkunft: "http://x".into(), einstellungen: Einstellungen::standard() };
+            assert_eq!(kaputt.broken(), vec!["Die Herkunft ist eine https-Adresse", "Die Tower-Adressen enthalten die eigene Adresse"]);
+            let leer = Herkunft { herkunft: "https://".into(), ..Herkunft::aus(Einstellungen::standard()) };
+            assert_eq!(leer.broken(), vec!["Die Herkunft ist eine https-Adresse"]);
+            let (seite, zertifikate) = aufbauen("annahme-regeln");
+            let buch = Tagebuch { ziel: None, quellen: Vec::new() };
+            let ordner = seite.parent().expect("Wurzel").to_path_buf();
+            assert!(Annahme::mit(ordner.clone(), buch.clone(), || 0.0).broken().is_empty());
+            let fehlt = Annahme::mit(ordner.join("gibtsnicht"), buch.clone(), || 0.0);
+            assert_eq!(fehlt.broken(), vec!["Die Wurzel der Annahme ist ein Ordner"]);
+            let seite_gut = Seite::neu(seite.clone(), zertifikate.clone()).mit_annahme(Herkunft::aus(Einstellungen::standard()), Annahme::mit(ordner, buch.clone(), || 0.0));
+            assert!(seite_gut.broken().is_empty());
+            let seite_kaputt = Seite::neu(seite, zertifikate).mit_annahme(Herkunft::aus(Einstellungen::standard()), fehlt);
+            assert_eq!(seite_kaputt.broken(), vec!["Die Herkunftsprüfung und die Annahme sind gültig"]);
+        }
+
+        #[test]
+        fn laenge_wird_wie_in_python_gelesen() {
+            let mut kopf = HeaderMap::new();
+            assert_eq!(Herkunft::laenge(&kopf), 0);
+            for (roh, soll) in [("0", 0), ("42", 42), (" 42 ", 42), ("131072", 131_072), ("", 0), ("abc", -1), ("-3", -3), ("4x", -1), ("99999999999999999999999", -1)] {
+                kopf.insert("content-length", roh.parse().expect("Kopf"));
+                assert_eq!(Herkunft::laenge(&kopf), soll, "{roh:?}");
             }
         }
 
