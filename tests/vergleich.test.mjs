@@ -237,6 +237,59 @@ class Vergleich {
     this.check('/api/status: HEAD ohne Inhalt, Länge wie GET', head.status === 200 && head.body.length === 0 && Number(head.headers['content-length']) === rust.body.length);
   }
 
+  stream(port) {
+    return new Promise((done, fail) => {
+      let settled = false;
+      const finish = (action, value) => { if (!settled) { settled = true; action(value); } };
+      const request = https.request({ host: '127.0.0.1', port, method: 'GET', path: '/api/live', agent: false, rejectUnauthorized: false, headers: { host: 'vergleich' } }, (response) => {
+        let text = '';
+        const result = () => finish(done, { status: response.statusCode, headers: response.headers, text, close: () => request.destroy() });
+        response.setEncoding('utf8');
+        response.on('error', () => {});
+        response.on('data', (chunk) => {
+          text += chunk;
+          if (response.statusCode === 200 && text.includes('event: neu\ndata: ') && text.endsWith('\n\n')) result();
+        });
+        response.on('end', result);
+      });
+      request.setTimeout(10000, () => request.destroy(new Error('Zeitüberschreitung')));
+      request.on('error', (error) => finish(fail, error));
+      request.end();
+    });
+  }
+
+  async liveChannel() {
+    for (const path of ['/api/live/x', '/api/live/x?a=b']) for (const method of ['GET', 'HEAD']) await this.compare(path, method);
+    await this.compare('/api/live', 'HEAD');
+    const open = { python: [], rust: [] };
+    const ports = { python: Vergleich.pythonPort, rust: Vergleich.rustPort };
+    const first = {};
+    for (const side of Object.keys(ports)) {
+      for (let count = 0; count < 16; count += 1) open[side].push(await this.stream(ports[side]));
+      first[side] = open[side][0];
+      this.check(`/api/live ${side}: 16 Hörer bekommen 200`, open[side].every((answer) => answer.status === 200), open[side].map((answer) => answer.status).join(','));
+    }
+    this.check('/api/live: Status gleich', first.python.status === first.rust.status && first.rust.status === 200);
+    const left = JSON.stringify(this.visible(first.python.headers));
+    const right = JSON.stringify(this.visible(first.rust.headers));
+    this.check('/api/live: Köpfe gleich', left === right, `\n  Python ${left}\n  Rust   ${right}`);
+    this.check('/api/live: Content-Type ist text/event-stream ohne Länge', first.rust.headers['content-type'] === 'text/event-stream' && first.rust.headers['content-length'] === undefined && first.rust.headers['cache-control'] === 'no-store');
+    this.check('/api/live: erste Ereignisse gleich', first.python.text === first.rust.text && first.rust.text === 'retry: 3000\n\nevent: neu\ndata: 1\n\n', `Python ${JSON.stringify(first.python.text)}, Rust ${JSON.stringify(first.rust.text)}`);
+    const busy = {};
+    for (const side of Object.keys(ports)) busy[side] = await this.stream(ports[side]);
+    this.check('/api/live: der 17. Hörer bekommt 503 auf beiden Seiten', busy.python.status === 503 && busy.rust.status === 503, `Python ${busy.python.status}, Rust ${busy.rust.status}`);
+    this.check('/api/live: 503 mit gleichen Köpfen und gleichem Fehlerformat', JSON.stringify(this.visible(busy.python.headers)) === JSON.stringify(this.visible(busy.rust.headers)) && busy.python.text === busy.rust.text && busy.rust.text === '{"error": {"code": "busy", "message": "Zu viele Live-Verbindungen."}}', `Python ${JSON.stringify(busy.python.text)}, Rust ${JSON.stringify(busy.rust.text)}`);
+    for (const answer of open.rust) answer.close();
+    let again = busy.rust;
+    for (let attempt = 0; attempt < 30 && again.status !== 200; attempt += 1) {
+      await new Promise((done) => setTimeout(done, 100));
+      again = await this.stream(Vergleich.rustPort);
+    }
+    this.check('/api/live Rust: abgebrochene Hörer werden abgemeldet, der nächste bekommt 200', again.status === 200, `${again.status}`);
+    again.close();
+    for (const answer of open.python) answer.close();
+  }
+
   contract() {
     return new Promise((done) => {
       const child = spawn(process.execPath, [join(Vergleich.root, 'tests', 'vertrag.test.mjs'), `https://127.0.0.1:${Vergleich.rustPort}`, 'seite'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, VERTRAG_SPUR: '1', NODE_TLS_REJECT_UNAUTHORIZED: '0' } });
@@ -258,6 +311,7 @@ class Vergleich {
       const paths = this.paths();
       for (const path of paths) for (const method of ['GET', 'HEAD']) await this.compare(path, method);
       await this.status();
+      await this.liveChannel();
       const vertrag = await this.contract();
       this.check('Vertragstest, Teil Seite, gegen die Rust-Seite', vertrag.status === 0, vertrag.output.split('\n').slice(-12).join('\n'));
       const index = await this.fetch(Vergleich.rustPort, true, 'GET', '/');

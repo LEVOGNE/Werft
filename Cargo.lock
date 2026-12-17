@@ -1252,9 +1252,10 @@ dependencies = [
 
 [[package]]
 name = "werft"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "axum",
+ "futures-util",
  "getrandom 0.4.3",
  "http-body-util",
  "rpassword",

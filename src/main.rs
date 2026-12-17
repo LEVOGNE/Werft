@@ -15917,11 +15917,195 @@ impl<P: Prozess, A: Anfrage> Lage<P, A> {
     }
 }
 
+type Messer = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+
+struct PulsZustand {
+    stand: u64,
+    abdruck: Option<String>,
+    hoerer: usize,
+    schlaegt: bool,
+}
+
+struct Puls {
+    messen: Messer,
+    takt: Duration,
+    herzschlag: Duration,
+    grenze: usize,
+    zustand: Mutex<PulsZustand>,
+    aenderung: tokio::sync::Notify,
+}
+
+impl Part for Puls {
+    type Level = Tier<5>;
+    const NAME: &'static str = "Puls";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Der Takt ist nicht null", holds: |puls| !puls.takt.is_zero() },
+        Rule { text: "Der Herzschlag ist nicht kürzer als der Takt", holds: |puls| puls.herzschlag >= puls.takt },
+        Rule { text: "Mindestens ein Hörer ist zugelassen", holds: |puls| puls.grenze > 0 },
+    ];
+}
+
+impl Interface for Puls {}
+
+struct Hoerer {
+    puls: Arc<Puls>,
+}
+
+impl Drop for Hoerer {
+    fn drop(&mut self) {
+        self.puls.abmelden();
+    }
+}
+
+impl Puls {
+    const TAKT: Duration = Duration::from_secs(2);
+    const HERZSCHLAG: Duration = Duration::from_secs(20);
+    const GRENZE: usize = 16;
+    const NEUANFRAGE: &'static [u8] = b"retry: 3000\n\n";
+    const PULS: &'static [u8] = b": puls\n\n";
+    const BESETZT: &'static str = "Zu viele Live-Verbindungen.";
+
+    fn neu(messen: Messer) -> Arc<Self> {
+        Self::mit_zeiten(messen, Self::TAKT, Self::HERZSCHLAG, Self::GRENZE)
+    }
+
+    fn mit_zeiten(messen: Messer, takt: Duration, herzschlag: Duration, grenze: usize) -> Arc<Self> {
+        Arc::new(Self { messen, takt, herzschlag, grenze, zustand: Mutex::new(PulsZustand { stand: 0, abdruck: None, hoerer: 0, schlaegt: false }), aenderung: tokio::sync::Notify::new() })
+    }
+
+    fn sperre(&self) -> MutexGuard<'_, PulsZustand> {
+        self.zustand.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sortiert(wert: &JsonWert) -> JsonWert {
+        match wert {
+            JsonWert::Liste(liste) => JsonWert::Liste(liste.iter().map(Self::sortiert).collect()),
+            JsonWert::Tafel(paare) => {
+                let mut paare: Vec<(String, JsonWert)> = paare.iter().map(|(name, inhalt)| (name.clone(), Self::sortiert(inhalt))).collect();
+                paare.sort_by(|links, rechts| links.0.cmp(&rechts.0));
+                JsonWert::Tafel(paare)
+            }
+            anderes => anderes.clone(),
+        }
+    }
+
+    fn abdruck(daten: &JsonWert) -> String {
+        let JsonWert::Tafel(paare) = daten else { return Secret::digest(&JsonSchreiber::ZEILE.text(&Self::sortiert(daten))) };
+        let mut kurz = Vec::new();
+        for (name, wert) in paare {
+            match name.as_str() {
+                "stand" => {}
+                "tower" => kurz.push((name.clone(), wert.feld("dienste").cloned().unwrap_or(JsonWert::Nichts))),
+                "ki" => {
+                    let mut ki = wert.clone();
+                    if let Some(JsonWert::Liste(arbeiten)) = wert.feld("arbeitet_gerade") {
+                        ki.setzen("arbeitet_gerade", JsonWert::Liste(arbeiten.iter().map(|arbeit| arbeit.feld("was").cloned().unwrap_or(JsonWert::Nichts)).collect()));
+                    }
+                    kurz.push((name.clone(), ki));
+                }
+                _ => kurz.push((name.clone(), wert.clone())),
+            }
+        }
+        Secret::digest(&JsonSchreiber::ZEILE.text(&Self::sortiert(&JsonWert::Tafel(kurz))))
+    }
+
+    fn anmelden(self: &Arc<Self>) -> Option<Hoerer> {
+        let starten = {
+            let mut zustand = self.sperre();
+            if zustand.hoerer >= self.grenze {
+                return None;
+            }
+            zustand.hoerer += 1;
+            !std::mem::replace(&mut zustand.schlaegt, true)
+        };
+        if starten {
+            tokio::spawn(Arc::clone(self).schlagen());
+        }
+        Some(Hoerer { puls: Arc::clone(self) })
+    }
+
+    fn abmelden(&self) {
+        let mut zustand = self.sperre();
+        zustand.hoerer = zustand.hoerer.saturating_sub(1);
+    }
+
+    async fn schlagen(self: Arc<Self>) {
+        loop {
+            {
+                let mut zustand = self.sperre();
+                if zustand.hoerer == 0 {
+                    zustand.schlaegt = false;
+                    return;
+                }
+            }
+            let messen = Arc::clone(&self.messen);
+            let abdruck = match tokio::task::spawn_blocking(move || messen()).await {
+                Ok(Ok(abdruck)) => Some(abdruck),
+                Ok(Err(fehler)) => {
+                    Self::log("messen", &[("ergebnis", &fehler)]);
+                    None
+                }
+                Err(fehler) => {
+                    Self::log("messen", &[("ergebnis", &fehler.to_string())]);
+                    None
+                }
+            };
+            if let Some(abdruck) = abdruck {
+                let geaendert = {
+                    let mut zustand = self.sperre();
+                    let anders = zustand.abdruck.as_ref() != Some(&abdruck);
+                    if anders {
+                        zustand.abdruck = Some(abdruck);
+                        zustand.stand += 1;
+                    }
+                    anders
+                };
+                if geaendert {
+                    self.aenderung.notify_waiters();
+                }
+            }
+            tokio::time::sleep(self.takt).await;
+        }
+    }
+
+    async fn warten(&self, alt: Option<u64>) -> u64 {
+        let ende = tokio::time::Instant::now() + self.herzschlag;
+        loop {
+            let benachrichtigt = self.aenderung.notified();
+            tokio::pin!(benachrichtigt);
+            benachrichtigt.as_mut().enable();
+            {
+                let zustand = self.sperre();
+                if zustand.abdruck.is_some() && Some(zustand.stand) != alt {
+                    return zustand.stand;
+                }
+            }
+            if tokio::time::timeout_at(ende, benachrichtigt).await.is_err() {
+                return self.sperre().stand;
+            }
+        }
+    }
+
+    fn lauschen(self: &Arc<Self>) -> Option<Body> {
+        let hoerer = self.anmelden()?;
+        let strom = futures_util::stream::unfold((hoerer, None::<u64>, false), |(hoerer, stand, begonnen)| async move {
+            if !begonnen {
+                return Some((Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(Self::NEUANFRAGE)), (hoerer, stand, true)));
+            }
+            let neu = hoerer.puls.warten(stand).await;
+            let teil = if Some(neu) == stand { Bytes::from_static(Self::PULS) } else { Bytes::from(format!("event: neu\ndata: {neu}\n\n")) };
+            Some((Ok(teil), (hoerer, Some(neu), true)))
+        });
+        Some(Body::from_stream(strom))
+    }
+}
+
 struct Seite {
     wurzel: PathBuf,
     zertifikate: PathBuf,
     lage: Option<Lieferant>,
     berichte: Option<Berichtquelle>,
+    puls: Option<Arc<Puls>>,
 }
 
 type Lieferant = Arc<dyn Fn() -> Result<JsonWert, String> + Send + Sync>;
@@ -15966,13 +16150,17 @@ impl Seite {
     const ZERTIFIKATE: &'static [(&'static str, &'static str, &'static str)] = &[("/tower-ca.crt", "ca.crt", "application/x-x509-ca-cert")];
     const UNBEKANNT: &'static str = "Unbekannte Anfrage.";
     const NICHT_LESBAR: &'static str = "Die Daten konnten nicht gelesen werden. Details im Protokoll.";
+    const LIVE: &'static str = "/api/live";
+    const STROM: &'static str = "text/event-stream";
     const NICHT_ANGESCHLOSSEN: &'static str = "Diese Anfrage wird von der Rust-Seite noch nicht beantwortet.";
 
     fn neu(wurzel: PathBuf, zertifikate: PathBuf) -> Self {
-        Self { wurzel, zertifikate, lage: None, berichte: None }
+        Self { wurzel, zertifikate, lage: None, berichte: None, puls: None }
     }
 
     fn mit_lage(mut self, lage: Lieferant) -> Self {
+        let messer = Arc::clone(&lage);
+        self.puls = Some(Puls::neu(Arc::new(move || messer().map(|daten| Puls::abdruck(&daten)))));
         self.lage = Some(lage);
         self
     }
@@ -16088,6 +16276,17 @@ impl Seitenanfrage {
         antwort
     }
 
+    fn strom(puls: &Arc<Puls>) -> Response {
+        let Some(koerper) = puls.lauschen() else {
+            return Self::senden(&Method::GET, Seite::fehlerteile(StatusCode::SERVICE_UNAVAILABLE, "busy", Puls::BESETZT));
+        };
+        let mut antwort = Response::new(koerper);
+        let kopf = antwort.headers_mut();
+        kopf.insert(header::CONTENT_TYPE, HeaderValue::from_static(Seite::STROM));
+        kopf.insert(header::CACHE_CONTROL, HeaderValue::from_static(Seite::API_CACHE));
+        antwort
+    }
+
     fn abgestuerzt(_: Box<dyn Any + Send + 'static>) -> Response {
         Self::senden(&Method::GET, Seite::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Seite::NICHT_LESBAR))
     }
@@ -16124,6 +16323,12 @@ impl Bedienung {
     }
 
     async fn bedienen(State(seite): State<Arc<Seite>>, request: Request) -> Response {
+        if *request.method() == Method::GET
+            && request.uri().path() == Seite::LIVE
+            && let Some(puls) = &seite.puls
+        {
+            return Seitenanfrage::strom(puls);
+        }
         let teile = seite.ausliefern(request.method(), request.uri().path()).await;
         Seitenanfrage::senden(request.method(), teile)
     }
@@ -16339,7 +16544,7 @@ impl TlsListener {
     }
 }
 
-parts!(Interface = 5: Seitenanfrage, Bedienung, SeiteBefehl, TlsStand, TlsListener);
+parts!(Interface = 5: PulsZustand, Hoerer, Seitenanfrage, Bedienung, SeiteBefehl, TlsStand, TlsListener);
 
 struct Server;
 
@@ -21055,7 +21260,7 @@ mod tests {
         use http_body_util::BodyExt;
         use tower::ServiceExt;
 
-        use crate::{Bedienung, Ort, Part, Prozesse, Seite, SeiteBefehl, Seitenanfrage, TlsKontext, TlsListener, Werft, Zertifikat};
+        use crate::{Bedienung, Messer, Ort, Part, Prozesse, Puls, Seite, SeiteBefehl, Seitenanfrage, TlsKontext, TlsListener, Werft, Zertifikat};
 
         use super::Opensslattrappe;
 
@@ -21281,6 +21486,187 @@ mod tests {
             let adresse = belegt.local_addr().expect("Adresse").to_string();
             let fehler = laufzeit.block_on(Bedienung::starten(&adresse, Seite::neu(seite, zertifikate.clone()), Zertifikat::mit(zertifikate, "127.0.0.1", Prozesse))).expect_err("Port belegt");
             assert!(fehler.starts_with("Adresse nicht verfügbar"), "{fehler}");
+        }
+
+        type Folge = std::sync::Arc<std::sync::Mutex<Vec<Result<String, String>>>>;
+
+        fn attrappe(werte: Vec<Result<&str, &str>>) -> (Messer, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+            let zaehler = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let folge: Folge = std::sync::Arc::new(std::sync::Mutex::new(werte.into_iter().map(|wert| wert.map(String::from).map_err(String::from)).collect()));
+            let mitzaehlen = zaehler.clone();
+            let messer: Messer = std::sync::Arc::new(move || {
+                let nr = mitzaehlen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let folge = folge.lock().expect("Folge");
+                folge.get(nr).or(folge.last()).cloned().unwrap_or_else(|| Err("leer".into()))
+            });
+            (messer, zaehler)
+        }
+
+        fn zeit(ms: u64) -> std::time::Duration {
+            std::time::Duration::from_millis(ms)
+        }
+
+        fn gemessen(zaehler: &std::sync::atomic::AtomicUsize) -> usize {
+            zaehler.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        #[tokio::test]
+        async fn puls_meldet_jede_aenderung_mit_neuem_stand_und_sonst_nichts() {
+            let (messer, zaehler) = attrappe(vec![Ok("a"), Ok("a"), Ok("b")]);
+            let puls = Puls::mit_zeiten(messer, zeit(10), zeit(2000), 4);
+            let hoerer = puls.anmelden().expect("Platz");
+            assert_eq!(puls.warten(None).await, 1);
+            assert_eq!(puls.warten(Some(1)).await, 2);
+            assert!(gemessen(&zaehler) >= 3);
+            drop(hoerer);
+        }
+
+        #[tokio::test]
+        async fn puls_schickt_nach_dem_herzschlag_den_alten_stand_zurueck() {
+            let (messer, _) = attrappe(vec![Ok("gleich")]);
+            let puls = Puls::mit_zeiten(messer, zeit(10), zeit(150), 4);
+            let _hoerer = puls.anmelden().expect("Platz");
+            assert_eq!(puls.warten(None).await, 1);
+            let beginn = std::time::Instant::now();
+            assert_eq!(puls.warten(Some(1)).await, 1);
+            assert!(beginn.elapsed() >= zeit(140), "Herzschlag zu früh: {:?}", beginn.elapsed());
+            assert!(beginn.elapsed() < zeit(1500), "Herzschlag zu spät: {:?}", beginn.elapsed());
+        }
+
+        #[tokio::test]
+        async fn puls_laesst_nur_die_grenze_an_hoerern_zu_und_gibt_plaetze_frei() {
+            let (messer, _) = attrappe(vec![Ok("a")]);
+            let puls = Puls::mit_zeiten(messer, zeit(10), zeit(1000), 2);
+            let eins = puls.anmelden().expect("erster");
+            let _zwei = puls.anmelden().expect("zweiter");
+            assert!(puls.anmelden().is_none());
+            drop(eins);
+            assert!(puls.anmelden().is_some());
+            assert_eq!(Puls::GRENZE, 16);
+            assert_eq!(Puls::TAKT, std::time::Duration::from_secs(2));
+            assert_eq!(Puls::HERZSCHLAG, std::time::Duration::from_secs(20));
+        }
+
+        #[tokio::test]
+        async fn puls_misst_nie_ohne_hoerer_und_hoert_nach_dem_abmelden_auf() {
+            let (messer, zaehler) = attrappe(vec![Ok("a"), Ok("b"), Ok("c")]);
+            let puls = Puls::mit_zeiten(messer, zeit(10), zeit(1000), 2);
+            tokio::time::sleep(zeit(60)).await;
+            assert_eq!(gemessen(&zaehler), 0);
+            let hoerer = puls.anmelden().expect("Platz");
+            assert_eq!(puls.warten(None).await, 1);
+            drop(hoerer);
+            tokio::time::sleep(zeit(80)).await;
+            let danach = gemessen(&zaehler);
+            tokio::time::sleep(zeit(120)).await;
+            assert_eq!(gemessen(&zaehler), danach, "Puls misst ohne Hörer weiter");
+            assert!(!puls.sperre().schlaegt);
+            let _neu = puls.anmelden().expect("Platz");
+            assert!(puls.warten(None).await >= 1);
+            tokio::time::sleep(zeit(80)).await;
+            assert!(gemessen(&zaehler) > danach, "Puls startet nicht neu");
+        }
+
+        #[tokio::test]
+        async fn puls_uebersteht_fehlschlag_und_panik_beim_messen() {
+            let (messer, zaehler) = attrappe(vec![Err("kaputt"), Ok("a")]);
+            let puls = Puls::mit_zeiten(messer, zeit(10), zeit(1000), 2);
+            let _hoerer = puls.anmelden().expect("Platz");
+            assert_eq!(puls.warten(None).await, 1);
+            assert!(gemessen(&zaehler) >= 2);
+            let drei = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let zaehlt = drei.clone();
+            let panikmessen: Messer = std::sync::Arc::new(move || {
+                if zaehlt.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    panic!("Absicht im Test");
+                }
+                Ok("danach".into())
+            });
+            let puls = Puls::mit_zeiten(panikmessen, zeit(10), zeit(1000), 2);
+            let _hoerer = puls.anmelden().expect("Platz");
+            assert_eq!(puls.warten(None).await, 1);
+            assert!(gemessen(&drei) >= 2);
+        }
+
+        #[test]
+        fn puls_hat_drei_regeln_je_gebrochen_und_erfuellt() {
+            let (messer, _) = attrappe(vec![Ok("a")]);
+            assert!(Puls::mit_zeiten(messer.clone(), zeit(10), zeit(20), 1).broken().is_empty());
+            assert_eq!(Puls::mit_zeiten(messer.clone(), zeit(0), zeit(20), 1).broken(), vec!["Der Takt ist nicht null"]);
+            assert_eq!(Puls::mit_zeiten(messer.clone(), zeit(30), zeit(20), 1).broken(), vec!["Der Herzschlag ist nicht kürzer als der Takt"]);
+            assert_eq!(Puls::mit_zeiten(messer, zeit(10), zeit(20), 0).broken(), vec!["Mindestens ein Hörer ist zugelassen"]);
+        }
+
+        #[test]
+        fn fingerabdruck_ignoriert_stand_kuerzt_dienste_und_arbeiten_und_sortiert_schluessel() {
+            let lesen = |text: &str| crate::JsonLeser::lesen(text.as_bytes()).expect("JSON");
+            let basis = lesen(r#"{"stand":"10:00","tower":{"laeuft":"1 h","dienste":[{"name":"a","ok":true}]},"ki":{"arbeitet_gerade":[{"was":"bauen","seit":"1"}],"zustand":"ok"},"b":1,"a":2}"#);
+            let abdruck = Puls::abdruck(&basis);
+            assert_eq!(abdruck.len(), 64);
+            let anders_geordnet =
+                lesen(r#"{"a":2,"b":1,"ki":{"zustand":"ok","arbeitet_gerade":[{"seit":"2","was":"bauen"}]},"tower":{"dienste":[{"ok":true,"name":"a"}],"laeuft":"2 h"},"stand":"10:05"}"#);
+            assert_eq!(Puls::abdruck(&anders_geordnet), abdruck);
+            let neue_arbeit = lesen(r#"{"stand":"10:00","tower":{"dienste":[{"name":"a","ok":true}]},"ki":{"arbeitet_gerade":[{"was":"prüfen"}],"zustand":"ok"},"b":1,"a":2}"#);
+            assert_ne!(Puls::abdruck(&neue_arbeit), abdruck);
+            let neuer_dienst = lesen(r#"{"stand":"10:00","tower":{"dienste":[{"name":"a","ok":false}]},"ki":{"arbeitet_gerade":[{"was":"bauen"}],"zustand":"ok"},"b":1,"a":2}"#);
+            assert_ne!(Puls::abdruck(&neuer_dienst), abdruck);
+            let tagebuch = lesen(r#"{"stand":"10:00","tower":{"dienste":[{"name":"a","ok":true}]},"ki":{"arbeitet_gerade":[{"was":"bauen"}],"zustand":"ok"},"b":2,"a":2}"#);
+            assert_ne!(Puls::abdruck(&tagebuch), abdruck);
+            assert_eq!(Puls::abdruck(&lesen("[1]")).len(), 64);
+        }
+
+        async fn naechstes(koerper: &mut Body) -> String {
+            let rahmen = tokio::time::timeout(zeit(5000), koerper.frame()).await.expect("Frist").expect("Ende").expect("Rahmen");
+            String::from_utf8(rahmen.into_data().expect("Daten").to_vec()).expect("UTF-8")
+        }
+
+        fn live_router(name: &str) -> Router {
+            let (seite, zertifikate) = aufbauen(name);
+            let lage = crate::JsonLeser::lesen(br#"{"stand":"1","tower":{"dienste":[]},"ki":{"arbeitet_gerade":[]}}"#).expect("JSON");
+            Bedienung::router(Seite::neu(seite, zertifikate).mit_lage(std::sync::Arc::new(move || Ok(lage.clone()))))
+        }
+
+        async fn live(router: &Router) -> axum::response::Response {
+            router.clone().oneshot(Request::builder().method(Method::GET).uri("/api/live").body(Body::empty()).expect("Anfrage")).await.expect("Antwort")
+        }
+
+        #[tokio::test]
+        async fn live_kanal_liefert_koepfe_retry_und_erstes_ereignis() {
+            let router = live_router("server-live");
+            let antwort = live(&router).await;
+            assert_eq!(antwort.status(), StatusCode::OK);
+            let kopf = antwort.headers().clone();
+            assert_eq!(wert(&kopf, "content-type"), "text/event-stream");
+            assert_eq!(wert(&kopf, "cache-control"), "no-store");
+            assert!(kopf.get("content-length").is_none());
+            sicherheitskoepfe(&kopf);
+            let mut koerper = antwort.into_body();
+            assert_eq!(naechstes(&mut koerper).await, "retry: 3000\n\n");
+            assert_eq!(naechstes(&mut koerper).await, "event: neu\ndata: 1\n\n");
+            let (status, _, _) = holen(&router, Method::HEAD, "/api/live").await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn live_kanal_laesst_sechzehn_hoerer_zu_und_weist_den_siebzehnten_ab() {
+            let router = live_router("server-live-grenze");
+            let mut offen = Vec::new();
+            for nr in 0..16 {
+                let antwort = live(&router).await;
+                assert_eq!(antwort.status(), StatusCode::OK, "Hörer {nr}");
+                offen.push(antwort);
+            }
+            let abgewiesen = live(&router).await;
+            assert_eq!(abgewiesen.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let kopf = abgewiesen.headers().clone();
+            assert_eq!(wert(&kopf, "content-type"), "application/json; charset=utf-8");
+            assert_eq!(wert(&kopf, "cache-control"), "no-store");
+            sicherheitskoepfe(&kopf);
+            let text = String::from_utf8(abgewiesen.into_body().collect().await.expect("Körper").to_bytes().to_vec()).expect("UTF-8");
+            assert_eq!(text, r#"{"error": {"code": "busy", "message": "Zu viele Live-Verbindungen."}}"#);
+            offen.pop();
+            tokio::task::yield_now().await;
+            assert_eq!(live(&router).await.status(), StatusCode::OK);
         }
 
         #[test]
