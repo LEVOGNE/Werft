@@ -436,6 +436,38 @@ impl Secret {
         text
     }
 
+    fn entbase64(text: &str) -> Option<Vec<u8>> {
+        let wert = |zeichen: u8| match zeichen {
+            b'A'..=b'Z' => Some(zeichen - b'A'),
+            b'a'..=b'z' => Some(zeichen - b'a' + 26),
+            b'0'..=b'9' => Some(zeichen - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        };
+        let mut ziffern: Vec<u8> = Vec::with_capacity(text.len());
+        let mut fuellung = 0_usize;
+        for zeichen in text.bytes() {
+            if zeichen == b'=' {
+                fuellung += 1;
+            } else if let Some(ziffer) = wert(zeichen) {
+                if fuellung > 0 {
+                    return None;
+                }
+                ziffern.push(ziffer);
+            }
+        }
+        if !(ziffern.len() + fuellung).is_multiple_of(4) || fuellung > 2 || ziffern.len() % 4 == 1 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(ziffern.len() * 3 / 4);
+        for gruppe in ziffern.chunks(4) {
+            let zahl = gruppe.iter().enumerate().fold(0_u32, |zahl, (stelle, ziffer)| zahl | (u32::from(*ziffer) << (18 - 6 * stelle)));
+            bytes.extend((0..gruppe.len() - 1).map(|stelle| ((zahl >> (16 - 8 * stelle)) & 0xff) as u8));
+        }
+        Some(bytes)
+    }
+
     fn unhex(text: &str) -> Option<Vec<u8>> {
         if !text.len().is_multiple_of(2) || !text.is_ascii() {
             return None;
@@ -2960,6 +2992,27 @@ impl Https {
     }
 }
 
+struct Geteilt<A: Anfrage>(Arc<A>);
+
+impl<A: Anfrage> Clone for Geteilt<A> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<A: Anfrage> Part for Geteilt<A> {
+    type Level = Tier<1>;
+    const NAME: &'static str = "Geteilt";
+}
+
+impl<A: Anfrage> Foundation for Geteilt<A> {}
+
+impl<A: Anfrage> Anfrage for Geteilt<A> {
+    fn senden(&self, gesuch: &Gesuch) -> Result<Antwort, Netzfehler> {
+        self.0.senden(gesuch)
+    }
+}
+
 struct GitHub<A: Anfrage = Https> {
     repo: String,
     schluessel: Option<String>,
@@ -4485,7 +4538,6 @@ impl Brief {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct Projektliste {
     datei: PathBuf,
     daten: JsonWert,
@@ -4785,9 +4837,25 @@ impl Projektliste {
         self.speichern()?;
         Ok(gekuerzt)
     }
+
+    fn abrechnung_tag(tag: Option<&JsonWert>, uhrzeit: &str) -> Option<i64> {
+        match tag {
+            Some(JsonWert::Ganz(ziffern)) => ziffern.parse::<i64>().ok().filter(|tag| Self::ABRECHNUNGSTAGE.contains(tag)).filter(|_| Self::uhrzeit(uhrzeit).is_some()),
+            _ => None,
+        }
+    }
+
+    fn abrechnung_setzen(&mut self, tag: i64, uhrzeit: &str) -> io::Result<()> {
+        self.daten.setzen("abrechnung", JsonWert::Tafel(vec![("tag".to_owned(), JsonWert::Ganz(tag.to_string())), ("uhrzeit".to_owned(), JsonWert::Text(uhrzeit.to_owned()))]));
+        self.speichern()
+    }
+
+    fn sperren() -> MutexGuard<'static, ()> {
+        static SPERRE: Mutex<()> = Mutex::new(());
+        SPERRE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 struct Anmeldung {
     neu: JsonWert,
     kennungen: Vec<String>,
@@ -4823,7 +4891,6 @@ impl Part for Anmeldung {
 
 impl Storage for Anmeldung {}
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Anmeldung {
     const NAME_KURZ: usize = 2;
     const IDEE_KURZ: usize = 10;
@@ -5268,7 +5335,11 @@ impl<A: Anfrage> Crates<A> {
     }
 
     fn adresse(name: &str) -> String {
-        let mut adresse = String::from(Self::ADRESSE);
+        format!("{}{}", Self::ADRESSE, Self::quote(name))
+    }
+
+    fn quote(name: &str) -> String {
+        let mut adresse = String::with_capacity(name.len());
         for byte in name.bytes() {
             if byte.is_ascii_alphanumeric() || b"_.-~/".contains(&byte) {
                 adresse.push(char::from(byte));
@@ -7218,6 +7289,14 @@ struct Kassenlage {
 }
 
 impl Kassenlage {
+    fn unter(wurzel: &Path, kennung: &str, zeit: i64) -> Self {
+        let ort = |fest: &str| wurzel.join(fest.trim_start_matches('/'));
+        let datei = ort(Ort::KASSE);
+        let andere: Vec<PathBuf> = Ort::KASSEN.iter().map(|(_, kasse)| ort(kasse)).filter(|kasse| *kasse != datei).collect();
+        let console = fs::read(ort(Ort::CONSOLE)).ok().and_then(|roh| JsonLeser::lesen(&roh).ok()).unwrap_or(JsonWert::Tafel(Vec::new()));
+        Self { kasse: KiKasse::oeffnen(&datei, &andere, kennung, zeit), liste: Projektliste::oeffnen(&ort(Ort::PROJEKTLISTE)), console }
+    }
+
     fn sperre(&self, reparatur: bool) -> Option<String> {
         self.kasse.sperre(&self.liste, &self.console, reparatur)
     }
@@ -8010,7 +8089,6 @@ struct Muster {
     gruppen: usize,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Teil {
     fn einmal(art: Art) -> Self {
         Self { art, min: 1, gierig: true, gruppe: None }
@@ -8021,7 +8099,6 @@ impl Teil {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Muster {
     fn leer(zeichen: char) -> bool {
         Projektliste::leer(zeichen)
@@ -8221,7 +8298,6 @@ struct Meldung {
 
 parts!(Domain = 3: Art, Teil, Treffer, Muster, Auswertung, Gespraech, RegelHelfer, Einschaetzung, Meldung);
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl Gespraech {
     const MODELL: &'static str = "gespraech";
     const RUNDEN: &'static str = "8";
@@ -8388,7 +8464,6 @@ impl Gespraech {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl RegelHelfer {
     const MODELL: &'static str = "regelhelfer";
     const RUNDEN: &'static str = "1";
@@ -8788,10 +8863,7 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
     }
 
     fn lage(&self, kennung: &str) -> Kassenlage {
-        let datei = self.ort(Ort::KASSE);
-        let andere: Vec<PathBuf> = Ort::KASSEN.iter().map(|(_, kasse)| self.ort(kasse)).filter(|kasse| *kasse != datei).collect();
-        let console = fs::read(self.ort(Ort::CONSOLE)).ok().and_then(|roh| JsonLeser::lesen(&roh).ok()).unwrap_or(JsonWert::Tafel(Vec::new()));
-        Kassenlage { kasse: KiKasse::oeffnen(&datei, &andere, kennung, self.zeit() as i64), liste: self.liste(), console }
+        Kassenlage::unter(&self.wurzel, kennung, self.zeit() as i64)
     }
 
     fn eintrag(&self, kennung: &str) -> JsonWert {
@@ -10432,6 +10504,23 @@ impl<A: Anfrage, B: Besitzer> Tresor<A, B> {
         daten.feld("login").filter(|login| KiKasse::wahr(login)).map(|login| Projektliste::wort(Some(login))).unwrap_or_default()
     }
 
+    fn pruefen_repo(&self, wert: &str, ziel: &str, vorhanden: bool) -> (Option<bool>, String, String) {
+        let fertig = |gut: bool, text: &str| (Some(gut), text.to_string(), String::new());
+        if self.konto(wert).is_empty() {
+            return fertig(false, "GitHub lehnt den Token ab");
+        }
+        if !vorhanden || !self.schreibt(wert, ziel) {
+            return fertig(false, &format!("angemeldet, darf aber nicht in {ziel} schreiben: im Token das Repo freigeben und Contents auf Read and write stellen"));
+        }
+        fertig(true, "funktioniert, darf schreiben")
+    }
+
+    fn vorpruefen(&self, art: &str, wert: &str, repo: &str) -> (Option<bool>, String) {
+        Log::verbergen(wert);
+        let (gut, text, _) = if art == "github-token" && !repo.is_empty() { self.pruefen_repo(wert, repo, true) } else { self.pruefen("", art, wert) };
+        (gut, text)
+    }
+
     fn pruefen(&self, projekt: &str, art: &str, wert: &str) -> (Option<bool>, String, String) {
         let fertig = |gut: bool, text: &str| (Some(gut), text.to_string(), String::new());
         match art {
@@ -10446,13 +10535,7 @@ impl<A: Anfrage, B: Besitzer> Tresor<A, B> {
                     Some(JsonWert::Text(repo)) => repo.clone(),
                     anders => Projektliste::wort(Some(anders.unwrap_or(&JsonWert::Nichts))),
                 };
-                if self.konto(wert).is_empty() {
-                    return fertig(false, "GitHub lehnt den Token ab");
-                }
-                if !matches!(eintrag, Some(JsonWert::Text(_))) || !self.schreibt(wert, &ziel) {
-                    return fertig(false, &format!("angemeldet, darf aber nicht in {ziel} schreiben: im Token das Repo freigeben und Contents auf Read and write stellen"));
-                }
-                fertig(true, "funktioniert, darf schreiben")
+                self.pruefen_repo(wert, &ziel, matches!(eintrag, Some(JsonWert::Text(_))))
             }
             "crates-token" => (None, "liegt drin, crates.io prüft ihn erst beim Veröffentlichen".into(), String::new()),
             "anthropic-key" => {
@@ -16187,10 +16270,58 @@ impl Herkunft {
     }
 }
 
+type Chatweg = Arc<dyn Fn(&Gespraech, &str, &str, &[(String, String)], &mut Kassenlage) -> Result<JsonWert, String> + Send + Sync>;
+
+type Helferweg = Arc<dyn Fn(&Projekt, &str, &str, &mut Kassenlage) -> Result<JsonWert, String> + Send + Sync>;
+
+type Pruefweg = Arc<dyn Fn(&str, &str, &str) -> (Option<bool>, String) + Send + Sync>;
+
+type Paketweg = Arc<dyn Fn(&str, &str) -> Result<Vec<(String, String)>, String> + Send + Sync>;
+
+struct Dienste {
+    chat: Chatweg,
+    helfen: Helferweg,
+    pruefen: Pruefweg,
+    pakete: Paketweg,
+    lage: Lieferant,
+    frist: Duration,
+}
+
+parts!(Interface = 5: Dienste);
+
+impl Dienste {
+    const FRIST: Duration = Duration::from_secs(30);
+
+    fn fuer(ort: &Ort, lage: Lieferant) -> Self {
+        Self::mit(ort.wurzel().to_path_buf(), KiHilfe::neu(ort), Arc::new(Https), lage, Self::FRIST)
+    }
+
+    fn mit<K, P, A>(wurzel: PathBuf, ki: KiHilfe<K, P>, anfrage: Arc<A>, lage: Lieferant, frist: Duration) -> Self
+    where
+        K: Ki + Send + Sync,
+        P: Prozess + Clone + Send + Sync,
+        A: Anfrage + Send + Sync,
+    {
+        let ki = Arc::new(ki);
+        let geteilt = Geteilt(anfrage);
+        let tresor = Tresor::mit(wurzel, geteilt.clone(), Chown, Uhr::jetzt);
+        let crates = Crates::mit(geteilt.clone(), Uhr::jetzt);
+        let chat_ki = Arc::clone(&ki);
+        let helfer_ki = Arc::clone(&ki);
+        let chat: Chatweg =
+            Arc::new(move |gespraech: &Gespraech, frage: &str, lage: &str, arbeit: &[(String, String)], kassen: &mut Kassenlage| gespraech.fragen(&chat_ki, frage, lage, arbeit, kassen));
+        let helfen: Helferweg = Arc::new(move |projekt: &Projekt, frage: &str, verlauf: &str, kassen: &mut Kassenlage| RegelHelfer.helfen(&helfer_ki, projekt, frage, verlauf, kassen));
+        let pruefen: Pruefweg = Arc::new(move |art: &str, wert: &str, repo: &str| tresor.vorpruefen(art, wert, repo));
+        let pakete: Paketweg = Arc::new(move |repo: &str, wert: &str| Annahme::pakete(&GitHub::mit(repo, Some(wert), geteilt.clone()), &crates));
+        Self { chat, helfen, pruefen, pakete, lage, frist }
+    }
+}
+
 struct Annahme {
     wurzel: PathBuf,
     tagebuch: Tagebuch,
     jetzt: fn() -> f64,
+    dienste: Option<Dienste>,
 }
 
 impl Part for Annahme {
@@ -16223,9 +16354,24 @@ impl Annahme {
         ("/api/anweisung", "anweisung.merken"),
         ("/api/anweisung/loeschen", "anweisung.loeschen"),
         ("/api/entscheidung", "freigabe.entscheiden"),
+        ("/api/chat", "ki.fragen"),
+        ("/api/regeln/helfer", "regeln.helfen"),
+        ("/api/tresor", "tresor.hineinlegen"),
+        ("/api/projekt", "projekt.anlegen"),
+        ("/api/projekt/entfernen", "projekt.entfernen"),
+        ("/api/projekt/pruefen", "projekt.pruefen"),
+        ("/api/projekt/aendern", "projekt.aendern"),
+        ("/api/budget", "kasse.budget"),
     ];
-    const NOCH_NICHT: &'static [&'static str] =
-        &["/api/chat", "/api/regeln/helfer", "/api/tresor", "/api/projekt", "/api/projekt/entfernen", "/api/projekt/pruefen", "/api/projekt/aendern", "/api/budget"];
+    const CHAT_OHNE: &'static [&'static str] = &["regeln", "einrichtung", "moment", "roadmap", "erledigt", "kostenbuch"];
+    const PAKETE: usize = 8;
+    const MITGLIED: usize = 100;
+    const WARTEN: Duration = Duration::from_millis(500);
+    const VERLAUF: usize = 6;
+    const VERLAUFSTEXT: usize = 500;
+    const TITEL_LAENGE: std::ops::RangeInclusive<usize> = 2..=40;
+    const BUDGET_FALSCH: &'static str = "Das Budget liegt zwischen 1 und 10000 $.";
+    const TEILUNGSTEXTE: &'static [(&'static str, &'static str)] = &[("tag", ", täglich geteilt"), ("woche", ", wöchentlich geteilt"), ("monat", ", frei im Monat")];
     const UNGEKLAPPT: &'static str = "Das hat nicht geklappt. Details im Protokoll.";
     const KEIN_PROJEKT: &'static str = "Dieses Projekt gibt es nicht.";
     const KEINE_ANFRAGE: &'static str = "Diese Anfrage gibt es nicht.";
@@ -16253,7 +16399,12 @@ impl Annahme {
     }
 
     fn mit(wurzel: PathBuf, tagebuch: Tagebuch, jetzt: fn() -> f64) -> Self {
-        Self { wurzel, tagebuch, jetzt }
+        Self { wurzel, tagebuch, jetzt, dienste: None }
+    }
+
+    fn mit_diensten(mut self, dienste: Dienste) -> Self {
+        self.dienste = Some(dienste);
+        self
     }
 
     fn befehl(pfad: &str) -> Option<&'static str> {
@@ -16343,6 +16494,14 @@ impl Annahme {
             "freigabe.entscheiden" => self.freigeben(daten),
             "ki.aktion" => self.aktion(daten),
             "ki.neu" => self.neu(),
+            "ki.fragen" => self.fragen(daten),
+            "regeln.helfen" => self.helfen(daten),
+            "tresor.hineinlegen" => self.hineinlegen(daten),
+            "projekt.anlegen" => self.anlegen(daten),
+            "projekt.entfernen" => self.entfernen(daten),
+            "projekt.pruefen" => self.vorpruefen(daten),
+            "projekt.aendern" => self.aendern(daten),
+            "kasse.budget" => self.budget(daten),
             anders => Err(format!("Befehl ohne Ausführung: {anders}")),
         }
     }
@@ -16480,6 +16639,431 @@ impl Annahme {
         Gespraech::neu(self.tagebuch.clone(), self.jetzt).neu_beginnen()?;
         Self::erledigt()
     }
+
+    fn nicht_angeschlossen() -> Ergebnis {
+        Self::problem(StatusCode::NOT_IMPLEMENTED, "not_implemented", Seite::NICHT_ANGESCHLOSSEN)
+    }
+
+    fn nicht_gefunden() -> Ergebnis {
+        Self::problem(StatusCode::NOT_FOUND, "not_found", Self::KEIN_PROJEKT)
+    }
+
+    fn liste(&self) -> Projektliste {
+        Projektliste::oeffnen(&self.ort(Ort::PROJEKTLISTE))
+    }
+
+    fn projekt(&self, kennung: &str) -> Projekt {
+        Projekt::aus(&self.liste(), kennung, &self.ort(Ort::PROJEKTE), &self.ort(Ort::REGELN), Path::new(Ort::PROGRAMM).join("werft"))
+    }
+
+    fn kassen(&self, konto: &str) -> Kassenlage {
+        Kassenlage::unter(&self.wurzel, konto, (self.jetzt)() as i64)
+    }
+
+    fn verbergen(wert: &str) {
+        if !wert.is_empty() {
+            Log::verbergen(wert);
+        }
+    }
+
+    fn urteil(ok: Option<bool>, text: &str) -> Ergebnis {
+        Self::antwort(&Auswertung::tafel(vec![("ok", ok.map_or(JsonWert::Nichts, JsonWert::Wahrheit)), ("text", Self::text(text))]))
+    }
+
+    fn betrag_text(betrag: f64) -> String {
+        format!("{betrag:.0}")
+    }
+
+    fn gespraechslage(lage: &mut JsonWert) -> Vec<(String, String)> {
+        if let Some(JsonWert::Liste(projekte)) = lage.feld_mut("projekte") {
+            for projekt in projekte {
+                if let JsonWert::Tafel(paare) = projekt {
+                    paare.retain(|(name, _)| !Self::CHAT_OHNE.contains(&name.as_str()));
+                }
+            }
+        }
+        let Some(JsonWert::Tafel(ki)) = lage.feld_mut("ki") else { return Vec::new() };
+        let Some(stelle) = ki.iter().position(|(name, _)| name == "arbeitet_gerade") else { return Vec::new() };
+        match ki.remove(stelle).1 {
+            JsonWert::Liste(eintraege) => eintraege.iter().map(|eintrag| (Projektliste::wort(eintrag.feld("was")), Projektliste::wort(eintrag.feld("seit")))).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn verlauf(daten: &JsonWert) -> String {
+        let Some(JsonWert::Liste(eintraege)) = daten.feld("verlauf") else { return String::new() };
+        eintraege[eintraege.len().saturating_sub(Self::VERLAUF)..]
+            .iter()
+            .filter(|eintrag| matches!(eintrag, JsonWert::Tafel(_)))
+            .map(|eintrag| {
+                let wer = if matches!(eintrag.feld("wer"), Some(JsonWert::Text(wer)) if wer == "du") { "Mensch" } else { "Helfer" };
+                format!("{wer}: {}", Self::anfang(&Projektliste::wort(eintrag.feld("text")), Self::VERLAUFSTEXT))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn fragen(&self, daten: &JsonWert) -> Ergebnis {
+        let Some(dienste) = &self.dienste else { return Self::nicht_angeschlossen() };
+        let frage = Self::wort(daten, "text");
+        let gespraech = Gespraech::neu(self.tagebuch.clone(), self.jetzt);
+        if let Some(fehlt) = gespraech.pruefen(&frage).first() {
+            return Self::ungueltig(&format!("{fehlt}."));
+        }
+        let mut lage = (dienste.lage)()?;
+        let arbeit = Self::gespraechslage(&mut lage);
+        let mut kassen = self.kassen(Projektliste::CHAT);
+        match (dienste.chat)(&gespraech, &frage, &JsonSchreiber::ZEILE.text(&lage), &arbeit, &mut kassen) {
+            Ok(antwort) => Self::antwort(&antwort),
+            Err(grund) => Self::problem(StatusCode::SERVICE_UNAVAILABLE, "ki", &grund),
+        }
+    }
+
+    fn helfen(&self, daten: &JsonWert) -> Ergebnis {
+        let Some(dienste) = &self.dienste else { return Self::nicht_angeschlossen() };
+        let (kennung, frage) = (Self::wort(daten, "projekt"), Self::wort(daten, "text"));
+        if !self.bekannt(&kennung) {
+            return Self::nicht_gefunden();
+        }
+        if let Some(fehlt) = RegelHelfer.pruefen(&frage).first() {
+            return Self::ungueltig(&format!("{fehlt}."));
+        }
+        let mut kassen = self.kassen(&kennung);
+        match (dienste.helfen)(&self.projekt(&kennung), &frage, &Self::verlauf(daten), &mut kassen) {
+            Ok(antwort) => Self::antwort(&antwort),
+            Err(grund) => Self::problem(StatusCode::SERVICE_UNAVAILABLE, "ki", &grund),
+        }
+    }
+
+    fn artname(art: &str) -> &'static str {
+        Schluesselbrief::ARTEN.iter().find(|(bekannt, _)| *bekannt == art).map_or("", |(_, name)| *name)
+    }
+
+    fn hineinlegen(&self, daten: &JsonWert) -> Ergebnis {
+        let (projekt, art, wert) = (Self::wort(daten, "projekt"), Self::wort(daten, "art"), Self::gestrichen(daten, "wert"));
+        Self::verbergen(&wert);
+        let paare = vec![("projekt".to_owned(), Self::text(&projekt)), ("art".to_owned(), Self::text(&art)), ("wert".to_owned(), Self::text(&wert))];
+        if let Some(fehlt) = Schluesselbrief::aus(&paare, &self.liste()).broken().first() {
+            return Self::ungueltig(&format!("{fehlt}."));
+        }
+        self.einwerfen_brief(Ort::SCHLUESSELBRIEFE, &JsonWert::Tafel(paare))?;
+        let titel = if projekt.is_empty() { "allgemein".to_owned() } else { self.projekt(&projekt).titel() };
+        self.notieren("tresor", &format!("{} hineingelegt ({titel})", Self::artname(&art)), &projekt)?;
+        Self::erledigt()
+    }
+
+    fn schluesselbund(daten: &JsonWert) -> Result<Vec<(&'static str, String)>, String> {
+        let roh = daten.feld("schluessel").filter(|wert| matches!(wert, JsonWert::Tafel(_)));
+        let mut bund = Vec::new();
+        for art in Schluesselbrief::PROJEKTARTEN {
+            let wert = roh.map(|roh| Self::gestrichen(roh, art)).unwrap_or_default();
+            Self::verbergen(&wert);
+            if !wert.is_empty() && !Schluesselbrief::form(&wert) {
+                return Err(format!("Der {} sieht nicht richtig aus.", Self::artname(art)));
+            }
+            bund.push((*art, wert));
+        }
+        Ok(bund)
+    }
+
+    fn einlegen(&self, kennung: &str, titel: &str, bund: &[(&'static str, String)]) -> Result<(), String> {
+        for (art, wert) in bund.iter().filter(|(_, wert)| !wert.is_empty()) {
+            self.einwerfen_brief(Ort::SCHLUESSELBRIEFE, &Auswertung::tafel(vec![("projekt", Self::text(kennung)), ("art", Self::text(art)), ("wert", Self::text(wert))]))?;
+            self.notieren("tresor", &format!("{} hineingelegt ({titel})", Self::artname(art)), kennung)?;
+        }
+        Ok(())
+    }
+
+    fn unzulaessig(liste: &Projektliste, neu: &JsonWert) -> Option<String> {
+        if let Some(fehlt) = liste.pruefen(neu).first() {
+            return Some((*fehlt).to_owned());
+        }
+        neu.feld("budget").and_then(Projektliste::betrag).and_then(|betrag| liste.passt(None, betrag))
+    }
+
+    fn gespeichert(fehler: io::Error) -> String {
+        format!("Projektliste nicht gespeichert: {fehler}")
+    }
+
+    fn konto(&self) -> String {
+        let stand = JsonWert::Tafel(JsonLeser::datei_tafel::<Self>(&self.ort(Ort::TRESORSTAND)).unwrap_or_default());
+        Projektliste::wort(stand.feld(&Tresor::<Https, Chown>::platz("", "github-token")).and_then(|eintrag| eintrag.feld("konto")))
+    }
+
+    fn gruenden(&self, daten: &JsonWert) -> Ergebnis {
+        let konto = self.konto();
+        if konto.is_empty() {
+            return Self::ungueltig("Erst den GitHub-Token für alle Projekte in den Tresor legen.");
+        }
+        let (titel, weg) = (Self::gestrichen(daten, "titel"), Self::wort(daten, "weg"));
+        let idee = Self::anfang(&Self::gestrichen(daten, "idee"), Self::HINWEIS);
+        let github = format!("{konto}/{}", Projektliste::slug(&titel));
+        let gruendung = Auswertung::tafel(vec![("weg", Self::text(&weg)), ("idee", Self::text(&idee)), ("zeit", JsonWert::Komma((self.jetzt)()))]);
+        let neu =
+            Auswertung::tafel(vec![("titel", Self::text(&titel)), ("github", Self::text(&github)), ("budget", daten.feld("budget").cloned().unwrap_or(JsonWert::Nichts)), ("gruendung", gruendung)]);
+        let kennung = {
+            let _sperre = Projektliste::sperren();
+            let mut liste = self.liste();
+            if let Some(fehlt) = Self::unzulaessig(&liste, &neu) {
+                return Self::ungueltig(&format!("{fehlt}."));
+            }
+            liste.anlegen(&neu)?
+        };
+        self.einwerfen(Ort::ENTSCHEIDUNGEN, vec![("art", Self::text("gruenden")), ("projekt", Self::text(&kennung))])?;
+        let wege = Projektliste::WEGE.iter().find(|(bekannt, _)| *bekannt == weg).map_or("", |(_, name)| *name);
+        let betrag = neu.feld("budget").and_then(Projektliste::betrag).unwrap_or_default();
+        self.notieren("projekt", &format!("wird gegründet: {titel} ({wege}) als {github}, Budget {} $ im Monat", Self::betrag_text(betrag)), &kennung)?;
+        Self::antwort(&Auswertung::tafel(vec![("kennung", Self::text(&kennung))]))
+    }
+
+    fn anlegen(&self, daten: &JsonWert) -> Ergebnis {
+        if daten.feld("neu").is_some_and(KiKasse::wahr) {
+            return self.gruenden(daten);
+        }
+        let (titel, github) = (Self::gestrichen(daten, "titel"), Self::gestrichen(daten, "github"));
+        let neu = Auswertung::tafel(vec![("titel", Self::text(&titel)), ("github", Self::text(&github)), ("budget", daten.feld("budget").cloned().unwrap_or(JsonWert::Nichts))]);
+        let bund = match Self::schluesselbund(daten) {
+            Ok(bund) => bund,
+            Err(fehler) => return Self::ungueltig(&fehler),
+        };
+        let kennung = {
+            let _sperre = Projektliste::sperren();
+            let mut liste = self.liste();
+            if let Some(fehlt) = Self::unzulaessig(&liste, &neu) {
+                return Self::ungueltig(&format!("{fehlt}."));
+            }
+            liste.anlegen(&neu)?
+        };
+        self.einlegen(&kennung, &titel, &bund)?;
+        let betrag = neu.feld("budget").and_then(Projektliste::betrag).unwrap_or_default();
+        self.notieren("projekt", &format!("neu angelegt: {titel} ({github}), Budget {} $ im Monat", Self::betrag_text(betrag)), &kennung)?;
+        for art in ["moment", "pruefen"] {
+            self.einwerfen(Ort::WUENSCHE, vec![("art", Self::text(art)), ("projekt", Self::text(&kennung))])?;
+        }
+        Self::antwort(&Auswertung::tafel(vec![("kennung", Self::text(&kennung))]))
+    }
+
+    fn entfernen(&self, daten: &JsonWert) -> Ergebnis {
+        let kennung = Self::wort(daten, "projekt");
+        if !self.bekannt(&kennung) {
+            return Self::nicht_gefunden();
+        }
+        let titel = self.projekt(&kennung).titel();
+        if Self::wort(daten, "bestaetigung") != titel {
+            return Self::ungueltig("Zur Bestätigung den Namen des Projekts genau eintippen.");
+        }
+        if JsonWert::Tafel(Zustand::oeffnen(&self.ort(Ort::ZUSTAND)).projekt(&kennung)).feld("auftrag").is_some_and(KiKasse::wahr) {
+            return Self::belegt("Erst den laufenden Auftrag abbrechen.");
+        }
+        if Stand::oeffnen(&self.ort(Ort::STAND)).offen(&kennung) {
+            return Self::belegt("Erst die offene Freigabe abschließen.");
+        }
+        {
+            let _sperre = Projektliste::sperren();
+            self.liste().streichen(&kennung).map_err(Self::gespeichert)?;
+        }
+        self.kassen(&kennung).kasse.streichen().map_err(|fehler| format!("Kasse nicht geschrieben: {fehler}"))?;
+        for ordner in [Ort::WUENSCHE, Ort::ENTSCHEIDUNGEN, Ort::SCHLUESSELBRIEFE, Ort::VORSCHAUBRIEFE] {
+            self.einwerfen(ordner, vec![("art", Self::text("entfernen")), ("projekt", Self::text(&kennung))])?;
+        }
+        self.notieren("projekt", &format!("{titel} wird vom Tower entfernt (GitHub und crates.io bleiben)"), &kennung)?;
+        Self::erledigt()
+    }
+
+    fn aendern(&self, daten: &JsonWert) -> Ergebnis {
+        let kennung = Self::wort(daten, "projekt");
+        if !self.bekannt(&kennung) {
+            return Self::nicht_gefunden();
+        }
+        let titel = Self::gestrichen(daten, "titel");
+        let betrag = daten.feld("budget").and_then(Projektliste::betrag);
+        if !Self::TITEL_LAENGE.contains(&titel.chars().count()) {
+            return Self::ungueltig("Der Name ist 2 bis 40 Zeichen lang.");
+        }
+        let Some(betrag) = betrag else { return Self::ungueltig(Self::BUDGET_FALSCH) };
+        let bund = match Self::schluesselbund(daten) {
+            Ok(bund) => bund,
+            Err(fehler) => return Self::ungueltig(&fehler),
+        };
+        {
+            let _sperre = Projektliste::sperren();
+            let mut liste = self.liste();
+            if let Some(zuviel) = liste.passt(Some(&kennung), betrag) {
+                return Self::ungueltig(&format!("{zuviel}."));
+            }
+            liste.aendern(&kennung, &titel, betrag).map_err(Self::gespeichert)?;
+        }
+        self.einlegen(&kennung, &titel, &bund)?;
+        self.notieren("projekt", &format!("geändert: {titel}, Budget {} $ im Monat", Self::betrag_text(betrag)), &kennung)?;
+        Self::erledigt()
+    }
+
+    fn budget(&self, daten: &JsonWert) -> Ergebnis {
+        let konto = Self::wort(daten, "konto");
+        if konto == "gesamt" {
+            return self.gesamtbudget(daten);
+        }
+        let betrag = daten.feld("budget").and_then(Projektliste::betrag);
+        let chat = konto == Projektliste::CHAT;
+        if !chat && !self.bekannt(&konto) {
+            return Self::nicht_gefunden();
+        }
+        let Some(betrag) = betrag else { return Self::ungueltig(Self::BUDGET_FALSCH) };
+        let teilung = Self::wort(daten, "teilung");
+        if !teilung.is_empty() && !Projektliste::TEILUNGEN.contains(&teilung.as_str()) {
+            return Self::ungueltig("Teilung ist tag, woche oder monat.");
+        }
+        {
+            let _sperre = Projektliste::sperren();
+            let mut liste = self.liste();
+            if let Some(zuviel) = liste.passt(Some(&konto), betrag).filter(|_| !chat) {
+                return Self::ungueltig(&format!("{zuviel}."));
+            }
+            liste.budget_setzen(&konto, betrag, Some(teilung.as_str()).filter(|teilung| !teilung.is_empty())).map_err(Self::gespeichert)?;
+        }
+        let titel = if chat { "Chat".to_owned() } else { self.projekt(&konto).titel() };
+        let geteilt = Self::TEILUNGSTEXTE.iter().find(|(bekannt, _)| *bekannt == teilung).map_or("", |(_, text)| *text);
+        self.notieren("kasse", &format!("Budget {titel}: {} $ im Monat{geteilt}", Self::betrag_text(betrag)), if chat { "" } else { &konto })?;
+        Self::erledigt()
+    }
+
+    fn gesamtbudget(&self, daten: &JsonWert) -> Ergebnis {
+        let Some(betrag) = daten.feld("budget").and_then(Projektliste::zahl).map(Projektliste::runden) else { return Self::ungueltig("Das Gesamtbudget ist eine Zahl.") };
+        let uhrzeit = Self::wort(daten, "uhrzeit");
+        let tag = daten.feld("tag").filter(|tag| !matches!(tag, JsonWert::Nichts));
+        let (gekuerzt, tag) = {
+            let _sperre = Projektliste::sperren();
+            let mut liste = self.liste();
+            if !(1.0..=Projektliste::GESAMT_GRENZE).contains(&betrag) {
+                return Self::ungueltig(&format!("Das Gesamtbudget liegt zwischen 1 und {} $.", Projektliste::GESAMT_GRENZE));
+            }
+            if betrag < liste.projekte().len() as f64 {
+                return Self::ungueltig("Jedes Projekt braucht mindestens 1 $.");
+            }
+            let tag = match tag {
+                None => None,
+                Some(wert) => match Projektliste::abrechnung_tag(Some(wert), &uhrzeit) {
+                    Some(tag) => Some(tag),
+                    None => return Self::ungueltig("Der Reset ist an einem Tag 1 bis 28 um HH:MM."),
+                },
+            };
+            let gekuerzt = liste.gesamt_setzen(betrag).map_err(Self::gespeichert)?;
+            if let Some(tag) = tag {
+                liste.abrechnung_setzen(tag, &uhrzeit).map_err(Self::gespeichert)?;
+            }
+            (gekuerzt, tag)
+        };
+        let reset = tag.map(|tag| format!(", Reset am {tag}. um {uhrzeit}")).unwrap_or_default();
+        let kuerzung = if gekuerzt { ", alle Projekte anteilig gekürzt" } else { "" };
+        self.notieren("kasse", &format!("Gesamtbudget: {} $ im Monat{reset}{kuerzung}", Self::betrag_text(betrag)), "")?;
+        Self::antwort(&Auswertung::tafel(vec![("ok", JsonWert::Wahrheit(true)), ("gekuerzt", JsonWert::Wahrheit(gekuerzt))]))
+    }
+
+    fn vorpruefen(&self, daten: &JsonWert) -> Ergebnis {
+        let Some(dienste) = &self.dienste else { return Self::nicht_angeschlossen() };
+        let (art, repo, wert) = (Self::wort(daten, "art"), Self::gestrichen(daten, "github"), Self::gestrichen(daten, "wert"));
+        Self::verbergen(&wert);
+        if Self::artname(&art).is_empty() {
+            return Self::ungueltig("Diese Schlüsselart gibt es nicht.");
+        }
+        if wert.is_empty() {
+            return self.nachpruefen(dienste, &Self::wort(daten, "projekt"), &art);
+        }
+        if !Schluesselbrief::form(&wert) {
+            return Self::urteil(Some(false), "sieht nicht richtig aus (20 bis 300 Zeichen, ohne Leerzeichen)");
+        }
+        if art == "crates-token" {
+            return if wert.starts_with("cio") {
+                Self::urteil(None, "Format stimmt, crates.io prüft ihn beim ersten Veröffentlichen")
+            } else {
+                Self::urteil(Some(false), "ein crates.io-Token beginnt mit cio")
+            };
+        }
+        if art == "github-token" && repo.is_empty() {
+            let (gut, text) = (dienste.pruefen)(&art, &wert, "");
+            return Self::urteil(gut, &text);
+        }
+        if art == "github-token" && !Projektliste::repo_passt(&repo) {
+            return Self::urteil(Some(false), "zuerst das Repo als BESITZER/NAME eintragen");
+        }
+        let (gut, mut text) = (dienste.pruefen)(&art, &wert, &repo);
+        let mut pakete = None;
+        if gut == Some(true) && art == "github-token" {
+            pakete = Some(match (dienste.pakete)(&repo, &wert) {
+                Ok(pakete) => pakete,
+                Err(fehler) => {
+                    Self::log("pakete", &[("wo", &repo), ("ergebnis", &fehler)]);
+                    text.push_str(", aber keine Cargo.toml im Repo gefunden");
+                    Vec::new()
+                }
+            });
+        }
+        let mut felder = vec![("ok", gut.map_or(JsonWert::Nichts, JsonWert::Wahrheit)), ("text", Self::text(&text))];
+        if let Some(pakete) = pakete {
+            felder.push(("pakete", JsonWert::Liste(pakete.iter().map(|(name, version)| Auswertung::tafel(vec![("name", Self::text(name)), ("version", Self::text(version))])).collect())));
+        }
+        Self::antwort(&Auswertung::tafel(felder))
+    }
+
+    fn eintrag(&self, platz: &str) -> JsonWert {
+        let stand = JsonWert::Tafel(JsonLeser::datei_tafel::<Self>(&self.ort(Ort::TRESORSTAND)).unwrap_or_default());
+        stand.feld(platz).cloned().unwrap_or(JsonWert::Tafel(Vec::new()))
+    }
+
+    fn nachpruefen(&self, dienste: &Dienste, projekt: &str, art: &str) -> Ergebnis {
+        let paare = vec![("projekt".to_owned(), Self::text(projekt)), ("art".to_owned(), Self::text(art)), ("nachpruefen".to_owned(), JsonWert::Wahrheit(true))];
+        let mut fall = Schluesselbrief::aus(&paare, &self.liste());
+        fall.wert = Some(Schluesselbrief::PROBE.to_owned());
+        if let Some(fehlt) = fall.broken().first() {
+            return Self::ungueltig(&format!("{fehlt}."));
+        }
+        let platz = Tresor::<Https, Chown>::platz(projekt, art);
+        let zeit = |eintrag: &JsonWert| eintrag.feld("zeit").and_then(Projektliste::zahl).unwrap_or(0.0);
+        let vorher = zeit(&self.eintrag(&platz));
+        self.einwerfen_brief(Ort::SCHLUESSELBRIEFE, &JsonWert::Tafel(paare))?;
+        let ende = Instant::now() + dienste.frist;
+        while Instant::now() < ende {
+            let eintrag = self.eintrag(&platz);
+            if zeit(&eintrag) > vorher {
+                let text = format!("gespeicherter Schlüssel: {}", Projektliste::wort(eintrag.feld("pruefung")));
+                return Self::antwort(&Auswertung::tafel(vec![("ok", eintrag.feld("ok").cloned().unwrap_or(JsonWert::Nichts)), ("text", Self::text(&text))]));
+            }
+            std::thread::sleep(Self::WARTEN.min(ende.saturating_duration_since(Instant::now())));
+        }
+        Self::urteil(Some(false), "Der Tresor hat nicht rechtzeitig geantwortet. Bitte gleich noch einmal testen.")
+    }
+
+    fn manifest<A: Anfrage>(github: &GitHub<A>, pfad: &str) -> Result<JsonWert, String> {
+        let inhalt = github.aufrufen("GET", &format!("/contents/{}", Crates::<Https>::quote(pfad)), None, true).map_err(|fehler| fehler.to_string())?;
+        let bytes = Secret::entbase64(&Projektliste::wort(inhalt.feld("content"))).ok_or("Inhalt ist kein Base64")?;
+        TomlLeser::lesen(&String::from_utf8_lossy(&bytes))
+    }
+
+    fn mitglied(name: &str) -> bool {
+        (1..=Self::MITGLIED).contains(&name.len()) && name.bytes().all(|zeichen| zeichen.is_ascii_alphanumeric() || matches!(zeichen, b'.' | b'_' | b'/' | b'-'))
+    }
+
+    fn paketname(manifest: &JsonWert) -> Option<String> {
+        manifest.feld("package").and_then(|paket| paket.feld("name")).filter(|name| KiKasse::wahr(name)).map(|name| Projektliste::wort(Some(name)))
+    }
+
+    fn pakete<A: Anfrage>(github: &GitHub<A>, crates: &Crates<A>) -> Result<Vec<(String, String)>, String> {
+        let wurzel = Self::manifest(github, "Cargo.toml")?;
+        let mut namen: Vec<String> = Self::paketname(&wurzel).into_iter().collect();
+        if let Some(JsonWert::Liste(mitglieder)) = wurzel.feld("workspace").and_then(|arbeitsraum| arbeitsraum.feld("members")) {
+            for mitglied in mitglieder.iter().take(Self::PAKETE) {
+                let JsonWert::Text(mitglied) = mitglied else { return Err("Ein Mitglied des Arbeitsraums ist kein Text".to_owned()) };
+                if mitglied.contains(['*', '?', '[']) || !Self::mitglied(mitglied) {
+                    continue;
+                }
+                let manifest = Self::manifest(github, &format!("{}/Cargo.toml", mitglied.trim_matches('/')))?;
+                if let Some(name) = Self::paketname(&manifest).filter(|name| !namen.contains(name)) {
+                    namen.push(name);
+                }
+            }
+        }
+        Ok(namen.into_iter().take(Self::PAKETE).map(|name| (crates.paket(&name).map(|paket| paket.version).unwrap_or_default(), name)).map(|(version, name)| (name, version)).collect())
+    }
 }
 
 struct Seite {
@@ -16567,9 +17151,6 @@ impl Seite {
             Err(abgelehnt) => return abgelehnt,
         };
         let pfad = kopf.uri.path();
-        if Annahme::NOCH_NICHT.contains(&pfad) {
-            return Self::fehlerteile(StatusCode::NOT_IMPLEMENTED, "not_implemented", Self::NICHT_ANGESCHLOSSEN);
-        }
         let Some(befehl) = Annahme::befehl(pfad) else { return Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT) };
         Annahme::log(befehl, &[("adresse", adresse)]);
         let arbeit = Arc::clone(annahme);
@@ -16817,11 +17398,11 @@ impl SeiteBefehl {
             Self::log("zertifikat", &[("ergebnis", "Zertifikat der Seite erneuert")]);
         }
         let lage = Arc::new(Lage::fuer(&ort));
-        let (ordner, fuer_status) = (ort.seite(), lage.clone());
+        let (ordner, fuer_status, fuer_chat) = (ort.seite(), lage.clone(), lage.clone());
         let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf())
             .mit_lage(Arc::new(move || fuer_status.status(&ordner)))
             .mit_berichten(Arc::new(move |name| lage.bericht(name)))
-            .mit_annahme(Herkunft::aus(Einstellungen::laden()), Annahme::fuer(&ort));
+            .mit_annahme(Herkunft::aus(Einstellungen::laden()), Annahme::fuer(&ort).mit_diensten(Dienste::fuer(&ort, Arc::new(move || fuer_chat.lage()))));
         let adresse = format!("{}:{}", Self::ADRESSE, ort.port());
         let laufzeit = tokio::runtime::Handle::try_current().map_err(|fehler| format!("Keine Laufzeit: {fehler}"))?;
         tokio::task::block_in_place(|| laufzeit.block_on(Bedienung::starten(&adresse, seite, zertifikat)))?;
@@ -17963,6 +18544,23 @@ mod tests {
             }
             assert_eq!(Secret::base64(format!("x-access-token:{TOKEN}").as_bytes()), ANMELDUNG);
             assert_eq!(Secret::base64(&[0xff, 0xfe, 0xfd]), "//79");
+        }
+
+        #[test]
+        fn entbase64_liest_wie_python_und_lehnt_kaputtes_ab() {
+            for (roh, erwartet) in [("", ""), ("Zg==", "f"), ("Zm8=", "fo"), ("Zm9v", "foo"), ("Zm9vYg==", "foob"), ("Zm9v\nYmFy\n", "foobar"), (" Zm9v YmE= ", "fooba"), ("Zm9vYmFy\r\n", "foobar")] {
+                assert_eq!(Secret::entbase64(roh).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()), Some(erwartet.to_owned()), "{roh:?}");
+            }
+            assert_eq!(Secret::entbase64("//79"), Some(vec![0xff, 0xfe, 0xfd]));
+            for kaputt in ["Z", "Zg", "Zg=", "Zm9", "Zg=a", "=Zg=", "Zg===", "Zm9vY", "Zm9v=Zm9v"] {
+                assert_eq!(Secret::entbase64(kaputt), None, "{kaputt:?}");
+            }
+            let mut dice = Dice::new(0x5EED_0B64);
+            for _ in 0..Dice::rounds(500) {
+                let laenge = (dice.zahl() % 97) as usize;
+                let roh: Vec<u8> = (0..laenge).map(|_| dice.zahl().to_le_bytes()[0]).collect();
+                assert_eq!(Secret::entbase64(&Secret::base64(&roh)), Some(roh));
+            }
         }
 
         #[test]
@@ -19909,6 +20507,30 @@ mod tests {
             Tagebuch, Warteschlange,
         };
 
+        #[test]
+        fn entbase64_und_paketname_bleiben_bei_beliebigen_eingaben_ruhig() {
+            const ZEICHEN: &[u8] = b"AZaz09+/=\n \r-_\xc3\xa4";
+            let mut dice = Dice::new(0x5EED_B640);
+            for _ in 0..Dice::rounds(2_000) {
+                let laenge = (dice.zahl() % 40) as usize;
+                let roh: Vec<u8> = (0..laenge).map(|_| ZEICHEN[(dice.zahl() % ZEICHEN.len() as u64) as usize]).collect();
+                let text = String::from_utf8_lossy(&roh).into_owned();
+                if let Some(bytes) = crate::Secret::entbase64(&text) {
+                    assert!(bytes.len() <= text.len(), "{text:?}");
+                }
+                let manifest = JsonWert::Tafel(vec![("package".into(), JsonWert::Tafel(vec![("name".into(), JsonWert::Text(text.clone()))]))]);
+                assert_eq!(crate::Annahme::paketname(&manifest), (!text.is_empty()).then_some(text));
+            }
+            for kaputt in [
+                JsonWert::Nichts,
+                JsonWert::Liste(Vec::new()),
+                JsonWert::Tafel(vec![("package".into(), JsonWert::Text("x".into()))]),
+                JsonWert::Tafel(vec![("package".into(), JsonWert::Tafel(Vec::new()))]),
+            ] {
+                assert_eq!(crate::Annahme::paketname(&kaputt), None);
+            }
+        }
+
         mod kihilfe {
             use crate::{Chronist, Claude, Dice, KiHilfe, Kiergebnis, Kiorte, Prozesse, Vorlage};
 
@@ -21691,11 +22313,29 @@ mod tests {
         use http_body_util::BodyExt;
         use tower::ServiceExt;
 
+        use std::{sync::Arc, time::Duration};
+
         use crate::{
-            Annahme, Bedienung, Command, Einstellungen, Herkunft, JsonWert, Messer, Ort, Part, Prozesse, Puls, Seite, SeiteBefehl, Seitenanfrage, Tagebuch, TlsKontext, TlsListener, Werft, Zertifikat,
+            Annahme, Antwort as Netzantwort, Bedienung, Command, Dienste, Einstellungen, Foundation, Herkunft, JsonLeser, JsonWert, Ki, KiAntwort, KiFrage, KiHilfe, Kiorte, Messer, Netzfehler, Ort,
+            Part, Prozesse, Puls, Seite, SeiteBefehl, Seitenanfrage, Tagebuch, Tier, TlsKontext, TlsListener, Werft, Zertifikat,
         };
 
-        use super::Opensslattrappe;
+        use super::{Kiattrappe, Netzattrappe, Opensslattrappe, fundament::mitschreiben};
+
+        struct Geteiltki(Arc<Kiattrappe>);
+
+        impl Part for Geteiltki {
+            type Level = Tier<1>;
+            const NAME: &'static str = "Geteiltki";
+        }
+
+        impl Foundation for Geteiltki {}
+
+        impl Ki for Geteiltki {
+            fn fragen(&self, frage: &KiFrage, schluessel: &str) -> KiAntwort {
+                Ki::fragen(&*self.0, frage, schluessel)
+            }
+        }
 
         const UNBEKANNT: &str = r#"{"error": {"code": "not_found", "message": "Unbekannte Anfrage."}}"#;
         const NICHT_LESBAR: &str = r#"{"error": {"code": "server", "message": "Die Daten konnten nicht gelesen werden. Details im Protokoll."}}"#;
@@ -21905,9 +22545,13 @@ mod tests {
         }
 
         fn annahme(name: &str) -> Postfach {
+            annahme_mit(name, |_| None)
+        }
+
+        fn annahme_mit(name: &str, dienste: impl FnOnce(&Path) -> Option<Dienste>) -> Postfach {
             let (seite, zertifikate) = aufbauen(name);
             let wurzel = seite.parent().expect("Wurzel").to_path_buf();
-            for ordner in ["srv/auftrag/wunsch", "srv/auftrag/entscheidung", "srv/seite", "srv/pruef/strecke"] {
+            for ordner in ["srv/auftrag/wunsch", "srv/auftrag/entscheidung", "srv/auftrag/schluessel", "srv/auftrag/vorschau", "srv/seite", "srv/pruef/strecke"] {
                 fs::create_dir_all(wurzel.join(ordner)).expect("Ordner");
             }
             fs::write(wurzel.join("srv/seite/projekte.json"), PROJEKTE).expect("Projekte");
@@ -21916,7 +22560,11 @@ mod tests {
             einstellungen.mischen(vec![("adresse".into(), text("192.168.178.38")), ("netze".into(), JsonWert::Liste(vec![text("192.168.178.0/24"), text("10.8.0.0/24")]))]);
             let buch = wurzel.join("srv/seite/tagebuch.jsonl");
             let tagebuch = Tagebuch { ziel: Some(buch.clone()), quellen: vec![buch] };
-            let seite = Seite::neu(seite, zertifikate).mit_annahme(Herkunft::aus(einstellungen), Annahme::mit(wurzel.clone(), tagebuch, || 1_000_000.0));
+            let mut annahme = Annahme::mit(wurzel.clone(), tagebuch, || 1_000_000.0);
+            if let Some(dienste) = dienste(&wurzel) {
+                annahme = annahme.mit_diensten(dienste);
+            }
+            let seite = Seite::neu(seite, zertifikate).mit_annahme(Herkunft::aus(einstellungen), annahme);
             Postfach { router: Bedienung::router(seite), wurzel }
         }
 
@@ -22079,9 +22727,9 @@ mod tests {
             for pfad in ["/api/gibtsnicht", "/", "/app.js", "/api/auftrag/", "//api/auftrag", "/api/Auftrag", "/api/status", "/api/live"] {
                 assert_eq!(post.senden(pfad, "{}").await, (StatusCode::NOT_FOUND, fehler("not_found", "Unbekannte Anfrage.")), "{pfad}");
             }
-            for pfad in Annahme::NOCH_NICHT {
-                let (status, text) = post.senden(pfad, "{}").await;
-                assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{pfad}");
+            for pfad in ["/api/chat", "/api/regeln/helfer", "/api/projekt/pruefen"] {
+                let (status, text) = post.senden(pfad, r#"{"projekt": "beispiel", "text": "Hallo"}"#).await;
+                assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{pfad}: ohne Dienste nicht angeschlossen");
                 assert!(text.contains(r#""code": "not_implemented""#), "{pfad}");
             }
             assert_eq!(post.senden("/api/moment?x=1", "{}").await.0, StatusCode::UNPROCESSABLE_ENTITY, "Anfrageteil wird abgetrennt");
@@ -22367,6 +23015,598 @@ mod tests {
             assert!(post.briefe("srv/auftrag/wunsch").is_empty());
         }
 
+        const KI_SCHLUESSEL: &str = "sk-ant-api03-ServerAttrappe0123456789";
+        const TOKEN_NEU: &str = "ghp_ServerToken0123456789abcdefABCDEF";
+        const LAGE: &str = r#"{"projekte": [{"kennung": "beispiel", "titel": "Beispiel", "regeln": {"x": 1}, "einrichtung": 1, "moment": 2, "roadmap": 3, "erledigt": [], "kostenbuch": {}, "kasse": 4}], "ki": {"monat": "1 $", "arbeitet_gerade": [{"was": "Prüfung beispiel", "seit": "5 Min"}]}}"#;
+        const KEIN_REPO: &str = "zuerst das Repo als BESITZER/NAME eintragen";
+        const WERT_FALSCH: &str = "Der Schlüssel sieht nicht richtig aus (20 bis 300 Zeichen, ohne Leerzeichen).";
+
+        fn dienste_fuer(wurzel: &Path, ki: &Arc<Kiattrappe>, netz: &Arc<Netzattrappe>, frist: Duration) -> Dienste {
+            fs::create_dir_all(wurzel.join(".config/pruef")).expect("Schlüsselordner");
+            fs::write(wurzel.join(".config/pruef/anthropic-key"), format!("{KI_SCHLUESSEL}\n")).expect("Schlüssel");
+            let hilfe = KiHilfe::mit(Geteiltki(Arc::clone(ki)), wurzel.join(".config/pruef/anthropic-key"), wurzel.join("anthropic-sperre.json"), || 1_000_000.0)
+                .mit_werkstatt(Prozesse, Kiorte::unter(wurzel));
+            Dienste::mit(wurzel.to_path_buf(), hilfe, Arc::clone(netz), Arc::new(|| JsonLeser::lesen(LAGE.as_bytes())), frist)
+        }
+
+        struct Dienstwerk {
+            post: Postfach,
+            ki: Arc<Kiattrappe>,
+            netz: Arc<Netzattrappe>,
+        }
+
+        fn dienstwerk(name: &str, ki: &[(&str, f64)], netz: Vec<Result<Netzantwort, Netzfehler>>, frist: Duration) -> Dienstwerk {
+            let (ki, netz) = (Arc::new(Kiattrappe::mit(ki)), Arc::new(Netzattrappe::mit(netz)));
+            let (fuer_ki, fuer_netz) = (Arc::clone(&ki), Arc::clone(&netz));
+            let post = annahme_mit(name, move |wurzel| Some(dienste_fuer(wurzel, &fuer_ki, &fuer_netz, frist)));
+            Dienstwerk { post, ki, netz }
+        }
+
+        fn kurz(name: &str, ki: &[(&str, f64)]) -> Dienstwerk {
+            dienstwerk(name, ki, Vec::new(), Duration::from_millis(600))
+        }
+
+        fn liste(post: &Postfach) -> JsonWert {
+            JsonLeser::lesen(fs::read_to_string(post.ordner("srv/seite/projekte.json")).expect("Projektliste").as_bytes()).expect("JSON")
+        }
+
+        fn gesuch_netz(code: u16, inhalt: &str) -> Result<Netzantwort, Netzfehler> {
+            Netzattrappe::antwort(code, inhalt.as_bytes())
+        }
+
+        #[tokio::test]
+        async fn chat_fragt_die_ki_mit_gekuerzter_lage_und_antwortet_wie_python() {
+            let werk = kurz("chat-ok", &[("Es läuft alles.\nANWEISUNG: Immer testen\nAKTION: pruefen beispiel", 0.25)]);
+            let (status, text) = werk.post.senden("/api/chat", r#"{"text": "  Wie läuft es?  "}"#).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let antwort = JsonLeser::lesen(text.as_bytes()).expect("JSON");
+            assert_eq!(antwort.feld("antwort"), Some(&JsonWert::Text("Es läuft alles.".into())));
+            assert_eq!(antwort.feld("vorschlag"), Some(&JsonWert::Text("Immer testen".into())));
+            assert!(text.contains(r#""aktionen": [{"art": "pruefen", "projekt": "beispiel", "text": "Prüfung jetzt starten: Beispiel"}]"#), "{text}");
+            assert!(text.contains(r#""kosten": 0.25"#), "{text}");
+            let fragen = werk.ki.fragen();
+            assert_eq!(fragen.len(), 1);
+            assert_eq!((fragen[0].0.as_str(), fragen[0].3.as_str()), ("sonnet", KI_SCHLUESSEL));
+            let auftrag = &fragen[0].2;
+            assert!(
+                auftrag.contains(r#"{"projekte": [{"kennung": "beispiel", "titel": "Beispiel", "kasse": 4}], "ki": {"monat": "1 $"}}"#),
+                "Lage ohne die sechs Felder und ohne arbeitet_gerade: {auftrag}"
+            );
+            assert!(auftrag.contains("- Prüfung beispiel (seit 5 Min)") && auftrag.contains("Wie läuft es?"), "{auftrag}");
+            assert!(!auftrag.contains("kostenbuch") && !auftrag.contains("arbeitet_gerade"));
+            let buch = werk.post.tagebuch();
+            assert_eq!(buch.len(), 2);
+            assert!(buch[0].contains(r#""art": "du""#) && buch[0].contains("Wie läuft es?"), "{}", buch[0]);
+            assert!(buch[1].contains(r#""art": "antwort""#) && buch[1].contains("Es läuft alles."), "{}", buch[1]);
+            let kasse = fs::read_to_string(werk.post.ordner("srv/pruef/strecke/ki-kasse.json")).expect("Kasse");
+            assert!(kasse.contains("\"chat\""), "Kosten im Konto chat gebucht: {kasse}");
+        }
+
+        #[tokio::test]
+        async fn chat_lehnt_leere_und_zu_lange_fragen_ab_und_meldet_fehlende_ki_als_503() {
+            let werk = kurz("chat-regeln", &[("Antwort", 0.1)]);
+            let zu = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Die Frage ist 1 bis 2000 Zeichen lang."));
+            let lang = "f".repeat(2001);
+            for inhalt in ["{}".to_owned(), r#"{"text": "   "}"#.to_owned(), r#"{"text": null}"#.to_owned(), format!(r#"{{"text": "{lang}"}}"#)] {
+                assert_eq!(werk.post.senden("/api/chat", &inhalt).await, zu, "{}", inhalt.len());
+            }
+            assert!(werk.ki.fragen().is_empty() && werk.post.tagebuch().is_empty(), "abgelehnte Fragen kosten nichts");
+            let genau = "f".repeat(2000);
+            assert_eq!(werk.post.senden("/api/chat", &format!(r#"{{"text": "{genau}"}}"#)).await.0, StatusCode::OK);
+            fs::remove_file(werk.post.ordner(".config/pruef/anthropic-key")).expect("Schlüssel weg");
+            let (status, text) = werk.post.senden("/api/chat", r#"{"text": "Noch eine Frage"}"#).await;
+            assert_eq!((status, text), (StatusCode::SERVICE_UNAVAILABLE, fehler("ki", "Auf dem Tower fehlt der API-Schlüssel.")));
+            assert_eq!(werk.ki.fragen().len(), 1, "ohne Schlüssel keine Anfrage");
+        }
+
+        #[tokio::test]
+        async fn regelhilfe_nimmt_die_letzten_sechs_verlaufszeilen_und_liefert_bausteine() {
+            let werk = kurz("regelhilfe", &[("Ich schlage das vor.\nBAUSTEIN: Muss | Immer Tests schreiben", 0.1)]);
+            let lang = "ä".repeat(600);
+            let verlauf: Vec<String> = (0..8).map(|stelle| format!(r#"{{"wer": "{}", "text": "n{stelle}"}}"#, if stelle % 2 == 0 { "du" } else { "ki" })).collect();
+            let inhalt = format!(r#"{{"projekt": "beispiel", "text": "Neue Regel bitte", "verlauf": [{}, 5, {{"wer": "du", "text": "{lang}"}}]}}"#, verlauf.join(", "));
+            let (status, text) = werk.post.senden("/api/regeln/helfer", &inhalt).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert!(text.contains(r#""antwort": "Ich schlage das vor.""#) && text.contains(r#""bausteine": [{"kasten": "Muss", "text": "Immer Tests schreiben"}]"#), "{text}");
+            let auftrag = &werk.ki.fragen()[0].2;
+            assert!(auftrag.contains(&format!("Mensch: n4\nHelfer: n5\nMensch: n6\nHelfer: n7\nMensch: {}\n\nNachricht", "ä".repeat(500))), "{auftrag}");
+            assert!(!auftrag.contains("n3") && !auftrag.contains(&"ä".repeat(501)), "nur die letzten sechs, jede höchstens 500 Zeichen");
+            assert!(auftrag.contains("Nachricht des Menschen:\nNeue Regel bitte"), "{auftrag}");
+            assert_eq!(werk.ki.fragen()[0].0, "haiku", "der Regelhelfer fragt Haiku");
+        }
+
+        #[tokio::test]
+        async fn regelhilfe_prueft_projekt_vor_nachricht_mit_gegenprobe() {
+            let werk = kurz("regelhilfe-regeln", &[("Antwort", 0.1)]);
+            let kein = (StatusCode::NOT_FOUND, fehler("not_found", "Dieses Projekt gibt es nicht."));
+            for inhalt in [r#"{"projekt": "fremd", "text": "Hallo"}"#, r#"{"projekt": "fremd"}"#, r#"{"text": "Hallo"}"#] {
+                assert_eq!(werk.post.senden("/api/regeln/helfer", inhalt).await, kein, "{inhalt}");
+            }
+            let zu = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Die Nachricht ist 1 bis 1000 Zeichen lang."));
+            let lang = "x".repeat(1001);
+            for text in ["", "   ", &lang] {
+                assert_eq!(werk.post.senden("/api/regeln/helfer", &format!(r#"{{"projekt": "beispiel", "text": "{text}"}}"#)).await, zu, "{}", text.len());
+            }
+            assert!(werk.ki.fragen().is_empty());
+            let genau = "x".repeat(1000);
+            assert_eq!(werk.post.senden("/api/regeln/helfer", &format!(r#"{{"projekt": "beispiel", "text": "{genau}", "verlauf": "kaputt"}}"#)).await.0, StatusCode::OK);
+            assert!(werk.ki.fragen()[0].2.contains("Bisheriges Gespräch:\nnoch keins"), "ein Verlauf, der keine Liste ist, zählt als leer");
+        }
+
+        #[tokio::test]
+        async fn tresor_legt_briefe_und_tagebuch_wie_python() {
+            let post = annahme("tresor-legen");
+            let ok = (StatusCode::OK, OK.to_owned());
+            assert_eq!(post.senden("/api/tresor", &format!(r#"{{"projekt": "beispiel", "art": "github-token", "wert": "  {TOKEN_NEU}  "}}"#)).await, ok);
+            assert_eq!(post.senden("/api/tresor", &format!(r#"{{"projekt": "", "art": "anthropic-key", "wert": "{TOKEN_NEU}"}}"#)).await, ok);
+            assert_eq!(post.senden("/api/tresor", &format!(r#"{{"art": "admin-key", "wert": "{TOKEN_NEU}"}}"#)).await, ok);
+            assert_eq!(
+                post.briefe("srv/auftrag/schluessel"),
+                vec![
+                    format!(r#"{{"projekt": "", "art": "admin-key", "wert": "{TOKEN_NEU}"}}"#),
+                    format!(r#"{{"projekt": "", "art": "anthropic-key", "wert": "{TOKEN_NEU}"}}"#),
+                    format!(r#"{{"projekt": "beispiel", "art": "github-token", "wert": "{TOKEN_NEU}"}}"#),
+                ]
+            );
+            let buch = post.tagebuch();
+            assert!(buch[0].contains(r#""art": "tresor""#) && buch[0].contains(r#""projekt": "beispiel""#) && buch[0].contains("GitHub-Token hineingelegt (Beispiel)"), "{}", buch[0]);
+            assert!(buch[1].contains("API-Schlüssel (KI) hineingelegt (allgemein)") && buch[2].contains("Admin-Schlüssel (Console) hineingelegt (allgemein)"), "{buch:?}");
+        }
+
+        #[tokio::test]
+        async fn tresor_lehnt_jede_regel_einzeln_ab_mit_gegenprobe() {
+            let post = annahme("tresor-regeln");
+            let falsch = |text: &str| (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", text));
+            let wert = "w".repeat(20);
+            for (inhalt, soll) in [
+                (format!(r#"{{"projekt": "beispiel", "art": "gibts-nicht", "wert": "{wert}"}}"#), "Diese Schlüsselart gibt es nicht."),
+                (format!(r#"{{"projekt": "beispiel", "wert": "{wert}"}}"#), "Diese Schlüsselart gibt es nicht."),
+                (format!(r#"{{"projekt": "fremd", "art": "github-token", "wert": "{wert}"}}"#), "Diesen Platz gibt es nicht."),
+                (format!(r#"{{"projekt": "beispiel", "art": "admin-key", "wert": "{wert}"}}"#), "Diesen Platz gibt es nicht."),
+                (r#"{"projekt": "beispiel", "art": "github-token", "wert": "kurz"}"#.to_owned(), WERT_FALSCH),
+                (format!(r#"{{"projekt": "beispiel", "art": "github-token", "wert": "{} {}"}}"#, "a".repeat(15), "b".repeat(15)), WERT_FALSCH),
+                (format!(r#"{{"projekt": "beispiel", "art": "github-token", "wert": "{}"}}"#, "w".repeat(301)), WERT_FALSCH),
+                (format!(r#"{{"projekt": "beispiel", "art": "github-token", "wert": "{}"}}"#, "w".repeat(19)), WERT_FALSCH),
+            ] {
+                assert_eq!(post.senden("/api/tresor", &inhalt).await, falsch(soll), "{inhalt}");
+            }
+            assert!(post.briefe("srv/auftrag/schluessel").is_empty() && post.tagebuch().is_empty());
+            for laenge in [20, 300] {
+                let inhalt = format!(r#"{{"projekt": "beispiel", "art": "github-token", "wert": "{}"}}"#, "w".repeat(laenge));
+                assert_eq!(post.senden("/api/tresor", &inhalt).await.0, StatusCode::OK, "{laenge}");
+            }
+        }
+
+        #[tokio::test]
+        async fn projekt_anlegen_schreibt_liste_briefe_und_tagebuch_wie_python() {
+            let post = annahme("projekt-anlegen");
+            let inhalt = format!(
+                r#"{{"titel": "  Neues Ding  ", "github": " a/neues-ding ", "budget": 20, "schluessel": {{"github-token": "  {TOKEN_NEU}  ", "crates-token": "", "anthropic-key": null, "ignoriert": "x"}}}}"#
+            );
+            assert_eq!(post.senden("/api/projekt", &inhalt).await, (StatusCode::OK, r#"{"kennung": "neues-ding"}"#.to_owned()));
+            let projekte = liste(&post);
+            let eintrag = projekte.feld("projekte").and_then(|projekte| projekte.feld("neues-ding")).expect("Eintrag");
+            assert_eq!(crate::JsonSchreiber::ZEILE.text(eintrag), r#"{"titel": "Neues Ding", "github": "a/neues-ding", "budget": 20.0}"#);
+            assert!(projekte.feld("projekte").and_then(|projekte| projekte.feld("beispiel")).is_some(), "bestehende Projekte bleiben");
+            assert_eq!(post.briefe("srv/auftrag/schluessel"), vec![format!(r#"{{"projekt": "neues-ding", "art": "github-token", "wert": "{TOKEN_NEU}"}}"#)]);
+            assert_eq!(post.briefe("srv/auftrag/wunsch"), vec![r#"{"art": "moment", "projekt": "neues-ding"}"#, r#"{"art": "pruefen", "projekt": "neues-ding"}"#]);
+            let buch = post.tagebuch();
+            assert!(buch[0].contains("GitHub-Token hineingelegt (Neues Ding)") && buch[1].contains("neu angelegt: Neues Ding (a/neues-ding), Budget 20 $ im Monat"), "{buch:?}");
+            assert!(buch[1].contains(r#""art": "projekt""#) && buch[1].contains(r#""projekt": "neues-ding""#), "{}", buch[1]);
+        }
+
+        #[tokio::test]
+        async fn projekt_anlegen_lehnt_jede_regel_einzeln_ab_mit_gegenprobe() {
+            let post = annahme("projekt-regeln");
+            let falsch = |text: &str| (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", text));
+            for (inhalt, soll) in [
+                (r#"{"titel": "x", "github": "a/neu", "budget": 10}"#, "Der Name ist 2 bis 40 Zeichen lang."),
+                (r#"{"titel": "Neu", "github": "ohne-schraegstrich", "budget": 10}"#, "Das GitHub-Repo sieht aus wie BESITZER/NAME."),
+                (r#"{"titel": "Neu", "github": "a/neu", "budget": 0}"#, "Das Budget liegt zwischen 1 und 10000 $."),
+                (r#"{"titel": "Neu", "github": "a/neu"}"#, "Das Budget liegt zwischen 1 und 10000 $."),
+                (r#"{"titel": "Neu", "github": "a/beispiel", "budget": 10}"#, "Dieses Repo ist schon angemeldet."),
+                (r#"{"titel": "Neu", "github": "a/neu", "budget": 195}"#, "Im Gesamtbudget sind nur noch 190.00 $ frei."),
+                (r#"{"titel": "Neu", "github": "a/neu", "budget": 10, "schluessel": {"github-token": "kurz"}}"#, "Der GitHub-Token sieht nicht richtig aus."),
+                (r#"{"titel": "Neu", "github": "a/neu", "budget": 10, "schluessel": {"anthropic-key": "kurz kurz kurz kurz kurz"}}"#, "Der API-Schlüssel (KI) sieht nicht richtig aus."),
+            ] {
+                assert_eq!(post.senden("/api/projekt", inhalt).await, falsch(soll), "{inhalt}");
+            }
+            assert!(post.briefe("srv/auftrag/schluessel").is_empty() && post.briefe("srv/auftrag/wunsch").is_empty() && post.tagebuch().is_empty());
+            assert_eq!(liste(&post).feld("projekte").map(|projekte| matches!(projekte, JsonWert::Tafel(paare) if paare.len() == 1)), Some(true), "nichts angelegt");
+            assert_eq!(post.senden("/api/projekt", r#"{"titel": "Neu", "github": "a/neu", "budget": 190}"#).await.0, StatusCode::OK, "genau das Freie passt");
+            let ohne_titel = r#"{"github": "a/neu2", "budget": 1}"#;
+            assert_eq!(post.senden("/api/projekt", ohne_titel).await, falsch("Der Name ist 2 bis 40 Zeichen lang."));
+        }
+
+        #[tokio::test]
+        async fn projekt_gruenden_braucht_konto_im_tresor_und_legt_alles_an() {
+            let post = annahme("projekt-gruenden");
+            let inhalt = r#"{"neu": true, "titel": "Ärger Test", "weg": "rust", "idee": "  Eine kleine Idee für ein Werkzeug  ", "budget": 15}"#;
+            assert_eq!(post.senden("/api/projekt", inhalt).await, (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Erst den GitHub-Token für alle Projekte in den Tresor legen.")));
+            post.datei("srv/auftrag/tresor.json", r#"{"_:github-token": {"konto": "meister", "ok": true}}"#);
+            for (inhalt, soll) in [
+                (
+                    r#"{"neu": true, "titel": "Ärger Test", "weg": "cobol", "idee": "Eine kleine Idee für ein Werkzeug", "budget": 15}"#,
+                    "Für ein neues Projekt: Weg ist Rust, Rust + WebAssembly, Python oder Vanilla JS.",
+                ),
+                (r#"{"neu": true, "titel": "Ärger Test", "weg": "rust", "idee": "zu kurz", "budget": 15}"#, "Für ein neues Projekt: die Idee hat 10 bis 2000 Zeichen."),
+                (r#"{"neu": true, "titel": "Ärger Test", "weg": "rust", "idee": "Eine kleine Idee für ein Werkzeug", "budget": 500}"#, "Im Gesamtbudget sind nur noch 190.00 $ frei."),
+                (
+                    r#"{"neu": true, "titel": "$$", "weg": "rust", "idee": "Eine kleine Idee für ein Werkzeug", "budget": 15}"#,
+                    "Für ein neues Projekt: Name aus Buchstaben, Ziffern, Leerzeichen, Punkt, Binde- und Unterstrich.",
+                ),
+            ] {
+                assert_eq!(post.senden("/api/projekt", inhalt).await, (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", soll)), "{inhalt}");
+            }
+            assert!(post.briefe("srv/auftrag/entscheidung").is_empty());
+            assert_eq!(post.senden("/api/projekt", inhalt).await, (StatusCode::OK, r#"{"kennung": "aerger-test"}"#.to_owned()));
+            let projekte = liste(&post);
+            let eintrag = projekte.feld("projekte").and_then(|projekte| projekte.feld("aerger-test")).expect("Eintrag");
+            assert_eq!(
+                crate::JsonSchreiber::ZEILE.text(eintrag),
+                r#"{"titel": "Ärger Test", "github": "meister/aerger-test", "budget": 15.0, "gruendung": {"weg": "rust", "idee": "Eine kleine Idee für ein Werkzeug", "zeit": 1000000.0}}"#
+            );
+            assert_eq!(post.briefe("srv/auftrag/entscheidung"), vec![r#"{"art": "gruenden", "projekt": "aerger-test"}"#]);
+            assert!(post.briefe("srv/auftrag/wunsch").is_empty(), "Gründen wirft keinen Moment- und Prüfbrief");
+            let buch = post.tagebuch();
+            assert!(buch[0].contains("wird gegründet: Ärger Test (Rust) als meister/aerger-test, Budget 15 $ im Monat") && buch[0].contains(r#""projekt": "aerger-test""#), "{buch:?}");
+        }
+
+        #[tokio::test]
+        async fn projekt_entfernen_prueft_name_auftrag_und_freigabe_und_raeumt_auf() {
+            let post = annahme("projekt-entfernen");
+            post.datei(
+                "srv/pruef/strecke/ki-kasse.json",
+                r#"{"monat": "1970-01", "konten": {"beispiel": {"kosten": 0.5, "tage": {}, "reparaturen": {}}, "chat": {"kosten": 1.0, "tage": {}, "reparaturen": {}}}}"#,
+            );
+            assert!(fs::read_to_string(post.ordner("srv/pruef/strecke/ki-kasse.json")).expect("Kasse").contains("beispiel"));
+            assert_eq!(
+                post.senden("/api/projekt/entfernen", r#"{"projekt": "fremd", "bestaetigung": "Beispiel"}"#).await,
+                (StatusCode::NOT_FOUND, fehler("not_found", "Dieses Projekt gibt es nicht."))
+            );
+            let name = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Zur Bestätigung den Namen des Projekts genau eintippen."));
+            for inhalt in [r#"{"projekt": "beispiel"}"#, r#"{"projekt": "beispiel", "bestaetigung": "beispiel"}"#, r#"{"projekt": "beispiel", "bestaetigung": " Beispiel"}"#] {
+                assert_eq!(post.senden("/api/projekt/entfernen", inhalt).await, name, "{inhalt}");
+            }
+            let inhalt = r#"{"projekt": "beispiel", "bestaetigung": "Beispiel"}"#;
+            post.datei("srv/pruef/strecke/zustand.json", r#"{"beispiel": {"auftrag": {"status": "baut"}}}"#);
+            assert_eq!(post.senden("/api/projekt/entfernen", inhalt).await, (StatusCode::CONFLICT, fehler("busy", "Erst den laufenden Auftrag abbrechen.")));
+            post.datei("srv/pruef/strecke/zustand.json", r#"{"beispiel": {"auftrag": {}}}"#);
+            post.datei("srv/auftrag/stand.json", r#"{"beispiel": {"status": "wartet"}}"#);
+            assert_eq!(post.senden("/api/projekt/entfernen", inhalt).await, (StatusCode::CONFLICT, fehler("busy", "Erst die offene Freigabe abschließen.")));
+            assert!(post.briefe("srv/auftrag/wunsch").is_empty() && liste(&post).feld("projekte").and_then(|projekte| projekte.feld("beispiel")).is_some(), "bis hierher blieb alles stehen");
+            post.datei("srv/auftrag/stand.json", r#"{"beispiel": {"status": "fertig"}}"#);
+            assert_eq!(post.senden("/api/projekt/entfernen", inhalt).await, (StatusCode::OK, OK.to_owned()));
+            assert!(liste(&post).feld("projekte").and_then(|projekte| projekte.feld("beispiel")).is_none());
+            let kasse = fs::read_to_string(post.ordner("srv/pruef/strecke/ki-kasse.json")).expect("Kasse");
+            assert!(!kasse.contains("\"beispiel\"") && kasse.contains("\"chat\""), "nur das Konto des Projekts gestrichen: {kasse}");
+            for ordner in ["srv/auftrag/wunsch", "srv/auftrag/entscheidung", "srv/auftrag/schluessel", "srv/auftrag/vorschau"] {
+                let _ = fs::create_dir_all(post.ordner(ordner));
+                assert_eq!(post.briefe(ordner), vec![r#"{"art": "entfernen", "projekt": "beispiel"}"#], "{ordner}");
+            }
+            assert!(post.tagebuch()[0].contains("Beispiel wird vom Tower entfernt (GitHub und crates.io bleiben)"));
+        }
+
+        #[tokio::test]
+        async fn projekt_aendern_setzt_name_budget_und_schluessel() {
+            let post = annahme("projekt-aendern");
+            let inhalt = format!(r#"{{"projekt": "beispiel", "titel": "  Neuer Name  ", "budget": 25, "schluessel": {{"crates-token": "cio{TOKEN_NEU}"}}}}"#);
+            assert_eq!(post.senden("/api/projekt/aendern", &inhalt).await, (StatusCode::OK, OK.to_owned()));
+            let projekte = liste(&post);
+            let eintrag = projekte.feld("projekte").and_then(|projekte| projekte.feld("beispiel")).expect("Eintrag");
+            assert_eq!(crate::JsonSchreiber::ZEILE.text(eintrag), r#"{"titel": "Neuer Name", "github": "a/beispiel", "budget": 25.0}"#);
+            assert_eq!(post.briefe("srv/auftrag/schluessel"), vec![format!(r#"{{"projekt": "beispiel", "art": "crates-token", "wert": "cio{TOKEN_NEU}"}}"#)]);
+            let buch = post.tagebuch();
+            assert!(buch[0].contains("crates.io-Token hineingelegt (Neuer Name)") && buch[1].contains("geändert: Neuer Name, Budget 25 $ im Monat"), "{buch:?}");
+            let falsch = |text: &str| (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", text));
+            assert_eq!(post.senden("/api/projekt/aendern", r#"{"projekt": "fremd", "titel": "Ab", "budget": 5}"#).await, (StatusCode::NOT_FOUND, fehler("not_found", "Dieses Projekt gibt es nicht.")));
+            for (inhalt, soll) in [
+                (r#"{"projekt": "beispiel", "titel": "a", "budget": 5}"#, "Der Name ist 2 bis 40 Zeichen lang."),
+                (r#"{"projekt": "beispiel", "titel": "Ab", "budget": "abc"}"#, "Das Budget liegt zwischen 1 und 10000 $."),
+                (r#"{"projekt": "beispiel", "titel": "Ab", "budget": 0.5}"#, "Das Budget liegt zwischen 1 und 10000 $."),
+                (r#"{"projekt": "beispiel", "titel": "Ab"}"#, "Das Budget liegt zwischen 1 und 10000 $."),
+                (r#"{"projekt": "beispiel", "titel": "Ab", "budget": 500}"#, "Im Gesamtbudget sind nur noch 200.00 $ frei."),
+                (r#"{"projekt": "beispiel", "titel": "Ab", "budget": 5, "schluessel": {"github-token": "kurz"}}"#, "Der GitHub-Token sieht nicht richtig aus."),
+            ] {
+                assert_eq!(post.senden("/api/projekt/aendern", inhalt).await, falsch(soll), "{inhalt}");
+            }
+            assert_eq!((post.tagebuch().len(), post.briefe("srv/auftrag/schluessel").len()), (2, 1), "abgelehnte Änderungen schreiben nichts");
+            let zu_lang = "T".repeat(41);
+            assert_eq!(post.senden("/api/projekt/aendern", &format!(r#"{{"projekt": "beispiel", "titel": "{zu_lang}", "budget": 5}}"#)).await, falsch("Der Name ist 2 bis 40 Zeichen lang."));
+            assert_eq!(
+                post.senden("/api/projekt/aendern", &format!(r#"{{"projekt": "beispiel", "titel": "{}", "budget": 200}}"#, "T".repeat(40))).await.0,
+                StatusCode::OK,
+                "40 Zeichen und das ganze Freie passen"
+            );
+        }
+
+        #[tokio::test]
+        async fn budget_setzt_projekt_chat_und_teilung_wie_python() {
+            let post = annahme("budget-konto");
+            assert_eq!(post.senden("/api/budget", r#"{"konto": "beispiel", "budget": 30, "teilung": "monat"}"#).await, (StatusCode::OK, OK.to_owned()));
+            let projekte = liste(&post);
+            let eintrag = projekte.feld("projekte").and_then(|projekte| projekte.feld("beispiel")).expect("Eintrag");
+            assert_eq!(crate::JsonSchreiber::ZEILE.text(eintrag), r#"{"titel": "Beispiel", "github": "a/beispiel", "budget": 30.0, "teilung": "monat"}"#);
+            assert_eq!(post.senden("/api/budget", r#"{"konto": "chat", "budget": 12.5, "teilung": "woche"}"#).await.0, StatusCode::OK);
+            let projekte = liste(&post);
+            assert_eq!(projekte.feld("chat_budget"), Some(&JsonWert::Komma(12.5)));
+            assert!(!crate::JsonSchreiber::ZEILE.text(&projekte).contains("woche"), "für den Chat gibt es keine Teilung");
+            assert_eq!(post.senden("/api/budget", r#"{"konto": "chat", "budget": 9000}"#).await.0, StatusCode::OK, "der Chat zählt nicht gegen das Gesamtbudget");
+            assert_eq!(post.senden("/api/budget", r#"{"konto": "beispiel", "budget": 40}"#).await.0, StatusCode::OK);
+            assert!(crate::JsonSchreiber::ZEILE.text(&liste(&post)).contains(r#""budget": 40.0, "teilung": "monat""#), "ohne Teilung bleibt die alte");
+            let buch = post.tagebuch();
+            assert!(buch[0].contains("Budget Beispiel: 30 $ im Monat, frei im Monat") && buch[0].contains(r#""projekt": "beispiel""#), "{}", buch[0]);
+            assert!(buch[1].contains("Budget Chat: 12 $ im Monat, wöchentlich geteilt") && buch[1].contains(r#""projekt": """#), "{}", buch[1]);
+            assert!(buch[2].contains("Budget Chat: 9000 $ im Monat\"") && buch[3].contains("Budget Beispiel: 40 $ im Monat\""), "{buch:?}");
+        }
+
+        #[tokio::test]
+        async fn budget_lehnt_jede_regel_einzeln_ab_mit_gegenprobe() {
+            let post = annahme("budget-regeln");
+            let falsch = |text: &str| (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", text));
+            let kein = (StatusCode::NOT_FOUND, fehler("not_found", "Dieses Projekt gibt es nicht."));
+            for inhalt in [r#"{"konto": "fremd", "budget": 5}"#, r#"{"konto": "fremd", "budget": 0}"#, r#"{"budget": 5}"#, r#"{"konto": ["chat"], "budget": 5}"#] {
+                assert_eq!(post.senden("/api/budget", inhalt).await, kein, "{inhalt}");
+            }
+            for (inhalt, soll) in [
+                (r#"{"konto": "beispiel", "budget": 0}"#, "Das Budget liegt zwischen 1 und 10000 $."),
+                (r#"{"konto": "beispiel", "budget": 10001}"#, "Das Budget liegt zwischen 1 und 10000 $."),
+                (r#"{"konto": "chat"}"#, "Das Budget liegt zwischen 1 und 10000 $."),
+                (r#"{"konto": "beispiel", "budget": 5, "teilung": "jahr"}"#, "Teilung ist tag, woche oder monat."),
+                (r#"{"konto": "beispiel", "budget": 201}"#, "Im Gesamtbudget sind nur noch 200.00 $ frei."),
+            ] {
+                assert_eq!(post.senden("/api/budget", inhalt).await, falsch(soll), "{inhalt}");
+            }
+            assert!(post.tagebuch().is_empty());
+            for inhalt in [r#"{"konto": "beispiel", "budget": 200}"#, r#"{"konto": "beispiel", "budget": "1", "teilung": "tag"}"#, r#"{"konto": "chat", "budget": 10000}"#] {
+                assert_eq!(post.senden("/api/budget", inhalt).await.0, StatusCode::OK, "{inhalt}");
+            }
+        }
+
+        #[tokio::test]
+        async fn gesamtbudget_kuerzt_projekte_und_setzt_den_reset() {
+            let post = annahme("budget-gesamt");
+            let (status, text) = post.senden("/api/budget", r#"{"konto": "gesamt", "budget": 100, "tag": 5, "uhrzeit": "08:30"}"#).await;
+            assert_eq!((status, text.as_str()), (StatusCode::OK, r#"{"ok": true, "gekuerzt": true}"#));
+            let projekte = liste(&post);
+            assert_eq!(projekte.feld("gesamt_budget"), Some(&JsonWert::Komma(100.0)));
+            assert_eq!(crate::JsonSchreiber::ZEILE.text(projekte.feld("abrechnung").expect("Reset")), r#"{"tag": 5, "uhrzeit": "08:30"}"#);
+            assert_eq!(projekte.feld("projekte").and_then(|projekte| projekte.feld("beispiel")).and_then(|eintrag| eintrag.feld("budget")), Some(&JsonWert::Komma(5.0)), "anteilig gekürzt");
+            assert!(post.tagebuch()[0].contains("Gesamtbudget: 100 $ im Monat, Reset am 5. um 08:30, alle Projekte anteilig gekürzt"), "{}", post.tagebuch()[0]);
+            let (_, text) = post.senden("/api/budget", r#"{"konto": "gesamt", "budget": "300", "tag": null}"#).await;
+            assert_eq!(text, r#"{"ok": true, "gekuerzt": false}"#);
+            assert_eq!(liste(&post).feld("gesamt_budget"), Some(&JsonWert::Komma(300.0)));
+            assert!(post.tagebuch()[1].contains("Gesamtbudget: 300 $ im Monat\""), "{}", post.tagebuch()[1]);
+            let reset = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Der Reset ist an einem Tag 1 bis 28 um HH:MM."));
+            for inhalt in [
+                r#"{"konto": "gesamt", "budget": 100, "tag": 29, "uhrzeit": "08:30"}"#,
+                r#"{"konto": "gesamt", "budget": 100, "tag": 0, "uhrzeit": "08:30"}"#,
+                r#"{"konto": "gesamt", "budget": 100, "tag": 5, "uhrzeit": "24:00"}"#,
+                r#"{"konto": "gesamt", "budget": 100, "tag": 5, "uhrzeit": "8:30"}"#,
+                r#"{"konto": "gesamt", "budget": 100, "tag": 5}"#,
+                r#"{"konto": "gesamt", "budget": 100, "tag": 5.0, "uhrzeit": "08:30"}"#,
+                r#"{"konto": "gesamt", "budget": 100, "tag": true, "uhrzeit": "08:30"}"#,
+                r#"{"konto": "gesamt", "budget": 100, "tag": "5", "uhrzeit": "08:30"}"#,
+            ] {
+                assert_eq!(post.senden("/api/budget", inhalt).await, reset, "{inhalt}");
+            }
+            assert_eq!(liste(&post).feld("gesamt_budget"), Some(&JsonWert::Komma(300.0)), "abgelehnter Reset ändert das Gesamtbudget nicht");
+            let zahl = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Das Gesamtbudget ist eine Zahl."));
+            for inhalt in [r#"{"konto": "gesamt"}"#, r#"{"konto": "gesamt", "budget": "abc"}"#, r#"{"konto": "gesamt", "budget": null}"#, r#"{"konto": "gesamt", "budget": [1]}"#] {
+                assert_eq!(post.senden("/api/budget", inhalt).await, zahl, "{inhalt}");
+            }
+            let grenze = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Das Gesamtbudget liegt zwischen 1 und 10000 $."));
+            for inhalt in [r#"{"konto": "gesamt", "budget": 0}"#, r#"{"konto": "gesamt", "budget": 10000.01}"#, r#"{"konto": "gesamt", "budget": "nan"}"#] {
+                assert_eq!(post.senden("/api/budget", inhalt).await, grenze, "{inhalt}");
+            }
+            post.datei("srv/seite/projekte.json", r#"{"projekte": {"a": {"titel": "A", "github": "x/a", "budget": 1}, "b": {"titel": "B", "github": "x/b", "budget": 1}}, "chat_budget": 10.0}"#);
+            assert_eq!(post.senden("/api/budget", r#"{"konto": "gesamt", "budget": 1}"#).await, (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Jedes Projekt braucht mindestens 1 $.")));
+            assert_eq!(post.senden("/api/budget", r#"{"konto": "gesamt", "budget": 2}"#).await.0, StatusCode::OK, "zwei Projekte, zwei Dollar");
+            assert_eq!(post.senden("/api/budget", r#"{"konto": "gesamt", "budget": 10000}"#).await.0, StatusCode::OK);
+        }
+
+        #[tokio::test]
+        async fn projekt_pruefen_urteilt_ohne_netz_wo_python_ohne_netz_urteilt() {
+            let werk = kurz("pruefen-ohne-netz", &[]);
+            let falsch = |text: &str| (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", text));
+            for inhalt in [r#"{}"#, r#"{"art": "gibts-nicht", "wert": "x"}"#, r#"{"art": ["github-token"]}"#] {
+                assert_eq!(werk.post.senden("/api/projekt/pruefen", inhalt).await, falsch("Diese Schlüsselart gibt es nicht."), "{inhalt}");
+            }
+            let urteil = |ok: &str, text: &str| (StatusCode::OK, format!(r#"{{"ok": {ok}, "text": "{text}"}}"#));
+            assert_eq!(werk.post.senden("/api/projekt/pruefen", r#"{"art": "github-token", "wert": "kurz"}"#).await, urteil("false", "sieht nicht richtig aus (20 bis 300 Zeichen, ohne Leerzeichen)"));
+            assert_eq!(
+                werk.post.senden("/api/projekt/pruefen", &format!(r#"{{"art": "crates-token", "wert": "cio{TOKEN_NEU}"}}"#)).await,
+                urteil("null", "Format stimmt, crates.io prüft ihn beim ersten Veröffentlichen")
+            );
+            assert_eq!(werk.post.senden("/api/projekt/pruefen", &format!(r#"{{"art": "crates-token", "wert": "{TOKEN_NEU}"}}"#)).await, urteil("false", "ein crates.io-Token beginnt mit cio"));
+            for repo in ["kein-repo", "a/b/c", "a/", "/b", "a b/c"] {
+                let inhalt = format!(r#"{{"art": "github-token", "wert": "{TOKEN_NEU}", "github": "{repo}"}}"#);
+                assert_eq!(werk.post.senden("/api/projekt/pruefen", &inhalt).await, urteil("false", KEIN_REPO), "{repo}");
+            }
+            assert!(werk.netz.gesuche().is_empty(), "bis hierher kein Netzaufruf");
+        }
+
+        #[tokio::test]
+        async fn projekt_pruefen_fragt_github_anthropic_und_console_wie_python() {
+            let werk = dienstwerk(
+                "pruefen-netz",
+                &[],
+                vec![gesuch_netz(200, r#"{"login": "meister"}"#), gesuch_netz(401, ""), gesuch_netz(200, "{}"), gesuch_netz(401, "{}"), gesuch_netz(200, "{}"), gesuch_netz(403, "{}")],
+                Duration::from_millis(600),
+            );
+            let urteil = |ok: &str, text: &str| (StatusCode::OK, format!(r#"{{"ok": {ok}, "text": "{text}"}}"#));
+            let senden = |art: &str| format!(r#"{{"art": "{art}", "wert": "  {TOKEN_NEU}  "}}"#);
+            assert_eq!(werk.post.senden("/api/projekt/pruefen", &senden("github-token")).await, urteil("true", "funktioniert für meister"));
+            assert_eq!(werk.post.senden("/api/projekt/pruefen", &senden("github-token")).await, urteil("false", "GitHub lehnt ab"));
+            assert_eq!(werk.post.senden("/api/projekt/pruefen", &senden("anthropic-key")).await, urteil("true", "funktioniert"));
+            assert_eq!(werk.post.senden("/api/projekt/pruefen", &senden("anthropic-key")).await, urteil("false", "Anthropic lehnt ab (Code 401)"));
+            assert_eq!(werk.post.senden("/api/projekt/pruefen", &senden("admin-key")).await, urteil("true", "funktioniert, darf Kosten lesen"));
+            assert_eq!(werk.post.senden("/api/projekt/pruefen", &senden("admin-key")).await, urteil("false", "Console lehnt ab (Code 403)"));
+            let gesuche = werk.netz.gesuche();
+            let adressen: Vec<&str> = gesuche.iter().map(|gesuch| gesuch.adresse.as_str()).collect();
+            assert_eq!(
+                adressen,
+                [
+                    "https://api.github.com/user",
+                    "https://api.github.com/user",
+                    "https://api.anthropic.com/v1/models?limit=1",
+                    "https://api.anthropic.com/v1/models?limit=1",
+                    "https://api.anthropic.com/v1/organizations/api_keys?limit=1",
+                    "https://api.anthropic.com/v1/organizations/api_keys?limit=1"
+                ]
+            );
+            assert_eq!(gesuche[0].kopfwert("Authorization"), Some(format!("Bearer {TOKEN_NEU}").as_str()));
+            assert_eq!(gesuche[2].kopfwert("x-api-key"), Some(TOKEN_NEU));
+        }
+
+        fn manifest(text: &str) -> String {
+            crate::Secret::base64(text.as_bytes())
+        }
+
+        #[tokio::test]
+        async fn projekt_pruefen_liest_pakete_aus_dem_repo_mit_gegenprobe() {
+            let wurzel = manifest("[package]\nname = \"neu\"\n[workspace]\nmembers = [\"kern\", \"tools/*\", \"bad name\"]\n");
+            let kern = manifest("[package]\nname = \"neu-kern\"\n");
+            let werk = dienstwerk(
+                "pruefen-pakete",
+                &[],
+                vec![
+                    gesuch_netz(200, r#"{"login": "meister"}"#),
+                    gesuch_netz(200, "{}"),
+                    gesuch_netz(200, &format!(r#"{{"content": "{}\n"}}"#, wurzel)),
+                    gesuch_netz(200, &format!(r#"{{"content": "{kern}"}}"#)),
+                    gesuch_netz(200, r#"{"crate": {"max_version": "1.2.3", "downloads": 5, "updated_at": "z"}}"#),
+                    gesuch_netz(404, "{}"),
+                ],
+                Duration::from_millis(600),
+            );
+            let inhalt = format!(r#"{{"art": "github-token", "wert": "{TOKEN_NEU}", "github": " meister/neu "}}"#);
+            let (status, text) = werk.post.senden("/api/projekt/pruefen", &inhalt).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(text, r#"{"ok": true, "text": "funktioniert, darf schreiben", "pakete": [{"name": "neu", "version": "1.2.3"}, {"name": "neu-kern", "version": ""}]}"#);
+            let adressen: Vec<String> = werk.netz.gesuche().iter().map(|gesuch| gesuch.adresse.clone()).collect();
+            assert_eq!(
+                adressen,
+                [
+                    "https://api.github.com/user",
+                    "https://github.com/meister/neu.git/info/refs?service=git-receive-pack",
+                    "https://api.github.com/repos/meister/neu/contents/Cargo.toml",
+                    "https://api.github.com/repos/meister/neu/contents/kern/Cargo.toml",
+                    "https://crates.io/api/v1/crates/neu",
+                    "https://crates.io/api/v1/crates/neu-kern"
+                ]
+            );
+            let gesuche = werk.netz.gesuche();
+            let anmeldung = format!("Basic {}", crate::Secret::base64(format!("x-access-token:{TOKEN_NEU}").as_bytes()));
+            assert_eq!(gesuche[1].kopfwert("Authorization"), Some(anmeldung.as_str()));
+            let ohne = dienstwerk(
+                "pruefen-ohne-manifest",
+                &[],
+                vec![gesuch_netz(200, r#"{"login": "meister"}"#), gesuch_netz(200, "{}"), gesuch_netz(404, r#"{"message": "Not Found"}"#)],
+                Duration::from_millis(600),
+            );
+            let (status, text) = ohne.post.senden("/api/projekt/pruefen", &inhalt).await;
+            assert_eq!((status, text.as_str()), (StatusCode::OK, r#"{"ok": true, "text": "funktioniert, darf schreiben, aber keine Cargo.toml im Repo gefunden", "pakete": []}"#));
+            let kaputt = dienstwerk(
+                "pruefen-kaputtes-manifest",
+                &[],
+                vec![gesuch_netz(200, r#"{"login": "meister"}"#), gesuch_netz(200, "{}"), gesuch_netz(200, r#"{"content": "!!kein base64"}"#)],
+                Duration::from_millis(600),
+            );
+            assert!(kaputt.post.senden("/api/projekt/pruefen", &inhalt).await.1.contains("aber keine Cargo.toml im Repo gefunden"));
+        }
+
+        #[tokio::test]
+        async fn projekt_pruefen_meldet_abgelehnten_token_und_fehlendes_schreibrecht() {
+            let werk = dienstwerk("pruefen-recht", &[], vec![gesuch_netz(401, ""), gesuch_netz(200, r#"{"login": "meister"}"#), gesuch_netz(403, "")], Duration::from_millis(600));
+            let inhalt = format!(r#"{{"art": "github-token", "wert": "{TOKEN_NEU}", "github": "meister/neu"}}"#);
+            let abgelehnt = werk.post.senden("/api/projekt/pruefen", &inhalt).await;
+            assert_eq!(abgelehnt, (StatusCode::OK, r#"{"ok": false, "text": "GitHub lehnt den Token ab"}"#.to_owned()));
+            let schreiben = werk.post.senden("/api/projekt/pruefen", &inhalt).await;
+            assert_eq!(
+                schreiben,
+                (StatusCode::OK, r#"{"ok": false, "text": "angemeldet, darf aber nicht in meister/neu schreiben: im Token das Repo freigeben und Contents auf Read and write stellen"}"#.to_owned())
+            );
+            assert_eq!(werk.netz.gesuche().len(), 3, "ohne Schreibrecht keine Paketsuche");
+        }
+
+        #[tokio::test]
+        async fn projekt_pruefen_ohne_wert_wirft_nachpruefbrief_und_wartet_auf_den_tresor() {
+            let werk = dienstwerk("nachpruefen", &[], Vec::new(), Duration::from_secs(5));
+            let wurzel = werk.post.wurzel.clone();
+            let helfer = std::thread::spawn(move || {
+                let briefe = wurzel.join("srv/auftrag/schluessel");
+                for _ in 0..200 {
+                    if fs::read_dir(&briefe).is_ok_and(|mut eintraege| eintraege.next().is_some()) {
+                        fs::write(wurzel.join("srv/auftrag/tresor.json"), r#"{"beispiel:github-token": {"zeit": 2000000.0, "ok": true, "pruefung": "funktioniert, darf schreiben", "hinweis": ""}}"#)
+                            .expect("Stand");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            werk.post.datei("srv/auftrag/tresor.json", r#"{"beispiel:github-token": {"zeit": 1.0, "ok": false, "pruefung": "alt", "hinweis": ""}}"#);
+            let (status, text) = werk.post.senden("/api/projekt/pruefen", r#"{"art": "github-token", "projekt": "beispiel"}"#).await;
+            helfer.join().expect("Helfer");
+            assert_eq!((status, text.as_str()), (StatusCode::OK, r#"{"ok": true, "text": "gespeicherter Schlüssel: funktioniert, darf schreiben"}"#));
+            assert_eq!(werk.post.briefe("srv/auftrag/schluessel"), vec![r#"{"projekt": "beispiel", "art": "github-token", "nachpruefen": true}"#]);
+            assert!(werk.netz.gesuche().is_empty(), "das Nachprüfen macht der Tresor, nicht die Seite");
+        }
+
+        #[tokio::test]
+        async fn nachpruefen_gibt_nach_der_frist_auf_und_lehnt_falsche_plaetze_ab() {
+            let werk = kurz("nachpruefen-frist", &[]);
+            let (status, text) = werk.post.senden("/api/projekt/pruefen", r#"{"art": "github-token", "projekt": "beispiel", "wert": "  "}"#).await;
+            assert_eq!((status, text.as_str()), (StatusCode::OK, r#"{"ok": false, "text": "Der Tresor hat nicht rechtzeitig geantwortet. Bitte gleich noch einmal testen."}"#));
+            assert_eq!(werk.post.briefe("srv/auftrag/schluessel").len(), 1, "der Brief liegt trotzdem im Kasten");
+            werk.post.datei("srv/auftrag/tresor.json", r#"{"beispiel:github-token": {"zeit": 1.0, "ok": null, "pruefung": "alt"}}"#);
+            assert_eq!(werk.post.senden("/api/projekt/pruefen", r#"{"art": "github-token", "projekt": "beispiel"}"#).await.0, StatusCode::OK);
+            let platz = (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Diesen Platz gibt es nicht."));
+            for inhalt in [r#"{"art": "github-token", "projekt": "fremd"}"#, r#"{"art": "admin-key", "projekt": "beispiel"}"#] {
+                assert_eq!(werk.post.senden("/api/projekt/pruefen", inhalt).await, platz, "{inhalt}");
+            }
+            assert_eq!(werk.post.briefe("srv/auftrag/schluessel").len(), 2, "abgelehnte Plätze werfen keinen Brief");
+            let allgemein = werk.post.senden("/api/projekt/pruefen", r#"{"art": "admin-key"}"#).await;
+            assert_eq!(allgemein.0, StatusCode::OK);
+            assert_eq!(werk.post.briefe("srv/auftrag/schluessel").len(), 3);
+        }
+
+        #[test]
+        fn kein_schluessel_steht_im_protokoll_mit_gegenprobe() {
+            let geheim = "Geheim-Protokoll-0123456789-abcdefghij";
+            let wurzel = crate::tests::ordner("protokoll-schluessel");
+            for ordner in ["srv/auftrag/wunsch", "srv/auftrag/schluessel", "srv/seite", "srv/pruef/strecke"] {
+                fs::create_dir_all(wurzel.join(ordner)).expect("Ordner");
+            }
+            fs::write(wurzel.join("srv/seite/projekte.json"), PROJEKTE).expect("Projekte");
+            let buch = wurzel.join("srv/seite/tagebuch.jsonl");
+            let (ki, netz) = (Arc::new(Kiattrappe::mit(&[])), Arc::new(Netzattrappe::mit(vec![gesuch_netz(200, r#"{"login": "meister"}"#), gesuch_netz(200, "{}"), gesuch_netz(404, "{}")])));
+            let annahme =
+                Annahme::mit(wurzel.clone(), Tagebuch { ziel: Some(buch.clone()), quellen: vec![buch] }, || 1_000_000.0).mit_diensten(dienste_fuer(&wurzel, &ki, &netz, Duration::from_millis(200)));
+            let (_, davor) = mitschreiben(|| Annahme::log("probe", &[("ergebnis", geheim)]));
+            assert!(davor.contains(geheim), "Gegenprobe: was nie verborgen wurde, steht im Protokoll");
+            let wert = |art: &str| {
+                JsonLeser::lesen(
+                    format!(r#"{{"projekt": "beispiel", "art": "{art}", "wert": "{geheim}", "github": "meister/neu", "titel": "Neu", "budget": 5, "schluessel": {{"github-token": "{geheim}"}}}}"#)
+                        .as_bytes(),
+                )
+                .expect("JSON")
+            };
+            let (ergebnisse, protokoll) = mitschreiben(|| {
+                ["tresor.hineinlegen", "projekt.pruefen", "projekt.anlegen", "projekt.aendern"]
+                    .iter()
+                    .map(|befehl| annahme.ausfuehren(befehl, &wert("github-token")).map(|(status, _, _, _)| status))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(ergebnisse.iter().map(|ergebnis| ergebnis.as_ref().map_err(String::as_str)).collect::<Vec<_>>().len(), 4);
+            assert!(protokoll.contains("Gesuch anfrage") && protokoll.contains("Annahme pakete"), "es wurde wirklich mitgeschrieben: {protokoll}");
+            assert!(!protokoll.contains(geheim), "kein Schlüssel im Protokoll: {protokoll}");
+            assert!(!protokoll.contains(&crate::Secret::base64(format!("x-access-token:{geheim}").as_bytes())), "auch nicht in der Anmeldung für Git");
+            let (_, danach) = mitschreiben(|| Annahme::log("probe", &[("ergebnis", geheim)]));
+            assert!(!danach.contains(geheim), "die Routen haben den Schlüssel zum Verbergen vorgemerkt");
+            fs::remove_dir_all(&wurzel).expect("aufräumen");
+        }
+
         #[tokio::test]
         async fn fehlender_briefkasten_gibt_500_im_fehlerformat_ohne_tagebuchzeile() {
             let post = annahme("briefkasten-fehlt");
@@ -22406,13 +23646,9 @@ mod tests {
                 assert!(tafel.contains(&format!("\"{pfad}\": (\"{befehl}\", ")), "{pfad} {befehl} weicht von strecke.py ab");
                 assert!(Command::named(befehl), "{befehl}");
             }
-            for pfad in Annahme::NOCH_NICHT {
-                assert!(tafel.contains(&format!("\"{pfad}\": (\"")), "{pfad} fehlt in strecke.py");
-            }
-            assert_eq!(tafel.matches("\"/api/").count(), Annahme::BEFEHLE.len() + Annahme::NOCH_NICHT.len());
+            assert_eq!(tafel.matches("\"/api/").count(), Annahme::BEFEHLE.len(), "jede Route der Python-Seite ist ein Befehl");
             for (stelle, (pfad, befehl)) in Annahme::BEFEHLE.iter().enumerate() {
                 assert!(Annahme::BEFEHLE.iter().skip(stelle + 1).all(|(anderer, name)| anderer != pfad && name != befehl), "{pfad} doppelt");
-                assert!(!Annahme::NOCH_NICHT.contains(pfad));
             }
         }
 
