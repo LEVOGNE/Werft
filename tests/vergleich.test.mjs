@@ -364,8 +364,54 @@ class Vergleich {
       ['Anweisung löschen, unbekannte Kennung', '/api/anweisung/loeschen', good, '{"id": "gibtsnicht"}'],
       ['Entscheidung, unbekannte Art', '/api/entscheidung', good, '{}'],
       ['Entscheidung, veralteter Vorschlag', '/api/entscheidung', good, '{"art": "freigeben", "projekt": "beispiel", "sha": "nicht-der-stand"}'],
-      ['Entscheidung, unbekanntes Projekt', '/api/entscheidung', good, '{"art": "freigeben", "projekt": "fremd", "sha": "x"}']
+      ['Entscheidung, unbekanntes Projekt', '/api/entscheidung', good, '{"art": "freigeben", "projekt": "fremd", "sha": "x"}'],
+      ['Neues Gespräch, fremde Origin', '/api/chat/neu', { origin: 'https://fremd.example', ...json }, '{}'],
+      ['Regeln verwerfen, unbekanntes Projekt', '/api/regeln/verwerfen', good, '{"projekt": "fremd", "art": "regeln-verwerfen"}'],
+      ['Chat, ohne Frage', '/api/chat', good, '{}'],
+      ['Chat, Frage nur Leerzeichen', '/api/chat', good, '{"text": "   "}'],
+      ['Chat, Frage zu lang', '/api/chat', good, JSON.stringify({ text: 'f'.repeat(2001) })],
+      ['Regelhilfe, unbekanntes Projekt', '/api/regeln/helfer', good, '{"projekt": "fremd", "text": "Hallo"}'],
+      ['Regelhilfe, ohne Projekt', '/api/regeln/helfer', good, '{"text": "Hallo"}'],
+      ['Regelhilfe, ohne Nachricht', '/api/regeln/helfer', good, '{"projekt": "beispiel"}'],
+      ['Regelhilfe, Nachricht zu lang', '/api/regeln/helfer', good, JSON.stringify({ projekt: 'beispiel', text: 'x'.repeat(1001) })],
+      ['Tresor, unbekannte Art', '/api/tresor', good, JSON.stringify({ projekt: 'beispiel', art: 'gibts-nicht', wert: 'w'.repeat(20) })],
+      ['Tresor, unbekannter Platz', '/api/tresor', good, JSON.stringify({ projekt: 'fremd', art: 'github-token', wert: 'w'.repeat(20) })],
+      ['Tresor, Admin-Schlüssel an einem Projekt', '/api/tresor', good, JSON.stringify({ projekt: 'beispiel', art: 'admin-key', wert: 'w'.repeat(20) })],
+      ['Tresor, Wert zu kurz', '/api/tresor', good, '{"projekt": "beispiel", "art": "github-token", "wert": "kurz"}'],
+      ['Tresor, Wert mit Leerzeichen', '/api/tresor', good, JSON.stringify({ projekt: 'beispiel', art: 'github-token', wert: `${'a'.repeat(15)} ${'b'.repeat(15)}` })],
+      ['Projekt anlegen, Name zu kurz', '/api/projekt', good, '{"titel": "x", "github": "a/neu", "budget": 10}'],
+      ['Projekt anlegen, Repo falsch', '/api/projekt', good, '{"titel": "Neu", "github": "ohne-schraegstrich", "budget": 10}'],
+      ['Projekt anlegen, Budget falsch', '/api/projekt', good, '{"titel": "Neu", "github": "a/neu", "budget": 0}'],
+      ['Projekt anlegen, Budget fehlt', '/api/projekt', good, '{"titel": "Neu", "github": "a/neu"}'],
+      ['Projekt anlegen, Token falsch', '/api/projekt', good, '{"titel": "Neu", "github": "a/neu", "budget": 10, "schluessel": {"github-token": "kurz"}}'],
+      ['Projekt entfernen, unbekanntes Projekt', '/api/projekt/entfernen', good, '{"projekt": "fremd", "bestaetigung": "Beispiel"}'],
+      ['Projekt entfernen, Name falsch', '/api/projekt/entfernen', good, '{"projekt": "beispiel", "bestaetigung": "falsch"}'],
+      ['Projekt prüfen, unbekannte Art', '/api/projekt/pruefen', good, '{"art": "gibts-nicht", "wert": "x"}'],
+      ['Projekt prüfen, Wert zu kurz', '/api/projekt/pruefen', good, '{"art": "github-token", "wert": "kurz"}'],
+      ['Projekt prüfen, crates-Token ohne cio', '/api/projekt/pruefen', good, JSON.stringify({ art: 'crates-token', wert: 'x'.repeat(30) })],
+      ['Projekt prüfen, crates-Token mit cio', '/api/projekt/pruefen', good, JSON.stringify({ art: 'crates-token', wert: `cio${'x'.repeat(30)}` })],
+      ['Projekt prüfen, Repo falsch', '/api/projekt/pruefen', good, JSON.stringify({ art: 'github-token', wert: 'g'.repeat(30), github: 'kein-repo' })],
+      ['Projekt prüfen, Nachprüfen an falschem Platz', '/api/projekt/pruefen', good, '{"art": "admin-key", "projekt": "beispiel"}'],
+      ['Projekt ändern, unbekanntes Projekt', '/api/projekt/aendern', good, '{"projekt": "fremd", "titel": "Ab", "budget": 5}'],
+      ['Projekt ändern, Name zu kurz', '/api/projekt/aendern', good, '{"projekt": "beispiel", "titel": "a", "budget": 5}'],
+      ['Projekt ändern, Budget falsch', '/api/projekt/aendern', good, '{"projekt": "beispiel", "titel": "Ab", "budget": "abc"}'],
+      ['Projekt ändern, Token falsch', '/api/projekt/aendern', good, '{"projekt": "beispiel", "titel": "Ab", "budget": 5, "schluessel": {"crates-token": "kurz"}}'],
+      ['Budget, unbekanntes Konto', '/api/budget', good, '{"konto": "fremd", "budget": 5}'],
+      ['Budget, Betrag falsch', '/api/budget', good, '{"konto": "beispiel", "budget": 0}'],
+      ['Budget, Teilung falsch', '/api/budget', good, '{"konto": "beispiel", "budget": 5, "teilung": "jahr"}'],
+      ['Budget, Chat ohne Betrag', '/api/budget', good, '{"konto": "chat"}'],
+      ['Gesamtbudget, keine Zahl', '/api/budget', good, '{"konto": "gesamt", "budget": "abc"}'],
+      ['Gesamtbudget, zu klein', '/api/budget', good, '{"konto": "gesamt", "budget": 0}'],
+      ['Gesamtbudget, zu groß', '/api/budget', good, '{"konto": "gesamt", "budget": 10000.01}'],
+      ['Gesamtbudget, Reset-Tag falsch', '/api/budget', good, '{"konto": "gesamt", "budget": 100, "tag": 29, "uhrzeit": "08:30"}'],
+      ['Gesamtbudget, Reset-Uhrzeit falsch', '/api/budget', good, '{"konto": "gesamt", "budget": 100, "tag": 5, "uhrzeit": "24:00"}'],
+      ['Gesamtbudget, Reset-Tag keine Ganzzahl', '/api/budget', good, '{"konto": "gesamt", "budget": 100, "tag": 5.0, "uhrzeit": "08:30"}']
     ];
+    const python = readFileSync(join(Vergleich.root, 'strecke', 'strecke.py'), 'utf8');
+    const table = python.slice(python.indexOf('self.routen = {'));
+    const routes = [...table.slice(0, table.indexOf('        }\n')).matchAll(/"(\/api\/[^"]+)": \("/g)].map((match) => match[1]);
+    const covered = new Set(cases.map(([, path]) => path));
+    this.check('Jede Route der Python-Seite hat mindestens einen Vergleich', routes.length >= 26 && routes.every((route) => covered.has(route)), `nicht abgedeckt: ${routes.filter((route) => !covered.has(route))}`);
     let spoof = true;
     for (const [label, path, headers, body, from] of cases) {
       const address = from ?? '127.0.0.2';

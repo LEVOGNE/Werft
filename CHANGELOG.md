@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.34 (2026-12-18)
+
+- Neu: Gespräch, Regelhilfe und Tresor sind als Befehle nutzbar, etwa zum Fragen stellen, Regeln nachschlagen und Dinge im Tresor ablegen.
+- Neu: Projekte lassen sich anlegen, entfernen, prüfen und ändern.
+- Neu: Die Kasse hat eine Budgetfunktion.
+- Geändert: Die Rust-Serverversion bietet jetzt alle Routen der Python-Version.
+
 ## 0.1.33 (2026-12-17)
 
 - Schreibende Anfragen werden jetzt auf Herkunft, Inhaltstyp, Größe und Lesbarkeit geprüft. Ungültige Anfragen werden mit einer klaren Fehlermeldung abgelehnt.
