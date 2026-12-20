@@ -266,6 +266,24 @@ class Befehl(Foundation):
             raise RuntimeError(f"{' '.join(befehl[:3])} scheiterte: {(fertig.stderr or fertig.stdout).strip()[-1500:]}")
         return fertig.stdout.strip()
 
+    def begrenzt(self, befehl, ordner, zeit):
+        beginn = time.monotonic()
+        prozess = subprocess.Popen(befehl, cwd=ordner, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                   errors="replace", stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            ausgabe, _ = prozess.communicate(timeout=zeit)
+            code = prozess.returncode
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(prozess.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            ausgabe, _ = prozess.communicate()
+            code = -1
+        Part.log(self, f"{' '.join(befehl[:3])} in {ordner}: Code {code}, {time.monotonic() - beginn:.1f} s"
+                       + (f", Zeitlimit {zeit} s überschritten, Prozessgruppe beendet" if code == -1 else ""))
+        return code, (ausgabe or "").strip()
+
 
 class Modelltafel(Foundation):
     name = "modelltafel"
@@ -1822,7 +1840,7 @@ class KiHilfe(Domain):
     LIMIT = re.compile(r"usage limit|spend(ing)? limit|credit balance|regain access|insufficient.{0,20}credit",
                        re.I)
     NEUER_TAG = 24 * 3600
-    WERKZEUGE = "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*)"
+    WERKZEUGE = "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*),Bash(node:*),Bash(pnpm:*)"
     SICHTEN = (
         "Du sortierst einen roten Bericht einer automatischen Prüfung. Benutze keine Werkzeuge. Antworte nur mit "
         "einer Zeile JSON: {{\"art\": \"code\" oder \"umgebung\", \"schwer\": true oder false, \"grund\": \"ein kurzer "
@@ -2256,13 +2274,12 @@ class KiHilfe(Domain):
         except (OSError, ValueError):
             pass
         try:
-            fertig = subprocess.run(projekt.befehl, cwd=kopie, capture_output=True, text=True, errors="replace",
-                                    timeout=self.PRUEFZEIT)
-        except subprocess.TimeoutExpired:
-            return -1, f"Zeitlimit der Nachprüfung von {self.PRUEFZEIT // 60} Minuten überschritten."
+            code, text = Befehl().begrenzt(projekt.befehl, kopie, self.PRUEFZEIT)
         except OSError as fehler:
             return -2, f"Teststeuerung ließ sich nicht starten: {fehler}"
-        return fertig.returncode, (fertig.stdout + fertig.stderr).strip()[-4000:]
+        if code == -1:
+            text = f"Zeitlimit der Nachprüfung von {self.PRUEFZEIT // 60} Minuten überschritten.\n{text[-3000:]}"
+        return code, text[-4000:]
 
     def kopieren(self, projekt, stempel, zweig=None):
         kopie = Ort.KI / f"{projekt.kennung}-{stempel}"
@@ -3762,13 +3779,12 @@ class Lauf(Domain):
         beginn = time.time()
         try:
             projekt.holen()
-            fertig = subprocess.run(projekt.befehl, cwd=projekt.ordner, capture_output=True,
-                                    text=True, errors="replace", timeout=self.ZEIT)
-            code, text = fertig.returncode, (fertig.stdout + fertig.stderr).strip()
+            code, text = Befehl().begrenzt(projekt.befehl, projekt.ordner, self.ZEIT)
+            if code == -1:
+                text = (f"Zeitlimit von {self.ZEIT // 3600} Stunden überschritten, die Prüfung hing und wurde samt "
+                        f"Unterprozessen beendet. Letzte Ausgabe:\n{text[-3000:]}")
         except RuntimeError as fehler:
             code, text = -3, f"Neuer Stand von GitHub ließ sich nicht holen: {fehler}"
-        except subprocess.TimeoutExpired:
-            code, text = -1, "Zeitlimit von 6 Stunden überschritten."
         except OSError as fehler:
             code, text = -2, f"Teststeuerung ließ sich nicht starten: {fehler}"
         text = text[-6000:]
@@ -3788,6 +3804,12 @@ class Lauf(Domain):
                 eintrag["rot_spur"] = spur
                 eintrag.pop("ki_offen", None)
                 self.melder.senden(f"Tower: {projekt.titel} rot", text, "default", "rotating_light")
+            if code == -1:
+                eintrag["beginn"] = time.time()
+                if neu:
+                    self.melder.senden(f"Werft steht: {projekt.titel}", f"Die Prüfung hing {self.ZEIT // 3600} "
+                                       f"Stunden und wurde abgebrochen. Die nächste Prüfung beginnt frühestens in "
+                                       f"{self.TAKT // 60} Minuten. {text[-600:]}", "high", "rotating_light")
             if code == 1 and (neu or eintrag.get("ki_offen")):
                 if Stand().offen(projekt.kennung):
                     eintrag["ki_offen"] = True

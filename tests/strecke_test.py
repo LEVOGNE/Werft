@@ -187,7 +187,36 @@ class Pruefung:
         laengste = max(lesen(a["ending_at"]) - lesen(a["starting_at"]) for a in aufrufe)
         return laengste <= self.m.timedelta(days=31) and summen["gesamt"]["anfragen"] == len(aufrufe)
 
+    def haengende_pruefung(self):
+        marke = self.wurzel / "kind.pid"
+        skript = (f"import subprocess,sys,time;k=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+                  f"open({str(marke)!r},'w').write(str(k.pid));print('test a::b ... ',end='',flush=True);time.sleep(60)")
+        beginn = time.monotonic()
+        code, text = self.m.Befehl().begrenzt([sys.executable, "-c", skript], self.wurzel, 2)
+        if code != -1 or "test a::b" not in text or time.monotonic() - beginn > 20:
+            return False
+        kind = int(marke.read_text())
+        for _ in range(50):
+            try:
+                os.kill(kind, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.1)
+        return False
+
+    def kurze_pruefung(self):
+        return self.m.Befehl().begrenzt([sys.executable, "-c", "print('fertig')"], self.wurzel, 30) == (0, "fertig")
+
+    def werkzeuge_passen(self):
+        werkzeuge = self.m.KiHilfe.WERKZEUGE
+        tafel = str(self.m.Sprache.__dict__)
+        return all(f"Bash({programm}:*)" in werkzeuge for programm in ("cargo", "uv", "node", "pnpm")
+                   if programm in tafel)
+
     def lauf(self):
+        self.fall("Hängende Prüfung wird samt Kindprozess beendet und behält ihre Ausgabe", self.haengende_pruefung)
+        self.fall("Prüfung im Zeitlimit liefert Code und Ausgabe", self.kurze_pruefung)
+        self.fall("Bau-KI darf jedes Programm, das ihr die Sprachtafel zum Prüfen vorgibt", self.werkzeuge_passen)
         self.fall("Console fragt nie mehr als 31 Tage auf einmal ab", self.konsole_spanne)
         self.fall("Hängendes Veröffentlichen nach Merge wird nur nachgeholt", self.haengendes_veroeffentlichen)
         self.fall("Halbe Brief-Zwischendatei wird nicht gelesen", self.briefkasten_punktdatei)

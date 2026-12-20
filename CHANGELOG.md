@@ -1,5 +1,11 @@
 # Changelog
 
+## Korrektur ohne neue Fassung (2026-12-20)
+
+- Behoben: Eine hängende Projektprüfung blockierte die Werft seit dem 18.12. in jedem Lauf 6 Stunden lang (RuAnim, Miri). Danach begann sofort der nächste Lauf, und es kam keine Meldung. Jetzt wird eine Prüfung nach Ablauf der Zeit samt allen Unterprozessen beendet (`Befehl.begrenzt`, auch für die Nachprüfung der KI). Die letzte Ausgabe bleibt erhalten, eine Eilmeldung „Werft steht“ geht raus, und die nächste Prüfung beginnt frühestens nach dem Takt.
+- Behoben: Die Bau-KI durfte `node` und `pnpm` nicht ausführen, obwohl die Sprachtafel den Wächter `node tests/ordnung.test.mjs` vorschreibt. Der Auftrag „Fundament aus main.rs herauslösen“ stand deshalb seit dem 18.12. bei Versuch 3.
+- Regressionstests mit Gegenprobe in `tests/strecke_test.py`.
+
 ## 0.1.34 (2026-12-18)
 
 - Neu: Gespräch, Regelhilfe und Tresor sind als Befehle nutzbar, etwa zum Fragen stellen, Regeln nachschlagen und Dinge im Tresor ablegen.
