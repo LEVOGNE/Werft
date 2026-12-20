@@ -7380,7 +7380,7 @@ impl<K: Ki> KiHilfe<K> {
 
 impl<K: Ki, P: Prozess> KiHilfe<K, P> {
     const NEUER_TAG: f64 = 86_400.0;
-    const WERKZEUGE: &'static str = "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*)";
+    const WERKZEUGE: &'static str = "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*),Bash(node:*),Bash(pnpm:*)";
     const SCHLUESSELDATEI: &'static str = "anthropic-key";
     const PROJEKTE: &'static str = "projekte";
     const MELDUNG: usize = 500;
@@ -25922,12 +25922,12 @@ mod tests {
                     "stream-json",
                     "--verbose",
                     "--allowedTools",
-                    "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*)",
+                    "Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*),Bash(node:*),Bash(pnpm:*)",
                     "--disallowedTools",
                     "Bash(git push:*)",
                 ];
                 assert_eq!(argumente, &erwartet);
-                assert!(python.contains("WERKZEUGE = \"Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*)\""));
+                assert!(python.contains("WERKZEUGE = \"Read,Edit,Write,Glob,Grep,Bash(cargo:*),Bash(uv:*),Bash(python3:*),Bash(node:*),Bash(pnpm:*)\""));
                 assert_eq!((wo.as_deref(), *zeit), (Some(wurzel.as_path()), Duration::from_secs(45 * 60)));
                 let wert = |name: &str| umgebung.iter().filter(|(eigen, _)| eigen == name).map(|(_, wert)| wert.as_str()).collect::<Vec<_>>();
                 assert_eq!((wert("ANTHROPIC_API_KEY"), wert("DISABLE_AUTOUPDATER"), wert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")), (vec![SCHLUESSEL], vec!["1"], vec!["1"]));

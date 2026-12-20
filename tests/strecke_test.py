@@ -189,7 +189,8 @@ class Pruefung:
 
     def haengende_pruefung(self):
         marke = self.wurzel / "kind.pid"
-        skript = (f"import subprocess,sys,time;k=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+        skript = (f"import subprocess,sys,time;k=subprocess.Popen([sys.executable,'-c','import os,time;os.setsid();"
+                  f"time.sleep(60)']);"
                   f"open({str(marke)!r},'w').write(str(k.pid));print('test a::b ... ',end='',flush=True);time.sleep(60)")
         beginn = time.monotonic()
         code, text = self.m.Befehl().begrenzt([sys.executable, "-c", skript], self.wurzel, 2)
@@ -214,7 +215,8 @@ class Pruefung:
                    if programm in tafel)
 
     def lauf(self):
-        self.fall("Hängende Prüfung wird samt Kindprozess beendet und behält ihre Ausgabe", self.haengende_pruefung)
+        self.fall("Hängende Prüfung wird samt Kindprozess mit eigener Sitzung beendet und behält ihre Ausgabe",
+                  self.haengende_pruefung)
         self.fall("Prüfung im Zeitlimit liefert Code und Ausgabe", self.kurze_pruefung)
         self.fall("Bau-KI darf jedes Programm, das ihr die Sprachtafel zum Prüfen vorgibt", self.werkzeuge_passen)
         self.fall("Console fragt nie mehr als 31 Tage auf einmal ab", self.konsole_spanne)

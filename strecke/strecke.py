@@ -274,15 +274,48 @@ class Befehl(Foundation):
             ausgabe, _ = prozess.communicate(timeout=zeit)
             code = prozess.returncode
         except subprocess.TimeoutExpired:
+            self.faellen(prozess.pid)
             try:
-                os.killpg(prozess.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            ausgabe, _ = prozess.communicate()
+                ausgabe, _ = prozess.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                prozess.kill()
+                ausgabe = ""
             code = -1
         Part.log(self, f"{' '.join(befehl[:3])} in {ordner}: Code {code}, {time.monotonic() - beginn:.1f} s"
                        + (f", Zeitlimit {zeit} s überschritten, Prozessgruppe beendet" if code == -1 else ""))
         return code, (ausgabe or "").strip()
+
+    @staticmethod
+    def nachkommen(wurzel):
+        gefunden, offen = [], [wurzel]
+        while offen:
+            try:
+                kinder = subprocess.run(["pgrep", "-P", str(offen.pop())], capture_output=True, text=True,
+                                        timeout=10).stdout.split()
+            except (OSError, subprocess.TimeoutExpired):
+                kinder = []
+            neu = [int(kind) for kind in kinder if kind.isdigit() and int(kind) not in gefunden]
+            gefunden.extend(neu)
+            offen.extend(neu)
+        return gefunden
+
+    def faellen(self, wurzel):
+        baum = self.nachkommen(wurzel)
+        for ziel in [wurzel, *baum]:
+            try:
+                os.kill(ziel, signal.SIGSTOP)
+            except ProcessLookupError:
+                pass
+        baum = list(dict.fromkeys([*baum, *self.nachkommen(wurzel)]))
+        try:
+            os.killpg(wurzel, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        for ziel in baum:
+            try:
+                os.kill(ziel, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 class Modelltafel(Foundation):
