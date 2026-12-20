@@ -8,7 +8,8 @@ class Ordnung {
   static sources = [
     ['js', ['static/app.js', 'starter/app.js', 'strecke/seite/app.js']],
     ['py', ['main.py', 'server-python/main.py', 'strecke/strecke.py']],
-    ['rs', ['src/main.rs', 'server-rust/src/main.rs']],
+    ['rk', ['src/fundament.rs', 'src/leser.rs', 'src/speicher.rs', 'src/fach.rs', 'src/server.rs', 'src/main.rs']],
+    ['rs', ['server-rust/src/main.rs']],
     ['rs', ['wasm/src/lib.rs', 'wasm-rust/src/lib.rs']]
   ];
 
@@ -37,10 +38,9 @@ class Ordnung {
     return name.replace(/\{[^}]+\}/g, 'x');
   }
 
-  chain(path, entries) {
-    const levels = new Map();
-    const seen = new Set();
-    let previous = 0;
+  chain(path, entries, state = { levels: new Map(), seen: new Set(), previous: 0 }) {
+    const { levels, seen } = state;
+    let { previous } = state;
     for (const { name, parent, level } of entries) {
       this.check(`${path}: ${name} einmalig`, !seen.has(name));
       seen.add(name);
@@ -59,7 +59,23 @@ class Ordnung {
       this.check(`${path}: ${name} steht in der Kette von unten nach oben`, rank >= previous, `Schicht ${rank} nach Schicht ${previous}`);
       previous = Math.max(previous, rank);
     }
+    state.previous = previous;
     this.check(`${path}: Wurzel Part vorhanden`, levels.has('Part') || entries.length === 0);
+  }
+
+  static productive(text) {
+    const lines = text.split('\n');
+    const kept = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lines[i].trim() !== '#[cfg(test)]') {
+        kept.push(lines[i]);
+        continue;
+      }
+      i += 1;
+      if (/;\s*$/.test(lines[i])) continue;
+      while (i < lines.length && lines[i] !== '}') i += 1;
+    }
+    return kept.join('\n').replace(/"(?:[^"\\\n]|\\.)*"/g, '""');
   }
 
   js(path, text) {
@@ -87,7 +103,26 @@ class Ordnung {
     }
   }
 
-  rs(path, text) {
+  rsKette(files) {
+    const state = { levels: new Map(), seen: new Set(), previous: 0 };
+    const defined = new Map();
+    const code = new Map();
+    files.forEach(([, path, full], index) => {
+      const text = readFileSync(full, 'utf8');
+      this.rs(path, text, state);
+      code.set(path, Ordnung.productive(text));
+      defined.set(path, Ordnung.matches(code.get(path), /^(?:pub(?:\([^)]*\))? )?(?:struct|enum|trait) (\w+)/gm).map(([, name]) => name));
+    });
+    files.forEach(([, path], index) => {
+      for (const [, higher] of files.slice(index + 1)) {
+        for (const name of defined.get(higher)) {
+          this.check(`${path}: kein Verweis auf ${name} aus ${higher}`, !new RegExp(`\\b${name}\\b`).test(code.get(path)));
+        }
+      }
+    });
+  }
+
+  rs(path, text, state = { levels: new Map(), seen: new Set(), previous: 0 }) {
     const levels = new Map();
     for (const [, layer, rank, names] of Ordnung.matches(text, /^parts!\((\w+) = (\d): ([^)]*)\);/gm)) {
       this.check(`${path}: parts!(${layer}) mit Schicht ${Ordnung.layers[layer]}`, Ordnung.layers[layer] === Number(rank), rank);
@@ -96,7 +131,8 @@ class Ordnung {
     for (const [, name, rank] of Ordnung.matches(text, /^impl(?:<[^>]*>)? Part for (\w+)(?:<[^>]*>)? \{\n\s+type Level = Tier<(\d)>;/gm)) levels.set(name, Number(rank));
     const entries = Ordnung.matches(text, /^(?:pub(?:\([^)]*\))? )?(?:struct|enum) (\w+)/gm).map(([, name]) => name).filter((name) => name !== 'Tier');
     for (const name of entries) this.check(`${path}: ${name} gehört zu einer Schicht`, levels.has(name));
-    this.chain(path, [{ name: 'Part', parent: '' }, ...entries.map((name) => ({ name, parent: 'Schicht', level: levels.get(name) ?? -1 }))]);
+    const root = state.levels.size === 0 ? [{ name: 'Part', parent: '' }] : [];
+    this.chain(path, [...root, ...entries.map((name) => ({ name, parent: 'Schicht', level: levels.get(name) ?? -1 }))], state);
     for (const [, name] of Ordnung.matches(text, /Command::new\(\s*(?:format!\(\s*)?"([^"]+)"/g)) {
       this.check(`${path}: Befehl ${name} nach bereich.verb`, Ordnung.command.test(Ordnung.template(name)));
     }
@@ -105,7 +141,9 @@ class Ordnung {
   run() {
     const files = this.files();
     this.check('Quelldateien gefunden', files.length > 0, this.root);
-    for (const [kind, path, full] of files) this[kind](path, readFileSync(full, 'utf8'));
+    for (const [kind, path, full] of files.filter(([kind]) => kind !== 'rk')) this[kind](path, readFileSync(full, 'utf8'));
+    const chain = files.filter(([kind]) => kind === 'rk');
+    if (chain.length) this.rsKette(chain);
     if (this.fail.length) {
       console.log(`FEHLER ${this.fail.length}/${this.count}:\n- ${this.fail.join('\n- ')}`);
       return 1;

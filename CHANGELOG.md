@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.35 (2026-12-20)
+
+- Der Code ist neu geordnet: Die Grundlage (Grundtypen und Schichten) liegt jetzt in `src/fundament.rs` statt in `main.rs`.
+- Das Verhalten bleibt unverändert, es gibt keine neuen Funktionen und keine Änderungen an der Bedienung.
+- Die Zeilenaufteilung läuft jetzt über `Zeilenvergleich`, sodass die Abhängigkeiten nur noch von unten nach oben zeigen.
+
 ## Korrektur ohne neue Fassung (2026-12-20)
 
 - Behoben: Eine hängende Projektprüfung blockierte die Werft seit dem 18.12. in jedem Lauf 6 Stunden lang (RuAnim, Miri). Danach begann sofort der nächste Lauf, und es kam keine Meldung. Jetzt wird eine Prüfung nach Ablauf der Zeit mit dem ganzen Prozessbaum beendet, auch mit Unterprozessen in eigener Sitzung (`Befehl.begrenzt`, auch für die Nachprüfung der KI). Die letzte Ausgabe bleibt erhalten, eine Eilmeldung „Werft steht“ geht raus, und die nächste Prüfung beginnt frühestens nach dem Takt.
