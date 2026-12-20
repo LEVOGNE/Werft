@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.37 (2026-12-20)
+
+- Der Speicher-Bereich (Datenbank bis Kostenbuch) liegt jetzt in einer eigenen Datei `src/speicher.rs`.
+- Das Verhalten bleibt unverändert: Es wurde keine Logik geändert und nichts umbenannt.
+- Die öffentliche Schnittstelle ist gleich geblieben, daher sind keine Anpassungen für Nutzer nötig.
+
 ## 0.1.36 (2026-12-20)
 
 - Der Leser-Bereich (TOML-Leser, Benutzerdatenbank, Fassung, Änderung, Eintrag und Archiv) liegt jetzt in einer eigenen Datei `src/leser.rs`.
