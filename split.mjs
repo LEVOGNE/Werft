@@ -1,0 +1,51 @@
+import fs from "node:fs";
+const L = fs.readFileSync("src/main.rs", "utf8").split("\n");
+const r = (a, b) => L.slice(a - 1, b === undefined ? undefined : b);
+const fund = [
+  ...r(3, 46),
+  "",
+  ...r(48, 1783),
+  ...r(2247, 3083),
+  ...r(3123, 3134),
+  ...r(3366, 4179),
+  "parts!(Foundation = 1: Ausgabe, Fehlschlag, Prozesse, Sprache, Antwort, Netzfehler, Https, Chown, Lokal, KiAntwort, Vorlage, Zeilenvergleich, Kiorte, Neustart, Abschied);",
+  "",
+  ...r(4182, 4238),
+  "parts!(Foundation = 1: Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber, Netz);",
+  "",
+  "#[cfg(test)]",
+  "pub(crate) mod tests {",
+  "    pub(crate) mod fundament {",
+  ...r(17684, 19118),
+  "",
+  ...r(19130, 19135),
+  "",
+  ...r(19137, 19256),
+  "}",
+  "",
+];
+const main = [
+  ...r(1, 2),
+  "#[macro_use]",
+  "mod fundament;",
+  "",
+  ...r(3, 46),
+  "use fundament::*;",
+  "",
+  ...r(1784, 2246),
+  ...r(3084, 3122),
+  ...r(3135, 3365),
+  "parts!(Foundation = 1: TomlLeser, Benutzerdatenbank, Fassung, Aenderung, Eintrag, Archiv);",
+  "",
+  ...r(4241, 17680),
+  "#[cfg(test)]",
+  "mod tests {",
+  "    use crate::fundament::tests::fundament;",
+  "    use crate::fundament::tests::{Kiattrappe, Netzattrappe, Opensslattrappe, ordner};",
+  "",
+  ...r(19120, 19128),
+  "",
+  ...r(19258),
+];
+fs.writeFileSync("src/fundament.rs", fund.join("\n"));
+fs.writeFileSync("src/main.rs", main.join("\n"));

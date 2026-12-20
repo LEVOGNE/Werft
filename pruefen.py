@@ -72,7 +72,8 @@ class Pruefen:
             "hoechstalter": 7,
         },
         "ordnung": {
-            "eingaben": ("tests/ordnung.test.mjs", "tests/strecke_test.py", "src/main.rs", "strecke/strecke.py",
+            "eingaben": ("tests/ordnung.test.mjs", "tests/strecke_test.py", "src/fundament.rs", "src/leser.rs",
+                         "src/speicher.rs", "src/fach.rs", "src/server.rs", "src/main.rs", "strecke/strecke.py",
                          "strecke/seite/app.js"),
             "werkzeuge": ("node", "python3"),
             "befehle": (("node", "tests/ordnung.test.mjs"), ("python3", "-I", "-B", "tests/strecke_test.py")),
