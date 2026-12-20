@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.36 (2026-12-20)
+
+- Der Leser-Bereich (TOML-Leser, Benutzerdatenbank, Fassung, Änderung, Eintrag und Archiv) liegt jetzt in einer eigenen Datei `src/leser.rs`.
+- Das Verhalten und die öffentliche Schnittstelle bleiben unverändert; geändert hat sich nur der Aufbau des Quelltexts.
+
 ## 0.1.35 (2026-12-20)
 
 - Der Code ist neu geordnet: Die Grundlage (Grundtypen und Schichten) liegt jetzt in `src/fundament.rs` statt in `main.rs`.
