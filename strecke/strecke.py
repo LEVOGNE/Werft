@@ -4851,7 +4851,7 @@ class Einrichtung(Domain):
         heim.mkdir(mode=0o700)
         try:
             self.befehl(["sh", "-c", "curl -fsSL https://claude.ai/install.sh | bash"],
-                        umgebung={"HOME": str(heim)})
+                        umgebung={"HOME": str(heim), "CLAUDE_INSTALL_ALLOW_SUDO": "1"})
             programm = (heim / ".local" / "bin" / "claude").resolve(strict=True)
             shutil.copy(programm, neu)
             neu.chmod(0o755)
