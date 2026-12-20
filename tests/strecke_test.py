@@ -214,7 +214,19 @@ class Pruefung:
         return all(f"Bash({programm}:*)" in werkzeuge for programm in ("cargo", "uv", "node", "pnpm")
                    if programm in tafel)
 
+    def claude_frisch(self):
+        datei = self.wurzel / "claude"
+        if not self.m.Einrichtung.claude_alt(datei):
+            return False
+        datei.write_text("x")
+        if self.m.Einrichtung.claude_alt(datei):
+            return False
+        alt = time.time() - self.m.Einrichtung.KI_FRISCH - 60
+        os.utime(datei, (alt, alt))
+        return self.m.Einrichtung.claude_alt(datei)
+
     def lauf(self):
+        self.fall("Claude Code gilt als alt, wenn es fehlt oder älter als 7 Tage ist", self.claude_frisch)
         self.fall("Hängende Prüfung wird samt Kindprozess mit eigener Sitzung beendet und behält ihre Ausgabe",
                   self.haengende_pruefung)
         self.fall("Prüfung im Zeitlimit liefert Code und Ausgabe", self.kurze_pruefung)

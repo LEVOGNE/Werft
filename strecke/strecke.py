@@ -4683,7 +4683,7 @@ class Einrichtung(Domain):
             ("Rust für pruef, freigabe, vorschau", self.rust_fehlt, self.rust),
             ("uv für pruef und vorschau", self.uv_fehlt, self.uv),
             ("Node, pnpm, pyright und Playwright für pruef", self.node_fehlt, self.node),
-            ("Claude Code als KI-Werkzeug", lambda: not Ort.CLAUDE.is_file(), self.claude),
+            ("Claude Code als KI-Werkzeug", self.claude_alt, self.claude),
             ("Startpaket mit Gesetzen und Riegeln", lambda: not (Startpaket.ZIEL / "CLAUDE.md").is_file(),
              self.startpaket),
             ("Dienste der Werft", self.einheiten_anders, self.einheiten),
@@ -4834,18 +4834,41 @@ class Einrichtung(Domain):
         self.befehl([str(pnpm), "dlx", "playwright@1", "install-deps", "chromium"],
                     umgebung={"PATH": f"{self.knoten('/srv/pruef')}:/usr/bin:/bin", "HOME": "/root"}, pruefen=False)
 
+    KI_FRISCH = 7 * 86400
+
+    @classmethod
+    def claude_alt(cls, ziel=None):
+        ziel = ziel or Ort.CLAUDE
+        try:
+            return time.time() - ziel.stat().st_mtime > cls.KI_FRISCH
+        except OSError:
+            return True
+
     def claude(self):
         heim = Path("/root/werft-claude")
+        neu = Ort.CLAUDE.with_name("claude.neu")
         shutil.rmtree(heim, ignore_errors=True)
         heim.mkdir(mode=0o700)
         try:
             self.befehl(["sh", "-c", "curl -fsSL https://claude.ai/install.sh | bash"],
                         umgebung={"HOME": str(heim)})
             programm = (heim / ".local" / "bin" / "claude").resolve(strict=True)
-            shutil.copy2(programm, Ort.CLAUDE)
-            Ort.CLAUDE.chmod(0o755)
+            shutil.copy(programm, neu)
+            neu.chmod(0o755)
+            fassung = self.befehl([str(neu), "--version"], zeit=60, umgebung={"HOME": str(heim)}).stdout.strip()
+            os.replace(neu, Ort.CLAUDE)
+            self.log(f"Claude Code aufgefrischt: {fassung}")
         finally:
+            neu.unlink(missing_ok=True)
             shutil.rmtree(heim, ignore_errors=True)
+
+    def auffrischen(self):
+        if not self.claude_alt():
+            return
+        try:
+            self.claude()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
+            self.log(f"Claude Code nicht aufgefrischt, die alte Fassung bleibt: {fehler}")
 
     def startpaket(self):
         quelle = Path("/root/werft-startpaket")
@@ -4936,6 +4959,7 @@ class Aktualisierung(Domain):
                     self.einspielen(brief)
             finally:
                 self.wegraeumen(pfad, brief)
+        Einrichtung().auffrischen()
         return 0
 
     @staticmethod
