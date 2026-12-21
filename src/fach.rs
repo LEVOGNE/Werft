@@ -2045,7 +2045,7 @@ impl<K: Ki, P: Prozess + Clone> KiHilfe<K, P> {
             }
         }
         let git = self.git(&kopie);
-        let unterschied = match git.aufruf(&["add", "-A"], None).and_then(|_| git.aufruf(&["diff", "--cached", "--binary", "HEAD"], None)) {
+        let unterschied = match git.aufruf(&["add", "-A"], None).and_then(|_| git.flicken(&["diff", "--cached", "--binary", "HEAD"])) {
             Ok(unterschied) => unterschied,
             Err(fehler) => {
                 stufen.push(format!("### Änderung nicht lesbar\n\n{fehler}"));
@@ -2053,7 +2053,7 @@ impl<K: Ki, P: Prozess + Clone> KiHilfe<K, P> {
             }
         };
         if !unterschied.is_empty() {
-            fs::write(ziel.join("reparatur.patch"), format!("{unterschied}\n")).map_err(|grund| format!("reparatur.patch nicht geschrieben: {grund}"))?;
+            fs::write(ziel.join("reparatur.patch"), &unterschied).map_err(|grund| format!("reparatur.patch nicht geschrieben: {grund}"))?;
         }
         if !unterschied.is_empty() && gruen {
             let punkte = self.chronik(projekt, titel, &unterschied, antwort, lage);
@@ -3388,7 +3388,7 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
         let name = format!("{kennung}-{}-{art}", Uhr::stempel(self.zeit() as i64));
         let ordner = self.ki.orte.berichte.join(&name);
         fs::create_dir_all(&ordner)?;
-        for (datei, inhalt) in [("reparatur.patch", format!("{aenderung}\n")), ("bericht.md", text.to_owned())] {
+        for (datei, inhalt) in [("reparatur.patch", aenderung.to_owned()), ("bericht.md", text.to_owned())] {
             let ziel = ordner.join(datei);
             fs::write(&ziel, inhalt)?;
             fs::set_permissions(&ziel, fs::Permissions::from_mode(Self::RECHT))?;
@@ -3440,7 +3440,7 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
         let datei = projekt.ordner.join("CHANGELOG.md");
         fs::write(&datei, text).map_err(fehler)?;
         git.aufruf(&["add", "CHANGELOG.md"], None).map_err(git_fehler)?;
-        let aenderung = git.aufruf(&["diff", "--cached", "--binary"], None).map_err(git_fehler)?;
+        let aenderung = git.flicken(&["diff", "--cached", "--binary"]).map_err(git_fehler)?;
         git.aufruf(&["reset", "--quiet", "--hard", "HEAD"], None).map_err(git_fehler)?;
         match fs::remove_file(&datei) {
             Err(grund) if grund.kind() != io::ErrorKind::NotFound => return Err(grund.to_string()),
@@ -3500,7 +3500,7 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
             argumente.extend(dateien.iter().map(String::as_str));
             git.aufruf(&argumente, None).map_err(git_fehler)?;
         }
-        let aenderung = git.aufruf(&["diff", "--cached", "--binary"], None).map_err(git_fehler)?;
+        let aenderung = git.flicken(&["diff", "--cached", "--binary"]).map_err(git_fehler)?;
         git.aufruf(&["reset", "--quiet", "--hard", "HEAD"], None).map_err(git_fehler)?;
         projekt.regeln_einspielen().map_err(fehler)?;
         Ok(Some((aenderung, dateien)))
@@ -13977,7 +13977,7 @@ pub(crate) mod tests {
                 let projekt = a.wurzel.join("srv/pruef/projekte/rep");
                 fs::write(projekt.join(".gitignore"), "CHANGELOG.md\n*.log\n").expect("gitignore");
                 a.git.setzen(&["log", "-300", "--format=%cs %s"], "2026-12-01 Rep 0.1.0: Start");
-                a.git.setzen(&["diff", "--cached", "--binary"], "diff --git a/CHANGELOG.md b/CHANGELOG.md\n+# Changelog");
+                a.git.setzen(&["diff", "--cached", "--binary"], "diff --git a/CHANGELOG.md b/CHANGELOG.md\n+# Changelog\n");
                 einwerfen(&a, 1, "{\"art\": \"chronik\", \"projekt\": \"rep\"}");
                 a.lauf.wuensche(false);
                 assert_eq!(lesen(&a, "srv/pruef/projekte/rep/.gitignore"), "*.log\n");
