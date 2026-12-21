@@ -6,7 +6,7 @@ use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, IsTerminal},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -70,10 +70,69 @@ impl FromRequestParts<AppState> for Admin {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct Client {
+    proxy: Option<IpAddr>,
+}
+
+impl Part for Client {
+    type Level = Tier<5>;
+    const NAME: &'static str = "Client";
+    const RULES: &'static [Rule<Self>] =
+        &[Rule { text: "Der vertraute Proxy ist eine bestimmte Adresse", holds: |client| client.proxy.is_none_or(|proxy| !proxy.is_unspecified() && !proxy.is_multicast()) }];
+}
+
+impl Interface for Client {}
+
+impl Client {
+    const UNBEKANNT: &'static str = "unbekannt";
+
+    pub(crate) fn ohne() -> Self {
+        Self { proxy: None }
+    }
+
+    pub(crate) fn mit(proxy: Option<IpAddr>) -> Self {
+        Self { proxy: proxy.map(|proxy| proxy.to_canonical()) }
+    }
+
+    pub(crate) fn aus(einstellungen: &Einstellungen) -> Self {
+        Self::mit(einstellungen.proxy())
+    }
+
+    fn vertraut(&self, gegenstelle: IpAddr) -> bool {
+        self.proxy == Some(gegenstelle)
+    }
+
+    fn entscheiden(&self, kopf: &HeaderMap, gegenstelle: IpAddr) -> (&'static str, String) {
+        if !kopf.contains_key(Weiterleitung::KOPF) {
+            return ("Gegenstelle gilt, kein Weiterleitungskopf", gegenstelle.to_string());
+        }
+        if !self.vertraut(gegenstelle) {
+            return ("Weiterleitungskopf ignoriert, die Gegenstelle ist nicht der vertraute Proxy", gegenstelle.to_string());
+        }
+        match Weiterleitung::letzte(kopf) {
+            Some(adresse) => ("Weiterleitungskopf des vertrauten Proxys übernommen", adresse.to_canonical().to_string()),
+            None => ("Weiterleitungskopf des vertrauten Proxys unbrauchbar, Gegenstelle gilt", gegenstelle.to_string()),
+        }
+    }
+
+    pub(crate) fn ip(&self, kopf: &HeaderMap, adresse: Option<&ConnectInfo<SocketAddr>>) -> String {
+        let Some(ConnectInfo(gegenstelle)) = adresse else {
+            Self::log("adresse", &[("entscheidung", "keine Gegenstelle bekannt"), ("ergebnis", Self::UNBEKANNT)]);
+            return Self::UNBEKANNT.to_string();
+        };
+        let gegenstelle = gegenstelle.ip().to_canonical();
+        let (grund, ergebnis) = self.entscheiden(kopf, gegenstelle);
+        let weitergeleitet = kopf.get(Weiterleitung::KOPF).and_then(|wert| wert.to_str().ok()).unwrap_or(Log::LEER);
+        Self::log("adresse", &[("entscheidung", grund), ("gegenstelle", &gegenstelle.to_string()), ("weitergeleitet", weitergeleitet), ("ergebnis", &ergebnis)]);
+        ergebnis
+    }
+}
+
 pub(crate) struct Auth {
     cookie: &'static str,
     attributes: &'static str,
-    proxy: bool,
+    client: Client,
     pair: Throttle,
     target: Throttle,
     source: Throttle,
@@ -87,7 +146,7 @@ impl Auth {
         Ok(Self {
             cookie: settings.session_cookie(),
             attributes,
-            proxy: settings.proxy,
+            client: Client::mit(settings.proxy),
             pair: Throttle::new(5, 900),
             target: Throttle::new(20, 900),
             source: Throttle::new(100, 900),
@@ -172,7 +231,7 @@ impl SecurityHeaders {
 
 pub(crate) struct RateLimit {
     pub(crate) throttle: Throttle,
-    pub(crate) proxy: bool,
+    pub(crate) client: Client,
 }
 
 impl RateLimit {
@@ -180,7 +239,7 @@ impl RateLimit {
         if !request.uri().path().starts_with("/api/") {
             return next.run(request).await;
         }
-        let ip = Client::ip(request.headers(), request.extensions().get::<ConnectInfo<SocketAddr>>(), limit.proxy);
+        let ip = limit.client.ip(request.headers(), request.extensions().get::<ConnectInfo<SocketAddr>>());
         let (wait, first) = limit.throttle.hit(&ip);
         if wait == 0 {
             return next.run(request).await;
@@ -215,13 +274,13 @@ impl BodyLimit {
 pub(crate) struct CsrfGuard {
     name: &'static str,
     attributes: &'static str,
-    proxy: bool,
+    client: Client,
 }
 
 impl CsrfGuard {
     pub(crate) fn new(settings: &Settings) -> Self {
         let attributes = if settings.production { "; Path=/; SameSite=Strict; Secure" } else { "; Path=/; SameSite=Strict" };
-        Self { name: settings.csrf_cookie(), attributes, proxy: settings.proxy }
+        Self { name: settings.csrf_cookie(), attributes, client: Client::mit(settings.proxy) }
     }
 
     fn trusted(headers: &HeaderMap, token: Option<&str>) -> bool {
@@ -244,7 +303,7 @@ impl CsrfGuard {
         let token = Cookies::get(request.headers(), guard.name);
         let unsafe_method = matches!(*request.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
         if unsafe_method && !Self::trusted(request.headers(), token.as_deref()) {
-            let ip = Client::ip(request.headers(), request.extensions().get::<ConnectInfo<SocketAddr>>(), guard.proxy);
+            let ip = guard.client.ip(request.headers(), request.extensions().get::<ConnectInfo<SocketAddr>>());
             SecurityLog::event("csrf", &[("ip", &ip), ("path", request.uri().path())]);
             return Problem::new(StatusCode::FORBIDDEN, "csrf", "Sitzung abgelaufen. Bitte Seite neu laden.").into_response();
         }
@@ -360,7 +419,7 @@ impl AuthRoutes {
         let email = input.text("email", 254).to_lowercase();
         let password = input.secret("password", 200);
         input.done()?;
-        let ip = Client::ip(&headers, Some(&address), state.auth.proxy);
+        let ip = state.auth.client.ip(&headers, Some(&address));
         let pair = format!("{ip}|{email}");
         Auth::brake(&[(&state.auth.pair, &pair), (&state.auth.target, &email), (&state.auth.source, &ip)])?;
         let sql = format!("SELECT {}, a.password FROM account a JOIN tenant t ON t.id = a.tenant_id WHERE a.email = ?1 AND a.active = 1", Account::COLUMNS);
@@ -2211,6 +2270,7 @@ impl Puls {
 pub(crate) struct Herkunft {
     tower: Vec<String>,
     herkunft: String,
+    oeffentlich: Option<String>,
     einstellungen: Einstellungen,
 }
 
@@ -2220,6 +2280,10 @@ impl Part for Herkunft {
     const RULES: &'static [Rule<Self>] = &[
         Rule { text: "Die Herkunft ist eine https-Adresse", holds: |herkunft| herkunft.herkunft.starts_with("https://") && herkunft.herkunft.len() > "https://".len() },
         Rule { text: "Die Tower-Adressen enthalten die eigene Adresse", holds: |herkunft| herkunft.tower.len() == Herkunft::TOWER.len() + 1 },
+        Rule {
+            text: "Die öffentliche Herkunft ist eine https-Adresse ohne Pfad",
+            holds: |herkunft| herkunft.oeffentlich.as_deref().is_none_or(|text| Einstellungen::herkunft(text).as_deref() == Some(text)),
+        },
     ];
 }
 
@@ -2240,7 +2304,12 @@ impl Herkunft {
     fn aus(einstellungen: Einstellungen) -> Self {
         let adresse = Projektliste::wort(einstellungen.wert("adresse"));
         let tower = Self::TOWER.iter().map(|eigene| (*eigene).to_owned()).chain([adresse.clone()]).collect();
-        Self { tower, herkunft: format!("https://{adresse}"), einstellungen }
+        Self { tower, herkunft: format!("https://{adresse}"), oeffentlich: einstellungen.oeffentlich(), einstellungen }
+    }
+
+    fn erlaubt(&self, kopf: &HeaderMap) -> Option<&str> {
+        let herkunft = Self::kopf(kopf, header::ORIGIN)?;
+        [Some(self.herkunft.as_str()), self.oeffentlich.as_deref()].into_iter().flatten().find(|erlaubt| *erlaubt == herkunft)
     }
 
     fn kopf(kopf: &HeaderMap, name: impl header::AsHeaderName) -> Option<&str> {
@@ -2249,12 +2318,17 @@ impl Herkunft {
 
     fn pruefen(&self, adresse: &str, kopf: &HeaderMap) -> Option<Teile> {
         if self.tower.iter().any(|eigene| eigene == adresse) || !self.einstellungen.im_netz(adresse) {
+            Self::log("herkunft", &[("adresse", adresse), ("ergebnis", "abgelehnt: Adresse nicht im eigenen Netz")]);
             return Some(Seite::fehlerteile(StatusCode::FORBIDDEN, "forbidden", Self::NUR_EIGENES_NETZ));
         }
-        let fremd = Self::kopf(kopf, header::ORIGIN) != Some(self.herkunft.as_str()) || kopf.get("sec-fetch-site").is_some_and(|wert| wert.to_str().ok() != Some(Self::GLEICHE_HERKUNFT));
-        if fremd {
+        let origin = Self::kopf(kopf, header::ORIGIN).unwrap_or(Log::LEER);
+        let erlaubt = self.erlaubt(kopf);
+        if erlaubt.is_none() || kopf.get("sec-fetch-site").is_some_and(|wert| wert.to_str().ok() != Some(Self::GLEICHE_HERKUNFT)) {
+            Self::log("herkunft", &[("adresse", adresse), ("origin", origin), ("ergebnis", "abgelehnt: fremde Herkunft")]);
             return Some(Seite::fehlerteile(StatusCode::FORBIDDEN, "forbidden", Self::FREMDE_HERKUNFT));
         }
+        let art = if self.oeffentlich.as_deref() == erlaubt && erlaubt != Some(self.herkunft.as_str()) { "öffentliche Adresse" } else { "eigene Adresse" };
+        Self::log("herkunft", &[("adresse", adresse), ("origin", origin), ("ergebnis", &format!("erlaubt: {art}"))]);
         if !Self::kopf(kopf, header::CONTENT_TYPE).is_some_and(|typ| typ.starts_with(Self::JSON)) {
             return Some(Seite::fehlerteile(StatusCode::UNSUPPORTED_MEDIA_TYPE, "type", Self::NUR_JSON));
         }
@@ -3101,6 +3175,7 @@ pub(crate) struct Seite {
     puls: Option<Arc<Puls>>,
     herkunft: Option<Herkunft>,
     annahme: Option<Arc<Annahme>>,
+    client: Client,
 }
 
 pub(crate) type Lieferant = Arc<dyn Fn() -> Result<JsonWert, String> + Send + Sync>;
@@ -3154,12 +3229,17 @@ impl Seite {
     const NICHT_ANGESCHLOSSEN: &'static str = "Diese Anfrage wird von der Rust-Seite noch nicht beantwortet.";
 
     fn neu(wurzel: PathBuf, zertifikate: PathBuf) -> Self {
-        Self { wurzel, zertifikate, lage: None, berichte: None, puls: None, herkunft: None, annahme: None }
+        Self { wurzel, zertifikate, lage: None, berichte: None, puls: None, herkunft: None, annahme: None, client: Client::ohne() }
     }
 
     fn mit_annahme(mut self, herkunft: Herkunft, annahme: Annahme) -> Self {
         self.herkunft = Some(herkunft);
         self.annahme = Some(Arc::new(annahme));
+        self
+    }
+
+    fn mit_client(mut self, client: Client) -> Self {
+        self.client = client;
         self
     }
 
@@ -3278,6 +3358,9 @@ impl Seite {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct Kundenadresse(String);
+
 pub(crate) struct Seitenanfrage;
 
 impl Seitenanfrage {
@@ -3324,12 +3407,13 @@ impl Seitenanfrage {
     }
 
     fn adresse(request: &Request) -> String {
-        request.extensions().get::<ConnectInfo<SocketAddr>>().map_or_else(|| Log::LEER.to_string(), |verbindung| verbindung.0.ip().to_string())
+        request.extensions().get::<Kundenadresse>().map_or_else(|| Log::LEER.to_string(), |kunde| kunde.0.clone())
     }
 
-    async fn anwenden(request: Request, next: Next) -> Response {
+    async fn anwenden(State(client): State<Client>, mut request: Request, next: Next) -> Response {
         let beginn = Instant::now();
-        let adresse = Self::adresse(&request);
+        let adresse = client.ip(request.headers(), request.extensions().get::<ConnectInfo<SocketAddr>>());
+        request.extensions_mut().insert(Kundenadresse(adresse.clone()));
         let methode = request.method().clone();
         let pfad = request.uri().path().to_string();
         let mut antwort = next.run(request).await;
@@ -3347,11 +3431,12 @@ pub(crate) struct Bedienung;
 
 impl Bedienung {
     fn router(seite: Seite) -> Router {
-        Self::umhuellen(Router::new().fallback(Self::bedienen).with_state(Arc::new(seite)))
+        let client = seite.client.clone();
+        Self::umhuellen(Router::new().fallback(Self::bedienen).with_state(Arc::new(seite)), client)
     }
 
-    fn umhuellen(router: Router) -> Router {
-        router.layer(CatchPanicLayer::custom(Seitenanfrage::abgestuerzt)).layer(middleware::from_fn(Seitenanfrage::anwenden))
+    fn umhuellen(router: Router, client: Client) -> Router {
+        router.layer(CatchPanicLayer::custom(Seitenanfrage::abgestuerzt)).layer(middleware::from_fn_with_state(client, Seitenanfrage::anwenden))
     }
 
     async fn bedienen(State(seite): State<Arc<Seite>>, request: Request) -> Response {
@@ -3426,10 +3511,12 @@ impl SeiteBefehl {
         }
         let lage = Arc::new(Lage::fuer(&ort));
         let (ordner, fuer_status, fuer_chat) = (ort.seite(), lage.clone(), lage.clone());
+        let einstellungen = Einstellungen::laden();
         let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf())
+            .mit_client(Client::aus(&einstellungen))
             .mit_lage(Arc::new(move || fuer_status.status(&ordner)))
             .mit_berichten(Arc::new(move |name| lage.bericht(name)))
-            .mit_annahme(Herkunft::aus(Einstellungen::laden()), Annahme::fuer(&ort).mit_diensten(Dienste::fuer(&ort, Arc::new(move || fuer_chat.lage()))));
+            .mit_annahme(Herkunft::aus(einstellungen), Annahme::fuer(&ort).mit_diensten(Dienste::fuer(&ort, Arc::new(move || fuer_chat.lage()))));
         let adresse = format!("{}:{}", Self::ADRESSE, ort.port());
         let laufzeit = tokio::runtime::Handle::try_current().map_err(|fehler| format!("Keine Laufzeit: {fehler}"))?;
         tokio::task::block_in_place(|| laufzeit.block_on(Bedienung::starten(&adresse, seite, zertifikat)))?;
@@ -3583,7 +3670,7 @@ impl TlsListener {
     }
 }
 
-parts!(Interface = 5: PulsZustand, Hoerer, Seitenanfrage, Bedienung, SeiteBefehl, TlsStand, TlsListener);
+parts!(Interface = 5: PulsZustand, Hoerer, Kundenadresse, Seitenanfrage, Bedienung, SeiteBefehl, TlsStand, TlsListener);
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3601,7 +3688,7 @@ pub(crate) mod tests {
             Router,
             body::Body,
             extract::ConnectInfo,
-            http::{HeaderMap, Method, Request, StatusCode},
+            http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
             routing::get,
         };
         use http_body_util::BodyExt;
@@ -3610,8 +3697,8 @@ pub(crate) mod tests {
         use std::{sync::Arc, time::Duration};
 
         use crate::{
-            Annahme, Antwort as Netzantwort, Bedienung, Command, Dienste, Einstellungen, Foundation, Herkunft, JsonLeser, JsonWert, Ki, KiAntwort, KiFrage, KiHilfe, Kiorte, Messer, Netzfehler, Ort,
-            Part, Prozesse, Puls, Seite, SeiteBefehl, Seitenanfrage, Tagebuch, Tier, TlsKontext, TlsListener, Werft, Zertifikat,
+            Annahme, Antwort as Netzantwort, Bedienung, Client, Command, Dienste, Einstellungen, Foundation, Herkunft, JsonLeser, JsonWert, Ki, KiAntwort, KiFrage, KiHilfe, Kiorte, Messer,
+            Netzfehler, Ort, Part, Prozesse, Puls, Seite, SeiteBefehl, Seitenanfrage, Tagebuch, Tier, TlsKontext, TlsListener, Werft, Zertifikat,
         };
 
         use crate::fundament::tests::{Kiattrappe, Netzattrappe, Opensslattrappe, fundament::mitschreiben};
@@ -3799,7 +3886,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn absturz_gibt_500_im_fehlerformat_und_der_server_lebt_weiter() {
-            let router = Bedienung::umhuellen(Router::new().route("/boese", get(|| async { panic!("Absicht im Test") })).route("/gut", get(|| async { "ok" })));
+            let router = Bedienung::umhuellen(Router::new().route("/boese", get(|| async { panic!("Absicht im Test") })).route("/gut", get(|| async { "ok" })), Client::ohne());
             let (status, kopf, koerper) = holen(&router, Method::GET, "/boese").await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(String::from_utf8(koerper).expect("UTF-8"), NICHT_LESBAR);
@@ -3843,6 +3930,10 @@ pub(crate) mod tests {
         }
 
         fn annahme_mit(name: &str, dienste: impl FnOnce(&Path) -> Option<Dienste>) -> Postfach {
+            annahme_fuer(name, dienste, Vec::new())
+        }
+
+        fn annahme_fuer(name: &str, dienste: impl FnOnce(&Path) -> Option<Dienste>, zusatz: Vec<(String, JsonWert)>) -> Postfach {
             let (seite, zertifikate) = aufbauen(name);
             let wurzel = seite.parent().expect("Wurzel").to_path_buf();
             for ordner in ["srv/auftrag/wunsch", "srv/auftrag/entscheidung", "srv/auftrag/schluessel", "srv/auftrag/vorschau", "srv/seite", "srv/pruef/strecke"] {
@@ -3852,13 +3943,15 @@ pub(crate) mod tests {
             let mut einstellungen = Einstellungen::standard();
             let text = |wert: &str| JsonWert::Text(wert.to_owned());
             einstellungen.mischen(vec![("adresse".into(), text("192.168.178.38")), ("netze".into(), JsonWert::Liste(vec![text("192.168.178.0/24"), text("10.8.0.0/24")]))]);
+            einstellungen.mischen(zusatz);
+            assert!(einstellungen.broken().is_empty(), "{:?}", einstellungen.broken());
             let buch = wurzel.join("srv/seite/tagebuch.jsonl");
             let tagebuch = Tagebuch { ziel: Some(buch.clone()), quellen: vec![buch] };
             let mut annahme = Annahme::mit(wurzel.clone(), tagebuch, || 1_000_000.0);
             if let Some(dienste) = dienste(&wurzel) {
                 annahme = annahme.mit_diensten(dienste);
             }
-            let seite = Seite::neu(seite, zertifikate).mit_annahme(Herkunft::aus(einstellungen), annahme);
+            let seite = Seite::neu(seite, zertifikate).mit_client(Client::aus(&einstellungen)).mit_annahme(Herkunft::aus(einstellungen), annahme);
             Postfach { router: Bedienung::router(seite), wurzel }
         }
 
@@ -3931,6 +4024,132 @@ pub(crate) mod tests {
             for adresse in [HEIMNETZ, "10.8.0.7", "192.168.178.1"] {
                 assert_eq!(post.von(adresse, "/api/auftrag", inhalt).await.0, StatusCode::OK, "{adresse}");
             }
+        }
+
+        fn gegenstelle(adresse: &str) -> ConnectInfo<SocketAddr> {
+            ConnectInfo(SocketAddr::new(adresse.parse().expect("Adresse"), 50_000))
+        }
+
+        fn weitergeleitet(zeilen: &[&str]) -> HeaderMap {
+            let mut kopf = HeaderMap::new();
+            for zeile in zeilen {
+                kopf.append("x-forwarded-for", HeaderValue::from_str(zeile).expect("Kopf"));
+            }
+            kopf
+        }
+
+        #[test]
+        fn client_wertet_den_weiterleitungskopf_nur_vom_vertrauten_proxy_aus() {
+            const UEBERNOMMEN: &str = "Weiterleitungskopf des vertrauten Proxys übernommen";
+            const UNBRAUCHBAR: &str = "Weiterleitungskopf des vertrauten Proxys unbrauchbar, Gegenstelle gilt";
+            const IGNORIERT: &str = "Weiterleitungskopf ignoriert, die Gegenstelle ist nicht der vertraute Proxy";
+            const OHNE_KOPF: &str = "Gegenstelle gilt, kein Weiterleitungskopf";
+            let proxy = Client::mit(Some("10.8.0.1".parse().expect("Adresse")));
+            let ohne = Client::ohne();
+            let faelle: &[(&Client, &str, &[&str], &str, &str)] = &[
+                (&proxy, "10.8.0.1", &["192.168.178.50"], "192.168.178.50", UEBERNOMMEN),
+                (&proxy, "10.8.0.1", &["6.6.6.6, 192.168.178.50"], "192.168.178.50", UEBERNOMMEN),
+                (&proxy, "10.8.0.1", &["6.6.6.6", "192.168.178.50"], "192.168.178.50", UEBERNOMMEN),
+                (&proxy, "10.8.0.1", &["2001:db8:0:0:0:0:0:1"], "2001:db8::1", UEBERNOMMEN),
+                (&proxy, "::ffff:10.8.0.1", &["192.168.178.50"], "192.168.178.50", UEBERNOMMEN),
+                (&proxy, "10.8.0.1", &["::ffff:192.168.178.50"], "192.168.178.50", UEBERNOMMEN),
+                (&proxy, "10.8.0.1", &[], "10.8.0.1", OHNE_KOPF),
+                (&proxy, "10.8.0.1", &["keine Adresse"], "10.8.0.1", UNBRAUCHBAR),
+                (&proxy, "10.8.0.1", &["192.168.178.50,"], "10.8.0.1", UNBRAUCHBAR),
+                (&proxy, "10.8.0.1", &["192.168.178.50:80"], "10.8.0.1", UNBRAUCHBAR),
+                (&proxy, "8.8.8.8", &["192.168.178.50"], "8.8.8.8", IGNORIERT),
+                (&proxy, "10.8.0.2", &["192.168.178.50"], "10.8.0.2", IGNORIERT),
+                (&ohne, "10.8.0.1", &["192.168.178.50"], "10.8.0.1", IGNORIERT),
+                (&ohne, "10.8.0.1", &[], "10.8.0.1", OHNE_KOPF),
+            ];
+            for &(client, von, zeilen, soll, grund) in faelle {
+                let kopf = weitergeleitet(zeilen);
+                let (ip, text) = crate::fundament::tests::fundament::mitschreiben(|| client.ip(&kopf, Some(&gegenstelle(von))));
+                assert_eq!(ip, soll, "{von} {zeilen:?}");
+                assert_eq!(text.lines().count(), 1, "{text}");
+                for teil in ["quelle=Client", "was=adresse", grund, &format!("ergebnis={soll}")] {
+                    assert!(text.contains(teil), "{teil} fehlt in {text}");
+                }
+            }
+            let (ip, text) = crate::fundament::tests::fundament::mitschreiben(|| proxy.ip(&weitergeleitet(&["192.168.178.50"]), None));
+            assert_eq!(ip, "unbekannt");
+            assert!(text.contains("keine Gegenstelle bekannt"), "{text}");
+        }
+
+        #[test]
+        fn client_hat_seine_regel_je_einmal_gebrochen_und_erfuellt() {
+            assert!(Client::ohne().broken().is_empty());
+            assert!(Client::mit(Some("10.8.0.1".parse().expect("Adresse"))).broken().is_empty());
+            for unbestimmt in ["0.0.0.0", "::", "224.0.0.1", "ff02::1"] {
+                assert_eq!(Client::mit(Some(unbestimmt.parse().expect("Adresse"))).broken(), vec!["Der vertraute Proxy ist eine bestimmte Adresse"], "{unbestimmt}");
+            }
+            let mut einstellungen = Einstellungen::standard();
+            einstellungen.mischen(vec![("proxy".into(), JsonWert::Text("::ffff:10.8.0.1".into()))]);
+            assert_eq!(Client::aus(&einstellungen).proxy, Some("10.8.0.1".parse().expect("Adresse")));
+            assert_eq!(Client::aus(&Einstellungen::standard()).proxy, None);
+        }
+
+        #[test]
+        fn herkunft_kennt_die_oeffentliche_adresse_und_protokolliert_jede_entscheidung() {
+            let mut einstellungen = Einstellungen::standard();
+            einstellungen.mischen(vec![("oeffentlich".into(), JsonWert::Text("https://Werft.Example/".into()))]);
+            let mit = Herkunft::aus(einstellungen);
+            assert!(mit.broken().is_empty());
+            assert_eq!(mit.oeffentlich.as_deref(), Some("https://werft.example"));
+            let ohne = Herkunft::aus(Einstellungen::standard());
+            assert_eq!(ohne.oeffentlich, None);
+            let kaputt = Herkunft { oeffentlich: Some("http://werft.example/pfad".into()), ..Herkunft::aus(Einstellungen::standard()) };
+            assert_eq!(kaputt.broken(), vec!["Die öffentliche Herkunft ist eine https-Adresse ohne Pfad"]);
+            let kopf = |origin: &str| {
+                let mut kopf = weitergeleitet(&[]);
+                kopf.insert(header::ORIGIN, HeaderValue::from_str(origin).expect("Kopf"));
+                kopf.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                kopf
+            };
+            for (herkunft, origin, erlaubt, grund) in [
+                (&mit, "https://werft.example", true, "erlaubt: öffentliche Adresse"),
+                (&mit, "https://127.0.0.1", true, "erlaubt: eigene Adresse"),
+                (&mit, "https://werft.example:8443", false, "abgelehnt: fremde Herkunft"),
+                (&mit, "http://werft.example", false, "abgelehnt: fremde Herkunft"),
+                (&mit, "https://boese.example", false, "abgelehnt: fremde Herkunft"),
+                (&ohne, "https://werft.example", false, "abgelehnt: fremde Herkunft"),
+                (&ohne, "https://127.0.0.1", true, "erlaubt: eigene Adresse"),
+            ] {
+                let (antwort, text) = crate::fundament::tests::fundament::mitschreiben(|| herkunft.pruefen("127.0.0.2", &kopf(origin)));
+                assert_eq!(antwort.is_none(), erlaubt, "{origin}");
+                assert_eq!(text.lines().count(), 1, "{text}");
+                for teil in ["quelle=Herkunft", "was=herkunft", grund, &format!("origin={origin}")] {
+                    assert!(text.contains(teil), "{teil} fehlt in {text}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn hinter_dem_proxy_zaehlt_die_adresse_des_kunden_und_die_oeffentliche_herkunft() {
+            let zusatz = vec![("oeffentlich".to_owned(), JsonWert::Text("https://werft.example".into())), ("proxy".to_owned(), JsonWert::Text("10.8.0.1".into()))];
+            let post = annahme_fuer("post-proxy", |_| None, zusatz);
+            let inhalt = r#"{"projekt": "beispiel", "text": "Baue den Kern der Seite"}"#;
+            let laenge = inhalt.len().to_string();
+            let kopf = |origin: &'static str, kunde: Option<&'static str>| {
+                let mut kopf = vec![("origin", origin), ("content-type", "application/json"), ("content-length", laenge.as_str()), ("sec-fetch-site", "same-origin")];
+                kopf.extend(kunde.map(|kunde| ("x-forwarded-for", kunde)));
+                kopf
+            };
+            let (status, _, _) = post.roh("/api/auftrag", Some("10.8.0.1"), &kopf("https://werft.example", Some("192.168.178.50")), inhalt).await;
+            assert_eq!(status, StatusCode::OK, "Kunde im Heimnetz hinter dem Proxy");
+            let (status, _, text) = post.roh("/api/auftrag", Some("10.8.0.1"), &kopf("https://werft.example", Some("8.8.8.8")), inhalt).await;
+            assert_eq!((status, text.as_str()), (StatusCode::FORBIDDEN, FEHLER_ADRESSE), "Kunde außerhalb der Netze hinter dem Proxy");
+            let (status, _, _) = post.roh("/api/auftrag", Some("10.8.0.1"), &kopf("https://werft.example", None), inhalt).await;
+            assert_eq!(status, StatusCode::OK, "ohne Kopf gilt der Proxy selbst, der im Netz 10.8.0.0/24 liegt");
+            let (status, _, text) = post.roh("/api/auftrag", Some("8.8.8.8"), &kopf("https://werft.example", Some("192.168.178.50")), inhalt).await;
+            assert_eq!((status, text.as_str()), (StatusCode::FORBIDDEN, FEHLER_ADRESSE), "Gegenprobe: ein Fremder kann den Kopf nicht fälschen");
+            let (status, _, text) = post.roh("/api/auftrag", Some("10.8.0.1"), &kopf("https://boese.example", Some("192.168.178.50")), inhalt).await;
+            assert_eq!((status, text.as_str()), (StatusCode::FORBIDDEN, FEHLER_HERKUNFT), "fremde Herkunft hinter dem Proxy");
+            let ohne_proxy = annahme("post-ohne-proxy");
+            let (status, _, text) = ohne_proxy.roh("/api/auftrag", Some("10.8.0.1"), &kopf("https://werft.example", Some("192.168.178.50")), inhalt).await;
+            assert_eq!((status, text.as_str()), (StatusCode::FORBIDDEN, FEHLER_HERKUNFT), "Gegenprobe: ohne Einstellung ist die öffentliche Adresse fremd");
+            let (status, _, _) = ohne_proxy.roh("/api/auftrag", Some("10.8.0.1"), &kopf(HERKUNFT, Some("8.8.8.8")), inhalt).await;
+            assert_eq!(status, StatusCode::OK, "Gegenprobe: ohne vertrauten Proxy gilt die Gegenstelle und der Kopf wird ignoriert");
         }
 
         #[tokio::test]
@@ -4951,7 +5170,7 @@ pub(crate) mod tests {
             let gut = Herkunft::aus(Einstellungen::standard());
             assert!(gut.broken().is_empty());
             assert_eq!((gut.herkunft.as_str(), gut.tower.as_slice()), ("https://127.0.0.1", &["127.0.0.1".to_owned(), "::1".to_owned(), "127.0.0.1".to_owned()][..]));
-            let kaputt = Herkunft { tower: vec!["127.0.0.1".into()], herkunft: "http://x".into(), einstellungen: Einstellungen::standard() };
+            let kaputt = Herkunft { tower: vec!["127.0.0.1".into()], herkunft: "http://x".into(), oeffentlich: None, einstellungen: Einstellungen::standard() };
             assert_eq!(kaputt.broken(), vec!["Die Herkunft ist eine https-Adresse", "Die Tower-Adressen enthalten die eigene Adresse"]);
             let leer = Herkunft { herkunft: "https://".into(), ..Herkunft::aus(Einstellungen::standard()) };
             assert_eq!(leer.broken(), vec!["Die Herkunft ist eine https-Adresse"]);
@@ -5212,12 +5431,13 @@ pub(crate) mod tests {
                     router.clone().oneshot(ohne).await.expect("Antwort");
                 });
             });
-            let zeilen: Vec<&str> = text.lines().collect();
+            let zeilen: Vec<&str> = text.lines().filter(|zeile| zeile.contains("quelle=Seitenanfrage")).collect();
             assert_eq!(zeilen.len(), 2, "{text}");
+            assert_eq!(text.lines().filter(|zeile| zeile.contains("quelle=Client")).count(), 2, "{text}");
             for teil in ["quelle=Seitenanfrage", "was=GET", "wo=/app.js", "ergebnis=200", "dauer=", " ms", "mehr=adresse=10.1.2.3"] {
                 assert!(zeilen[0].contains(teil), "{teil} fehlt in {}", zeilen[0]);
             }
-            for teil in ["was=HEAD", "wo=/api/x", "ergebnis=404", "mehr=adresse=-"] {
+            for teil in ["was=HEAD", "wo=/api/x", "ergebnis=404", "mehr=adresse=unbekannt"] {
                 assert!(zeilen[1].contains(teil), "{teil} fehlt in {}", zeilen[1]);
             }
             assert!(!text.contains("geheim"), "Anfragetext gehört nicht ins Protokoll: {text}");

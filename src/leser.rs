@@ -1,7 +1,10 @@
 use std::{
     fs, io,
+    net::IpAddr,
     path::{Path, PathBuf},
 };
+
+use axum::http::HeaderMap;
 
 use crate::fundament::*;
 
@@ -738,7 +741,27 @@ impl Archiv {
     }
 }
 
-parts!(Foundation = 1: TomlLeser, Benutzerdatenbank, Fassung, Aenderung, Eintrag, Archiv);
+pub(crate) struct Weiterleitung;
+
+impl Weiterleitung {
+    pub(crate) const KOPF: &'static str = "x-forwarded-for";
+    pub(crate) const GRENZE: usize = 2048;
+
+    pub(crate) fn letzte(kopf: &HeaderMap) -> Option<IpAddr> {
+        let mut laenge = 0_usize;
+        let mut letzte = None;
+        for wert in kopf.get_all(Self::KOPF) {
+            laenge = laenge.saturating_add(wert.len());
+            if laenge > Self::GRENZE {
+                return None;
+            }
+            letzte = Some(wert.to_str().ok()?.rsplit(',').next().unwrap_or("").trim());
+        }
+        letzte?.parse().ok()
+    }
+}
+
+parts!(Foundation = 1: TomlLeser, Benutzerdatenbank, Fassung, Aenderung, Eintrag, Archiv, Weiterleitung);
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1597,6 +1620,88 @@ pub(crate) mod tests {
                 let falsch = ungueltig(&mut dice);
                 assert!(Netz::adresse(&falsch).is_none() && Netz::cidr(&falsch).is_none(), "{falsch}");
             }
+        }
+
+        fn kopfzeilen(zeilen: &[Vec<u8>]) -> Option<axum::http::HeaderMap> {
+            let mut kopf = axum::http::HeaderMap::new();
+            for zeile in zeilen {
+                kopf.append("x-forwarded-for", axum::http::HeaderValue::from_bytes(zeile).ok()?);
+            }
+            Some(kopf)
+        }
+
+        #[test]
+        fn weiterleitung_liest_nur_die_letzte_gueltige_adresse_und_bleibt_bei_beliebigen_koepfen_ruhig() {
+            use crate::Weiterleitung;
+            let ohne = axum::http::HeaderMap::new();
+            assert_eq!(Weiterleitung::letzte(&ohne), None);
+            for (zeilen, soll) in [
+                (vec!["1.2.3.4"], Some("1.2.3.4")),
+                (vec![" 1.2.3.4 "], Some("1.2.3.4")),
+                (vec!["6.6.6.6, 1.2.3.4"], Some("1.2.3.4")),
+                (vec!["6.6.6.6", "1.2.3.4"], Some("1.2.3.4")),
+                (vec!["1.2.3.4", "6.6.6.6,"], None),
+                (vec!["1.2.3.4", ""], None),
+                (vec!["1.2.3.4,"], None),
+                (vec!["1.2.3.4, ,"], None),
+                (vec![",1.2.3.4"], Some("1.2.3.4")),
+                (vec!["2001:db8::1"], Some("2001:db8::1")),
+                (vec!["1.2.3.4, 2001:DB8:0::1"], Some("2001:db8::1")),
+                (vec!["1.2.3.4:80"], None),
+                (vec!["[2001:db8::1]:80"], None),
+                (vec!["1.2.3.4/24"], None),
+                (vec!["01.2.3.4"], None),
+                (vec!["unknown"], None),
+                (vec!["fe80::1%eth0"], None),
+            ] {
+                let kopf = kopfzeilen(&zeilen.iter().map(|zeile| zeile.as_bytes().to_vec()).collect::<Vec<_>>()).expect("Kopf");
+                assert_eq!(Weiterleitung::letzte(&kopf).map(|ip| ip.to_string()).as_deref(), soll, "{zeilen:?}");
+            }
+            let zu_lang = format!("{}1.2.3.4", "6.6.6.6, ".repeat(Weiterleitung::GRENZE / 9 + 1));
+            assert_eq!(Weiterleitung::letzte(&kopfzeilen(&[zu_lang.into_bytes()]).expect("Kopf")), None, "über der Grenze gilt der Kopf nicht");
+            let genau = format!("{}1.2.3.4", " ".repeat(Weiterleitung::GRENZE - 7));
+            assert_eq!(Weiterleitung::letzte(&kopfzeilen(&[genau.into_bytes()]).expect("Kopf")).map(|ip| ip.to_string()).as_deref(), Some("1.2.3.4"));
+            let verteilt: Vec<Vec<u8>> = vec![b" ".repeat(Weiterleitung::GRENZE / 2), b" ".repeat(Weiterleitung::GRENZE / 2), b"1.2.3.4".to_vec()];
+            assert_eq!(Weiterleitung::letzte(&kopfzeilen(&verteilt).expect("Kopf")), None, "die Grenze zählt über alle Zeilen");
+            let mut dice = Dice::new(0x5EED_0F0F);
+            let (mut genommen, mut verworfen) = (0_u64, 0_u64);
+            for _ in 0..Dice::rounds(20_000) {
+                let mut zeilen: Vec<Vec<u8>> = Vec::new();
+                let mut letzter = String::new();
+                for _ in 0..=dice.bis(3) {
+                    let eintraege: Vec<String> = (0..=dice.bis(4))
+                        .map(|_| {
+                            let eintrag = match dice.bis(8) {
+                                0 => ungueltig(&mut dice),
+                                1 => {
+                                    let zeichen: Vec<u8> = (0..dice.bis(12)).map(|_| 32 + dice.bis(95) as u8).filter(|&zeichen| zeichen != b',').collect();
+                                    String::from_utf8_lossy(&zeichen).into_owned()
+                                }
+                                2 => adresse(&mut dice).1.split('%').next().unwrap_or("").to_owned(),
+                                3 => format!("{}:{}", v4_text(dice.zahl() as u32), dice.bis(65_536)),
+                                _ if dice.bis(2) == 0 => v4_text(dice.zahl() as u32),
+                                _ => std::net::Ipv6Addr::from((u128::from(dice.zahl()) << 64) | u128::from(dice.zahl())).to_string(),
+                            };
+                            format!("{}{eintrag}{}", " ".repeat(dice.bis(3) as usize), " ".repeat(dice.bis(3) as usize))
+                        })
+                        .collect();
+                    letzter = eintraege.last().cloned().unwrap_or_default();
+                    zeilen.push(eintraege.join(",").into_bytes());
+                }
+                let kopf = kopfzeilen(&zeilen).expect("sichtbare Zeichen");
+                let soll = letzter.trim().parse::<std::net::IpAddr>().ok();
+                assert_eq!(Weiterleitung::letzte(&kopf), soll, "{zeilen:?}");
+                if soll.is_some() {
+                    genommen += 1
+                } else {
+                    verworfen += 1
+                }
+                let roh: Vec<u8> = (0..dice.bis(60)).map(|_| dice.zahl() as u8).collect();
+                if let Some(kopf) = kopfzeilen(&[roh.clone(), roh]) {
+                    let _ = Weiterleitung::letzte(&kopf);
+                }
+            }
+            assert!(genommen > 0 && verworfen > 0, "{genommen} genommen, {verworfen} verworfen");
         }
 
         #[test]

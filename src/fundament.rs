@@ -5,7 +5,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::{self, BufRead, Write as _},
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -14,7 +14,7 @@ use std::{
 
 use axum::{
     Json,
-    extract::{ConnectInfo, rejection::JsonRejection},
+    extract::rejection::JsonRejection,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::MethodRouter,
@@ -310,7 +310,7 @@ pub(crate) struct Settings {
     pub(crate) port: u16,
     pub(crate) static_dir: PathBuf,
     pub(crate) database: PathBuf,
-    pub(crate) proxy: bool,
+    pub(crate) proxy: Option<IpAddr>,
     pub(crate) rate: u32,
 }
 
@@ -327,16 +327,24 @@ impl Settings {
         if !static_dir.join("index.html").is_file() {
             return Err(format!("Statischer Ordner ohne index.html: {}", static_dir.display()));
         }
-        let proxy = env::var("APP_PROXY").unwrap_or_default().trim().to_lowercase();
+        let proxy = Self::proxy(&env::var("APP_PROXY").unwrap_or_default())?;
         Ok(Self {
             production,
             host: env::var("APP_HOST").unwrap_or_else(|_| "127.0.0.1".into()).trim().to_string(),
             port,
             static_dir,
             database: PathBuf::from(env::var("APP_DB").unwrap_or_else(|_| "daten.sqlite".into())),
-            proxy: matches!(proxy.as_str(), "1" | "true" | "ja"),
+            proxy,
             rate,
         })
+    }
+
+    pub(crate) fn proxy(text: &str) -> Result<Option<IpAddr>, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        text.parse().map(Some).map_err(|_| "APP_PROXY muss die IP-Adresse des vertrauten Proxys sein.".to_string())
     }
 
     pub(crate) fn csrf_cookie(&self) -> &'static str {
@@ -507,20 +515,6 @@ impl Cookies {
             .filter_map(|pair| pair.trim().split_once('='))
             .find(|(key, value)| *key == name && !value.is_empty())
             .map(|(_, value)| value.to_string())
-    }
-}
-
-pub(crate) struct Client;
-
-impl Client {
-    pub(crate) fn ip(headers: &HeaderMap, address: Option<&ConnectInfo<SocketAddr>>, proxy: bool) -> String {
-        if proxy
-            && let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(last) = forwarded.rsplit(',').next().map(str::trim).filter(|last| !last.is_empty())
-        {
-            return last.to_string();
-        }
-        address.map_or_else(|| "unbekannt".to_string(), |ConnectInfo(address)| address.ip().to_string())
     }
 }
 
@@ -1725,6 +1719,8 @@ impl Part for Einstellungen {
             text: "Die Netze sind gültige Netze",
             holds: |einstellungen| matches!(einstellungen.wert("netze"), Some(JsonWert::Liste(netze)) if !netze.is_empty() && netze.iter().all(|netz| matches!(netz, JsonWert::Text(text) if Netz::cidr(text).is_some()))),
         },
+        Rule { text: "Die öffentliche Adresse ist eine https-Adresse ohne Pfad", holds: |einstellungen| einstellungen.leer_oder("oeffentlich", |text| Einstellungen::herkunft(text).is_some()) },
+        Rule { text: "Die Proxy-Adresse ist eine IP-Adresse", holds: |einstellungen| einstellungen.leer_oder("proxy", |text| text.parse::<IpAddr>().is_ok()) },
     ];
 }
 
@@ -1736,6 +1732,9 @@ impl Einstellungen {
     pub(crate) const AUTOR: &'static str = "Werft";
     pub(crate) const MAIL: &'static str = "werft@localhost";
     pub(crate) const STARTPAKET: &'static str = "https://github.com/LEVOGNE/Startpaket.git";
+    pub(crate) const RECHNER: usize = 253;
+    pub(crate) const TEIL: usize = 63;
+    pub(crate) const HTTPS: u16 = 443;
 
     pub(crate) fn standard() -> Self {
         let text = |wert: &str| JsonWert::Text(wert.to_owned());
@@ -1794,6 +1793,67 @@ impl Einstellungen {
 
     pub(crate) fn json(&self) -> JsonWert {
         JsonWert::Tafel(self.werte.clone())
+    }
+
+    pub(crate) fn leer_oder(&self, schluessel: &str, gueltig: impl Fn(&str) -> bool) -> bool {
+        match self.wert(schluessel) {
+            None | Some(JsonWert::Nichts) => true,
+            Some(JsonWert::Text(text)) => text.trim().is_empty() || gueltig(text.trim()),
+            Some(_) => false,
+        }
+    }
+
+    pub(crate) fn oeffentlich(&self) -> Option<String> {
+        match self.wert("oeffentlich") {
+            Some(JsonWert::Text(text)) => Self::herkunft(text.trim()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn proxy(&self) -> Option<IpAddr> {
+        match self.wert("proxy") {
+            Some(JsonWert::Text(text)) => text.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn herkunft(text: &str) -> Option<String> {
+        let text = text.to_ascii_lowercase();
+        let rest = text.strip_prefix("https://")?;
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        let (host, port) = match rest.strip_prefix('[') {
+            Some(klammer) => {
+                let (adresse, danach) = klammer.split_once(']')?;
+                let adresse: Ipv6Addr = adresse.parse().ok()?;
+                (format!("[{adresse}]"), Self::anschluss(danach.strip_prefix(':'), danach.is_empty())?)
+            }
+            None => match rest.split_once(':') {
+                Some((host, port)) => (Self::rechnername(host)?, Self::anschluss(Some(port), false)?),
+                None => (Self::rechnername(rest)?, None),
+            },
+        };
+        Some(match port {
+            Some(port) => format!("https://{host}:{port}"),
+            None => format!("https://{host}"),
+        })
+    }
+
+    pub(crate) fn rechnername(text: &str) -> Option<String> {
+        let gut = !text.is_empty()
+            && text.len() <= Self::RECHNER
+            && text.split('.').all(|teil| {
+                (1..=Self::TEIL).contains(&teil.len()) && !teil.starts_with('-') && !teil.ends_with('-') && teil.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            });
+        gut.then(|| text.to_owned())
+    }
+
+    pub(crate) fn anschluss(text: Option<&str>, ohne: bool) -> Option<Option<u16>> {
+        match text {
+            None if ohne => Some(None),
+            None => None,
+            Some(text) if text.is_empty() || text.len() > 5 || !text.bytes().all(|byte| byte.is_ascii_digit()) => None,
+            Some(text) => text.parse::<u16>().ok().filter(|&port| port != 0).map(|port| Some(port).filter(|&port| port != Self::HTTPS)),
+        }
     }
 }
 
@@ -3539,7 +3599,7 @@ impl Dice {
 #[cfg(test)]
 parts!(Foundation = 1: Dice);
 
-parts!(Foundation = 1: Settings, Problem, SecurityLog, Secret, Cookies, Client, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber, Netz);
+parts!(Foundation = 1: Settings, Problem, SecurityLog, Secret, Cookies, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber, Netz);
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3570,7 +3630,7 @@ pub(crate) mod tests {
 
         use crate::{
             Ausgabe, Befehl, Command, Crates, Dice, Einstellungen, EinstellungenBefehl, Fehlschlag, Foundation, Gesuch, Git, GitHub, Https, JsonLeser, JsonSchreiber, JsonWert, Log, Netz, Netzfehler,
-            Ort, Part, Prozess, Prozesse, Secret, Sprache, Tier, Uhr, Zertifikat,
+            Ort, Part, Prozess, Prozesse, Secret, Settings, Sprache, Tier, Uhr, Zertifikat,
         };
 
         use super::{Netzattrappe, Opensslattrappe};
@@ -4004,11 +4064,126 @@ pub(crate) mod tests {
             assert!(standard.im_netz("127.255.255.255") && standard.im_netz("127.0.0.1") && !standard.im_netz("128.0.0.0") && !standard.im_netz("::1"));
         }
 
+        fn gemischt(name: &str, wert: JsonWert) -> Einstellungen {
+            let mut einstellungen = Einstellungen::standard();
+            einstellungen.mischen(vec![(name.into(), wert)]);
+            einstellungen
+        }
+
+        #[test]
+        fn oeffentliche_adresse_und_proxy_haben_ihre_regeln_je_einmal_gebrochen_und_erfuellt() {
+            let text = |wert: &str| JsonWert::Text(wert.into());
+            let standard = Einstellungen::standard();
+            assert!(standard.broken().is_empty() && standard.oeffentlich().is_none() && standard.proxy().is_none());
+            for (wert, kanonisch) in [
+                ("https://werft.example", "https://werft.example"),
+                ("  https://Werft.Example/  ", "https://werft.example"),
+                ("HTTPS://werft.example:443", "https://werft.example"),
+                ("https://werft.example:8443", "https://werft.example:8443"),
+                ("https://192.168.178.38", "https://192.168.178.38"),
+                ("https://[2001:DB8::1]", "https://[2001:db8::1]"),
+                ("https://[::1]:8443/", "https://[::1]:8443"),
+            ] {
+                let einstellungen = gemischt("oeffentlich", text(wert));
+                assert!(einstellungen.broken().is_empty(), "{wert}");
+                assert_eq!(einstellungen.oeffentlich().as_deref(), Some(kanonisch), "{wert}");
+            }
+            for leer in [text(""), text("   "), JsonWert::Nichts] {
+                assert!(gemischt("oeffentlich", leer.clone()).broken().is_empty() && gemischt("proxy", leer).broken().is_empty());
+            }
+            for kaputt in [
+                "werft.example",
+                "http://werft.example",
+                "https://",
+                "https:///",
+                "https://werft.example/pfad",
+                "https://werft.example?x=1",
+                "https://werft.example#x",
+                "https://nutzer@werft.example",
+                "https://werft example",
+                "https://werft..example",
+                "https://-werft.example",
+                "https://werft.example.",
+                "https://werft.example:",
+                "https://werft.example:0",
+                "https://werft.example:65536",
+                "https://werft.example:80a",
+                "https://[::1",
+                "https://[::1]x",
+                "https://[::1]:",
+                "https://[kein-v6]",
+                "https://wer\u{e4}ft.example",
+            ] {
+                let einstellungen = gemischt("oeffentlich", text(kaputt));
+                assert_eq!(einstellungen.broken(), vec!["Die öffentliche Adresse ist eine https-Adresse ohne Pfad"], "{kaputt}");
+                assert!(einstellungen.oeffentlich().is_none(), "{kaputt}");
+            }
+            assert_eq!(gemischt("oeffentlich", JsonWert::Liste(Vec::new())).broken(), vec!["Die öffentliche Adresse ist eine https-Adresse ohne Pfad"]);
+            for (wert, adresse) in [("10.8.0.1", "10.8.0.1"), (" ::1 ", "::1"), ("2001:db8::1", "2001:db8::1")] {
+                let einstellungen = gemischt("proxy", text(wert));
+                assert!(einstellungen.broken().is_empty(), "{wert}");
+                assert_eq!(einstellungen.proxy().map(|ip| ip.to_string()).as_deref(), Some(adresse));
+            }
+            for kaputt in ["10.8.0.1/24", "proxy.example", "10.8.0.256", "10.8.0.1:80", "fe80::1%eth0"] {
+                let einstellungen = gemischt("proxy", text(kaputt));
+                assert_eq!(einstellungen.broken(), vec!["Die Proxy-Adresse ist eine IP-Adresse"], "{kaputt}");
+                assert!(einstellungen.proxy().is_none(), "{kaputt}");
+            }
+            assert_eq!(gemischt("proxy", JsonWert::Liste(Vec::new())).broken(), vec!["Die Proxy-Adresse ist eine IP-Adresse"]);
+            let ziel = datei("oeffentlich", "{\"oeffentlich\": \"https://werft.example/pfad\", \"proxy\": \"10.8.0.1\", \"autor\": \"Ich\"}".as_bytes());
+            assert_eq!(ausgabe(&Einstellungen::lesen(&ziel)), STANDARD_PYTHON, "kaputte Einstellungen fallen als Ganzes auf den Standard zurück");
+            fs::write(&ziel, "{\"oeffentlich\": \"https://werft.example\", \"proxy\": \"10.8.0.1\"}").expect("schreiben");
+            let gelesen = Einstellungen::lesen(&ziel);
+            assert_eq!((gelesen.oeffentlich().as_deref(), gelesen.proxy().map(|ip| ip.to_string()).as_deref()), (Some("https://werft.example"), Some("10.8.0.1")));
+            fs::remove_file(&ziel).expect("aufräumen");
+        }
+
+        #[test]
+        fn herkunft_wird_bei_beliebigen_eingaben_ohne_panik_und_ist_idempotent() {
+            const TEILE: &[&str] =
+                &["https://", "http://", "[", "]", ":", "/", "?", "#", "@", ".", "-", "werft", "Example", "443", "8443", "0", "65536", "::1", "2001:db8", " ", "\u{e4}", "\u{0}", "%", "x"];
+            let mut dice = Dice::new(0x5EED_0A15);
+            let (mut gut, mut schlecht) = (0_u64, 0_u64);
+            for _ in 0..Dice::rounds(20_000) {
+                let text: String = (0..dice.bis(9)).map(|_| TEILE[dice.bis(TEILE.len() as u64) as usize]).collect();
+                match Einstellungen::herkunft(&text) {
+                    Some(kanonisch) => {
+                        gut += 1;
+                        assert_eq!(Einstellungen::herkunft(&kanonisch).as_deref(), Some(kanonisch.as_str()), "{text:?}");
+                        assert!(kanonisch.starts_with("https://") && !kanonisch.ends_with('/') && !kanonisch.ends_with(":443") && kanonisch.is_ascii(), "{text:?} {kanonisch}");
+                        assert!(kanonisch.bytes().all(|byte| !byte.is_ascii_uppercase() && !byte.is_ascii_whitespace()), "{text:?} {kanonisch}");
+                    }
+                    None => schlecht += 1,
+                }
+            }
+            assert!(gut > 0 && schlecht > 0, "{gut} gültige, {schlecht} ungültige");
+            for rechner in 0..Dice::rounds(300) {
+                let laenge = 1 + dice.bis(70) as usize;
+                let teil: String = (0..laenge).map(|_| char::from(b'a' + dice.bis(26) as u8)).collect();
+                assert_eq!(Einstellungen::herkunft(&format!("https://{teil}.example")).is_some(), laenge <= Einstellungen::TEIL, "{rechner} {teil}");
+            }
+            assert!(Einstellungen::herkunft(&format!("https://{}", vec!["a".repeat(60); 5].join("."))).is_none(), "Rechnername über 253 Zeichen");
+        }
+
+        #[test]
+        fn settings_proxy_nimmt_nur_eine_ip_adresse_an() {
+            assert_eq!(Settings::proxy(""), Ok(None));
+            assert_eq!(Settings::proxy("  "), Ok(None));
+            assert_eq!(Settings::proxy(" 10.8.0.1 "), Ok(Some("10.8.0.1".parse().expect("Adresse"))));
+            assert_eq!(Settings::proxy("::1"), Ok(Some("::1".parse().expect("Adresse"))));
+            for alt in ["1", "true", "ja", "proxy.example", "10.8.0.1:80"] {
+                assert_eq!(Settings::proxy(alt), Err("APP_PROXY muss die IP-Adresse des vertrauten Proxys sein.".to_string()), "{alt}");
+            }
+        }
+
         #[test]
         fn einstellungen_mischen_ueber_die_standardwerte_wie_python() {
             assert_eq!(ausgabe(&Einstellungen::standard()), STANDARD_PYTHON);
             assert!(Einstellungen::standard().broken().is_empty());
-            assert_eq!(Einstellungen::RULES.iter().map(|regel| regel.text).collect::<Vec<_>>(), ["Die Adresse ist eine IP-Adresse", "Die Netze sind gültige Netze"]);
+            assert_eq!(
+                Einstellungen::RULES.iter().map(|regel| regel.text).collect::<Vec<_>>(),
+                ["Die Adresse ist eine IP-Adresse", "Die Netze sind gültige Netze", "Die öffentliche Adresse ist eine https-Adresse ohne Pfad", "Die Proxy-Adresse ist eine IP-Adresse"]
+            );
             let ziel = datei(
                 "mischen",
                 "{\"neu\": 1, \"autor\": \"Ich\", \"adresse\": \"fe80::1%eth0\", \"netze\": [\"10.0.0.0/8\", \"2001:db8::/32\"], \"autor\": \"Du\", \"dienste\": [[\"a.service\", \"Ä\"]]}".as_bytes(),
