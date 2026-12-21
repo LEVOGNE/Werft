@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.39 (2026-12-21)
+
+- Die Fach-Tests sind von `src/main.rs` nach `src/fach.rs` umgezogen und heißen jetzt `fach::tests::fach`.
+- `src/main.rs` enthält nur noch die Server-Tests.
+
 ## 0.1.38 (2026-12-21)
 
 - Die Fachlogik (von `Projekt` bis `Ampel`) liegt jetzt in der eigenen Datei `src/fach.rs`, damit der Code übersichtlicher ist.
@@ -8,7 +13,7 @@
 ## Fach-Bereich ausgelagert (2026-12-21)
 
 - Der Fach-Bereich (alle `Domain`-Klassen von Projekt bis Ampel) liegt jetzt in einer eigenen Datei `src/fach.rs`.
-- Das Verhalten bleibt unverändert: keine neue Logik, nichts umbenannt, nur `mod`, `use` und `pub(crate)`. Die Tests `tests::fach` bleiben vorerst in `src/main.rs`, alle 380 Tests laufen mit unveränderter Zahl je Bereich.
+- Das Verhalten bleibt unverändert: keine neue Logik, nichts umbenannt, nur `mod`, `use` und `pub(crate)`. Die Tests `tests::fach` sind danach als `fach::tests::fach` nach `src/fach.rs` umgezogen (153 Tests, Filter `tests::fach::` unverändert), alle 380 Tests laufen mit unveränderter Zahl je Bereich.
 
 ## Korrektur ohne neue Fassung (2026-12-21)
 
