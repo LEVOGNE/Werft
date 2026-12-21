@@ -49,6 +49,18 @@ Hinter einem Reverse Proxy kennt die Werft zwei weitere, freiwillige Einstellung
 - Ist ein Wert ungültig, gelten wie sonst vollständig die Standardwerte. Jede Entscheidung steht im Protokoll (`journalctl`, Quellen `Client` und `Herkunft`).
 - Für den allgemeinen Server in `main.rs` nimmt `APP_PROXY` jetzt dieselbe IP-Adresse statt `1`, `true` oder `ja`.
 
+Passkeys (webauthn-rs) brauchen die öffentliche Adresse. Die Relying-Party-ID ist deren Rechnername; mit der freiwilligen Einstellung `rp_id` (ein Rechnername, der ein Teil der öffentlichen Adresse sein muss, etwa `example.org` für `https://werft.example.org`) lässt sie sich ändern. Ohne öffentliche Adresse oder bei unpassender ID sind die Passkey-Routen aus und antworten mit 501; der Grund steht im Protokoll.
+
+```sh
+werft passkey-code             # als Benutzer der Seite: einmaliger Code für den ersten Passkey
+```
+
+Der Code hat 10 Zeichen, gilt 10 Minuten und genau einmal; gespeichert wird nur sein Hash. Es gibt immer höchstens einen offenen Code, ein neuer ersetzt den alten, und sobald ein Passkey existiert, gibt der Befehl keinen Code mehr aus. Die Passkeys liegen atomar als JSON in `/srv/seite/passkeys.json` (Recht 0600).
+
+- `POST /api/anmeldung/registrieren/start` (Befehl `anmeldung.registrieren_start`) nimmt `{"code": "…", "name": "Handy"}`. Der erste Passkey geht nur mit dem Code, weitere nur mit gültiger Sitzung (Cookie `werft_sitzung`). Antwort: `{"ticket": "…", "optionen": {…}}` für `navigator.credentials.create`.
+- `POST /api/anmeldung/registrieren/ende` (Befehl `anmeldung.registrieren_ende`) nimmt `{"ticket": "…", "credential": {…}}`. Das Ticket gilt 5 Minuten und einmal. Antwort: `{"ok": true, "anzahl": n}`.
+- Fehlt der Code oder die Sitzung, antwortet die Seite mit 401; Herkunft und Netz werden vorher wie bei jeder schreibenden Anfrage geprüft.
+
 Briefe in einem Briefkasten-Ordner zeigt:
 
 ```sh

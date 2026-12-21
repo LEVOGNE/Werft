@@ -12,6 +12,7 @@ use std::{
 
 use axum::http::StatusCode;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
+use webauthn_rs::prelude::{Passkey, Uuid};
 
 use crate::fundament::*;
 use crate::leser::*;
@@ -165,6 +166,141 @@ impl Zustand {
 
     pub(crate) fn streichen(&mut self, kennung: &str) -> io::Result<()> {
         Tafelspeicher::aendern(&self.datei, &mut self.daten, None, |frisch| Tafelspeicher::streichen(frisch, kennung))
+    }
+}
+
+pub(crate) struct Passkeys {
+    pub(crate) datei: PathBuf,
+}
+
+impl Part for Passkeys {
+    type Level = Tier<2>;
+    const NAME: &'static str = "Passkeys";
+    const RULES: &'static [Rule<Self>] = &[Rule { text: "Die Datei der Passkeys liegt in einem Ordner", holds: |passkeys| passkeys.datei.parent().is_some_and(Path::is_dir) }];
+}
+
+impl Storage for Passkeys {}
+
+impl Passkeys {
+    pub(crate) const CODE_FRIST: f64 = 600.0;
+    pub(crate) const CODE_LAENGE: usize = 10;
+    const ZEICHEN: &'static [u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const GRENZE: usize = 32;
+    const RECHT: u32 = 0o600;
+
+    pub(crate) fn an(datei: &Path) -> Self {
+        Self { datei: datei.to_path_buf() }
+    }
+
+    fn tafel(&self) -> Vec<(String, JsonWert)> {
+        Tafelspeicher::frisch(&self.datei, &[])
+    }
+
+    fn liste<'a>(tafel: &'a [(String, JsonWert)], name: &str) -> &'a [JsonWert] {
+        match tafel.iter().find(|(vorhanden, _)| vorhanden == name) {
+            Some((_, JsonWert::Liste(liste))) => liste,
+            _ => &[],
+        }
+    }
+
+    fn zahl(wert: Option<&JsonWert>) -> Option<f64> {
+        match wert {
+            Some(JsonWert::Komma(zahl)) => Some(*zahl),
+            Some(JsonWert::Ganz(text)) => text.parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn gueltig(eintrag: &JsonWert, jetzt: f64) -> bool {
+        Self::zahl(eintrag.feld("bis")).is_some_and(|bis| bis > jetzt)
+    }
+
+    pub(crate) fn normal(eingabe: &str) -> String {
+        eingabe.chars().filter(|zeichen| zeichen.is_ascii_alphanumeric()).map(|zeichen| zeichen.to_ascii_uppercase()).collect()
+    }
+
+    pub(crate) fn anzeige(code: &str) -> String {
+        let (vorn, hinten) = code.split_at(code.len() / 2);
+        format!("{vorn}-{hinten}")
+    }
+
+    pub(crate) fn anzahl(&self) -> usize {
+        Self::liste(&self.tafel(), "passkeys").len()
+    }
+
+    pub(crate) fn nutzer(&self) -> Option<Uuid> {
+        match self.tafel().iter().find(|(name, _)| name == "nutzer") {
+            Some((_, JsonWert::Text(text))) => Uuid::parse_str(text).ok(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn alle(&self) -> Vec<Passkey> {
+        let tafel = self.tafel();
+        Self::liste(&tafel, "passkeys")
+            .iter()
+            .filter_map(|eintrag| match eintrag.feld("daten") {
+                Some(JsonWert::Text(text)) => match serde_json::from_str::<Passkey>(text) {
+                    Ok(passkey) => Some(passkey),
+                    Err(fehler) => {
+                        Self::log("unlesbar", &[("datei", &self.datei.to_string_lossy()), ("grund", &fehler.to_string()), ("ergebnis", "Passkey übersprungen")]);
+                        None
+                    }
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn ausstellen(&self, jetzt: f64) -> io::Result<String> {
+        let zufall = Secret::random(Self::CODE_LAENGE).ok_or_else(|| io::Error::other("Kein Zufall verfügbar"))?;
+        let code: String = zufall.iter().map(|byte| char::from(Self::ZEICHEN[usize::from(byte & 31)])).collect();
+        let eintrag = JsonWert::Tafel(vec![("hash".into(), JsonWert::Text(Secret::digest(&code))), ("bis".into(), JsonWert::Komma(jetzt + Self::CODE_FRIST))]);
+        let mut daten = Vec::new();
+        Tafelspeicher::aendern(&self.datei, &mut daten, Some(Self::RECHT), |frisch| Tafelspeicher::setzen(frisch, "codes", JsonWert::Liste(vec![eintrag])))?;
+        Self::log("code_ausgestellt", &[("gueltig_sekunden", &Self::CODE_FRIST.to_string())]);
+        Ok(code)
+    }
+
+    pub(crate) fn verbrauchen(&self, eingabe: &str, jetzt: f64) -> io::Result<bool> {
+        let hash = Secret::digest(&Self::normal(eingabe));
+        let mut treffer = false;
+        let mut daten = Vec::new();
+        Tafelspeicher::aendern(&self.datei, &mut daten, Some(Self::RECHT), |frisch| {
+            let offen = Self::liste(frisch, "codes");
+            let uebrig: Vec<JsonWert> = offen.iter().filter(|eintrag| Self::gueltig(eintrag, jetzt)).cloned().collect();
+            let stelle = uebrig.iter().position(|eintrag| matches!(eintrag.feld("hash"), Some(JsonWert::Text(vorhanden)) if Secret::equal(vorhanden.as_bytes(), hash.as_bytes())));
+            treffer = stelle.is_some();
+            let neu: Vec<JsonWert> = uebrig.into_iter().enumerate().filter(|(nummer, _)| Some(*nummer) != stelle).map(|(_, eintrag)| eintrag).collect();
+            if neu.len() == offen.len() {
+                return false;
+            }
+            Tafelspeicher::setzen(frisch, "codes", JsonWert::Liste(neu))
+        })?;
+        Ok(treffer)
+    }
+
+    pub(crate) fn hinzufuegen(&self, nutzer: Uuid, name: &str, passkey: &Passkey, jetzt: f64) -> io::Result<usize> {
+        let daten = serde_json::to_string(passkey).map_err(io::Error::other)?;
+        let eintrag = JsonWert::Tafel(vec![("name".into(), JsonWert::Text(name.to_owned())), ("seit".into(), JsonWert::Komma(jetzt)), ("daten".into(), JsonWert::Text(daten))]);
+        let mut anzahl = 0;
+        let mut tafel = Vec::new();
+        Tafelspeicher::aendern(&self.datei, &mut tafel, Some(Self::RECHT), |frisch| {
+            let mut liste = Self::liste(frisch, "passkeys").to_vec();
+            if liste.len() >= Self::GRENZE {
+                return false;
+            }
+            liste.push(eintrag);
+            anzahl = liste.len();
+            if !frisch.iter().any(|(vorhanden, _)| vorhanden == "nutzer") {
+                Tafelspeicher::setzen(frisch, "nutzer", JsonWert::Text(nutzer.to_string()));
+            }
+            Tafelspeicher::setzen(frisch, "passkeys", JsonWert::Liste(liste))
+        })?;
+        if anzahl == 0 {
+            return Err(io::Error::other(format!("Höchstens {} Passkeys", Self::GRENZE)));
+        }
+        Ok(anzahl)
     }
 }
 
@@ -3118,6 +3254,177 @@ pub(crate) mod tests {
                 assert_eq!(KiKasse::fuer(&ort, "beispiel").datei, Path::new(datei), "{heim}");
             }
             fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        mod passkeys {
+            use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+
+            use crate::fundament::tests::Geraet;
+            use crate::{Dice, Part, Passkeys};
+
+            const HERKUNFT: &str = "https://werft.example.org";
+
+            fn speicher(name: &str) -> (PathBuf, Passkeys) {
+                let ordner = super::super::ordner(name);
+                let passkeys = Passkeys::an(&ordner.join("passkeys.json"));
+                (ordner, passkeys)
+            }
+
+            fn code(passkeys: &Passkeys, jetzt: f64) -> String {
+                passkeys.ausstellen(jetzt).expect("Code")
+            }
+
+            #[test]
+            fn code_ist_zehn_zeichen_lang_und_steht_nur_als_hash_in_der_datei() {
+                let (_, passkeys) = speicher("passkeys-code-hash");
+                let code = code(&passkeys, 100.0);
+                assert_eq!(code.len(), Passkeys::CODE_LAENGE);
+                assert!(code.bytes().all(|zeichen| b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(&zeichen)), "{code}");
+                let datei = fs::read_to_string(&passkeys.datei).expect("Datei");
+                assert!(!datei.contains(&code), "Klartext in der Datei: {datei}");
+                assert!(datei.contains(&crate::Secret::digest(&code)), "{datei}");
+                assert_eq!(fs::metadata(&passkeys.datei).expect("Rechte").permissions().mode() & 0o777, 0o600);
+                assert_eq!(Passkeys::anzeige(&code).len(), Passkeys::CODE_LAENGE + 1);
+            }
+
+            #[test]
+            fn code_wird_beim_ersten_gebrauch_verbraucht() {
+                let (_, passkeys) = speicher("passkeys-code-verbraucht");
+                let code = code(&passkeys, 100.0);
+                assert!(passkeys.verbrauchen(&code, 101.0).expect("Prüfung"), "erster Gebrauch");
+                assert!(!passkeys.verbrauchen(&code, 102.0).expect("Prüfung"), "zweiter Gebrauch");
+                assert!(!fs::read_to_string(&passkeys.datei).expect("Datei").contains(&crate::Secret::digest(&code)), "Hash bleibt nicht stehen");
+            }
+
+            #[test]
+            fn falscher_code_verbraucht_den_richtigen_nicht() {
+                let (_, passkeys) = speicher("passkeys-code-falsch");
+                let code = code(&passkeys, 100.0);
+                for falsch in ["", "AAAAAAAAAA", "AAAAA-AAAAA", &code[1..], &format!("{code}X"), "ÄÖÜ"] {
+                    assert!(!passkeys.verbrauchen(falsch, 101.0).expect("Prüfung"), "{falsch:?}");
+                }
+                assert!(passkeys.verbrauchen(&code, 102.0).expect("Prüfung"), "der richtige gilt weiter");
+            }
+
+            #[test]
+            fn code_gilt_bis_zum_ablauf_und_nicht_darueber() {
+                let (_, passkeys) = speicher("passkeys-code-ablauf");
+                let kurz = code(&passkeys, 100.0);
+                assert!(passkeys.verbrauchen(&kurz, 100.0 + Passkeys::CODE_FRIST - 1.0).expect("Prüfung"), "kurz vor Ablauf");
+                let spaet = code(&passkeys, 100.0);
+                assert!(!passkeys.verbrauchen(&spaet, 100.0 + Passkeys::CODE_FRIST).expect("Prüfung"), "genau zum Ablauf");
+                assert!(!fs::read_to_string(&passkeys.datei).expect("Datei").contains(&crate::Secret::digest(&spaet)), "abgelaufene Einträge werden entfernt");
+            }
+
+            #[test]
+            fn neuer_code_ersetzt_den_alten() {
+                let (_, passkeys) = speicher("passkeys-code-ersetzt");
+                let alt = code(&passkeys, 100.0);
+                let neu = code(&passkeys, 110.0);
+                assert_ne!(alt, neu);
+                assert!(!passkeys.verbrauchen(&alt, 111.0).expect("Prüfung"), "der alte Code ist ungültig");
+                assert!(passkeys.verbrauchen(&neu, 112.0).expect("Prüfung"));
+            }
+
+            #[test]
+            fn eingabe_wird_in_gross_und_ohne_trenner_geprueft() {
+                let (_, passkeys) = speicher("passkeys-code-eingabe");
+                let code = code(&passkeys, 100.0);
+                let getippt = format!(" {} ", Passkeys::anzeige(&code).to_ascii_lowercase());
+                assert!(passkeys.verbrauchen(&getippt, 101.0).expect("Prüfung"), "{getippt}");
+            }
+
+            #[test]
+            fn gleichzeitige_versuche_verbrauchen_den_code_genau_einmal() {
+                let (_, passkeys) = speicher("passkeys-code-gleichzeitig");
+                let code = code(&passkeys, 100.0);
+                let passkeys = std::sync::Arc::new(passkeys);
+                let treffer: usize = (0..8)
+                    .map(|_| {
+                        let (passkeys, code) = (std::sync::Arc::clone(&passkeys), code.clone());
+                        std::thread::spawn(move || usize::from(passkeys.verbrauchen(&code, 101.0).expect("Prüfung")))
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|faden| faden.join().expect("Faden"))
+                    .sum();
+                assert_eq!(treffer, 1);
+            }
+
+            #[test]
+            fn passkey_wird_atomar_gespeichert_und_wieder_gelesen() {
+                let (ordner, passkeys) = speicher("passkeys-speichern");
+                assert_eq!((passkeys.anzahl(), passkeys.nutzer(), passkeys.alle().len()), (0, None, 0));
+                let mut geraet = Geraet::neu();
+                let (eins, zwei) = (geraet.passkey(HERKUNFT), geraet.passkey(HERKUNFT));
+                let nutzer = webauthn_rs::prelude::Uuid::new_v4();
+                assert_eq!(passkeys.hinzufuegen(nutzer, "Handy", &eins, 200.0).expect("Speichern"), 1);
+                assert_eq!(passkeys.hinzufuegen(webauthn_rs::prelude::Uuid::new_v4(), "Laptop", &zwei, 201.0).expect("Speichern"), 2);
+                assert_eq!(passkeys.nutzer(), Some(nutzer), "der Nutzer bleibt der erste");
+                let gelesen = passkeys.alle();
+                assert_eq!(gelesen.len(), 2);
+                assert_eq!(gelesen[0].cred_id(), eins.cred_id());
+                assert_eq!(gelesen[1].cred_id(), zwei.cred_id());
+                assert_eq!(fs::metadata(&passkeys.datei).expect("Rechte").permissions().mode() & 0o777, 0o600);
+                let namen: Vec<String> = fs::read_dir(&ordner).expect("Ordner").map(|eintrag| eintrag.expect("Eintrag").file_name().to_string_lossy().into_owned()).collect();
+                assert!(namen.iter().all(|name| !name.ends_with(".tmp")), "keine Zwischendatei: {namen:?}");
+            }
+
+            #[test]
+            fn code_und_passkeys_stehen_nebeneinander_in_derselben_datei() {
+                let (_, passkeys) = speicher("passkeys-nebeneinander");
+                let mut geraet = Geraet::neu();
+                passkeys.hinzufuegen(webauthn_rs::prelude::Uuid::new_v4(), "Handy", &geraet.passkey(HERKUNFT), 200.0).expect("Speichern");
+                let code = code(&passkeys, 300.0);
+                assert_eq!(passkeys.anzahl(), 1, "ein neuer Code löscht keinen Passkey");
+                assert!(passkeys.verbrauchen(&code, 301.0).expect("Prüfung"));
+                assert_eq!(passkeys.anzahl(), 1, "ein verbrauchter Code löscht keinen Passkey");
+            }
+
+            #[test]
+            fn die_grenze_von_32_passkeys_wird_gemeldet_und_nichts_geaendert() {
+                let (_, passkeys) = speicher("passkeys-grenze");
+                let passkey = Geraet::neu().passkey(HERKUNFT);
+                let nutzer = webauthn_rs::prelude::Uuid::new_v4();
+                for stelle in 1..=32 {
+                    assert_eq!(passkeys.hinzufuegen(nutzer, "Gerät", &passkey, 200.0).expect("Speichern"), stelle);
+                }
+                let fehler = passkeys.hinzufuegen(nutzer, "Gerät", &passkey, 200.0).expect_err("Grenze");
+                assert!(fehler.to_string().contains("Höchstens 32"), "{fehler}");
+                assert_eq!(passkeys.anzahl(), 32);
+            }
+
+            #[test]
+            fn unlesbare_eintraege_werden_uebersprungen_ohne_panik() {
+                let (_, passkeys) = speicher("passkeys-unlesbar");
+                fs::write(&passkeys.datei, r#"{"nutzer": "kein-uuid", "passkeys": [{"name": "x", "daten": "{}"}, {"name": "y"}, 5], "codes": [7, {"hash": 3}]}"#).expect("Datei");
+                assert_eq!((passkeys.anzahl(), passkeys.nutzer(), passkeys.alle().len()), (3, None, 0));
+                assert!(!passkeys.verbrauchen("AAAAAAAAAA", 1.0).expect("Prüfung"));
+            }
+
+            #[test]
+            fn beliebige_dateien_und_eingaben_bringen_nichts_zum_absturz() {
+                const ZEICHEN: &[u8] = b"{}[]\":, 0123456789abcdefABCDEF-nulltruefalse\\\xc3\xa4";
+                let (_, passkeys) = speicher("passkeys-fuzz");
+                let mut dice = Dice::new(0x9A55_0001);
+                for _ in 0..Dice::rounds(300) {
+                    let laenge = (dice.zahl() % 120) as usize;
+                    let roh: Vec<u8> = (0..laenge).map(|_| ZEICHEN[(dice.zahl() % ZEICHEN.len() as u64) as usize]).collect();
+                    fs::write(&passkeys.datei, &roh).expect("Datei");
+                    let eingabe = String::from_utf8_lossy(&roh).into_owned();
+                    let _ = (passkeys.anzahl(), passkeys.nutzer(), passkeys.alle().len());
+                    assert!(!passkeys.verbrauchen(&eingabe, 1.0).expect("Prüfung"), "{eingabe:?}");
+                    assert!(Passkeys::normal(&eingabe).chars().all(|zeichen| zeichen.is_ascii_uppercase() || zeichen.is_ascii_digit()));
+                }
+            }
+
+            #[test]
+            fn regel_der_datei_verlangt_einen_vorhandenen_ordner() {
+                let (ordner, passkeys) = speicher("passkeys-regel");
+                assert!(passkeys.broken().is_empty());
+                let fremd = Passkeys::an(&ordner.join("fehlt").join("passkeys.json"));
+                assert_eq!(fremd.broken(), vec!["Die Datei der Passkeys liegt in einem Ordner"]);
+            }
         }
 
         mod kostenbuch {

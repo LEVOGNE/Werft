@@ -33,6 +33,7 @@ use tower_http::{
     catch_panic::CatchPanicLayer,
     services::{ServeDir, ServeFile},
 };
+use webauthn_rs::prelude::{PasskeyRegistration, RegisterPublicKeyCredential, Url, Uuid, Webauthn, WebauthnBuilder};
 
 use crate::fach::*;
 use crate::fundament::*;
@@ -1101,7 +1102,35 @@ impl LaufBefehl {
     }
 }
 
-parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, ConsoleBefehl, StartpaketBefehl, VorschauBefehl, FreigabeBefehl, AktualisierungBefehl, LaufBefehl);
+pub(crate) struct PasskeyBefehl;
+
+impl PasskeyBefehl {
+    pub(crate) const USAGE: &'static str = "Aufruf: werft passkey-code";
+
+    pub(crate) fn run(args: &[String], aus: &mut dyn io::Write) -> Result<i32, String> {
+        if !args.is_empty() {
+            return Err(Self::USAGE.into());
+        }
+        let ort = Ort::umgebung()?;
+        Self::ausstellen(&Passkeys::an(&ort.wurzel().join(Ort::PASSKEYS.trim_start_matches('/'))), Uhr::jetzt(), aus)
+    }
+
+    pub(crate) fn ausstellen(passkeys: &Passkeys, jetzt: f64, aus: &mut dyn io::Write) -> Result<i32, String> {
+        let gebrochen = passkeys.broken();
+        if !gebrochen.is_empty() {
+            return Err(format!("Passkey-Speicher ungültig: {}.", gebrochen.join("; ")));
+        }
+        if passkeys.anzahl() > 0 {
+            return Err("Es gibt schon einen Passkey. Weitere Passkeys registriert man mit einer Sitzung.".into());
+        }
+        let code = passkeys.ausstellen(jetzt).map_err(|fehler| format!("Code konnte nicht gespeichert werden: {fehler}"))?;
+        let minuten = Passkeys::CODE_FRIST / 60.0;
+        writeln!(aus, "Code für den ersten Passkey: {}\nEr gilt {minuten:.0} Minuten und genau einmal.", Passkeys::anzeige(&code)).map_err(|fehler| format!("Ausgabe nicht möglich: {fehler}"))?;
+        Ok(0)
+    }
+}
+
+parts!(Interface = 5: Admin, Auth, SecurityHeaders, RateLimit, BodyLimit, CsrfGuard, Assets, AppState, AdminCommand, EinstellungenBefehl, BriefeBefehl, StandardBefehl, TresorBefehl, ConsoleBefehl, StartpaketBefehl, VorschauBefehl, FreigabeBefehl, AktualisierungBefehl, LaufBefehl, PasskeyBefehl);
 
 pub(crate) struct Lage<P: Prozess = Prozesse, A: Anfrage = Https> {
     wurzel: PathBuf,
@@ -3167,6 +3196,208 @@ impl Annahme {
     }
 }
 
+pub(crate) struct Sitzungen {
+    offen: Mutex<Vec<(String, f64)>>,
+}
+
+impl Part for Sitzungen {
+    type Level = Tier<5>;
+    const NAME: &'static str = "Sitzungen";
+    const RULES: &'static [Rule<Self>] = &[Rule { text: "Es gibt höchstens 64 offene Sitzungen", holds: |sitzungen| sitzungen.sperre().len() <= Sitzungen::GRENZE }];
+}
+
+impl Interface for Sitzungen {}
+
+impl Sitzungen {
+    pub(crate) const COOKIE: &'static str = "werft_sitzung";
+    pub(crate) const DAUER: f64 = 43_200.0;
+    const GRENZE: usize = 64;
+
+    pub(crate) fn neu() -> Self {
+        Self { offen: Mutex::new(Vec::new()) }
+    }
+
+    fn sperre(&self) -> MutexGuard<'_, Vec<(String, f64)>> {
+        self.offen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn ausstellen(&self, jetzt: f64) -> Option<String> {
+        let token = Secret::token()?;
+        let mut offen = self.sperre();
+        offen.retain(|(_, bis)| *bis > jetzt);
+        if offen.len() >= Self::GRENZE {
+            offen.remove(0);
+        }
+        offen.push((Secret::digest(&token), jetzt + Self::DAUER));
+        Some(token)
+    }
+
+    pub(crate) fn gueltig(&self, token: Option<&str>, jetzt: f64) -> bool {
+        let Some(token) = token else { return false };
+        let hash = Secret::digest(token);
+        self.sperre().iter().any(|(vorhanden, bis)| *bis > jetzt && Secret::equal(vorhanden.as_bytes(), hash.as_bytes()))
+    }
+}
+
+struct Offen {
+    ticket: String,
+    bis: f64,
+    zustand: PasskeyRegistration,
+    nutzer: Uuid,
+    name: String,
+    erster: bool,
+}
+
+parts!(Interface = 5: Offen);
+
+pub(crate) struct Registrierung {
+    webauthn: Webauthn,
+    passkeys: Passkeys,
+    sitzungen: Arc<Sitzungen>,
+    offen: Mutex<Vec<Offen>>,
+    jetzt: fn() -> f64,
+}
+
+impl Part for Registrierung {
+    type Level = Tier<5>;
+    const NAME: &'static str = "Registrierung";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Der Passkey-Speicher ist gültig", holds: |registrierung| registrierung.passkeys.broken().is_empty() },
+        Rule { text: "Die Sitzungen sind gültig", holds: |registrierung| registrierung.sitzungen.broken().is_empty() },
+        Rule { text: "Es laufen höchstens 16 Registrierungen", holds: |registrierung| registrierung.sperre().len() <= Registrierung::OFFEN },
+    ];
+}
+
+impl Interface for Registrierung {}
+
+impl Registrierung {
+    pub(crate) const BEFEHLE: &'static [(&'static str, &'static str)] =
+        &[("/api/anmeldung/registrieren/start", "anmeldung.registrieren_start"), ("/api/anmeldung/registrieren/ende", "anmeldung.registrieren_ende")];
+    pub(crate) const FRIST: f64 = 300.0;
+    const OFFEN: usize = 16;
+    const NAME: std::ops::RangeInclusive<usize> = 1..=40;
+    const STANDARDNAME: &'static str = "Passkey";
+    const NUTZER: &'static str = "werft";
+    const ANZEIGE: &'static str = "Werft";
+    const CODE_MAX: usize = 64;
+    const NICHT_ERLAUBT: &'static str = "Code oder Sitzung fehlt oder ist ungültig.";
+    const NICHT_GEPRUEFT: &'static str = "Der Passkey wurde nicht akzeptiert.";
+    const NICHT_GELESEN: &'static str = "Der Passkey konnte nicht gelesen werden.";
+
+    pub(crate) fn aus(einstellungen: &Einstellungen, passkeys: Passkeys, sitzungen: Arc<Sitzungen>) -> Result<Self, String> {
+        let herkunft = einstellungen.oeffentlich().ok_or("Passkeys brauchen eine öffentliche Adresse in den Einstellungen.")?;
+        let adresse = Url::parse(&herkunft).map_err(|fehler| format!("Öffentliche Adresse unlesbar: {fehler}"))?;
+        let rp_id = einstellungen.rp_id().or_else(|| adresse.host_str().map(str::to_owned)).ok_or("Die Relying-Party-ID fehlt.")?;
+        let webauthn =
+            WebauthnBuilder::new(&rp_id, &adresse).and_then(|bauer| bauer.rp_name(Self::ANZEIGE).build()).map_err(|fehler| format!("Passkeys nicht möglich ({rp_id}, {herkunft}): {fehler}"))?;
+        Ok(Self::mit(webauthn, passkeys, sitzungen, Uhr::jetzt))
+    }
+
+    pub(crate) fn mit(webauthn: Webauthn, passkeys: Passkeys, sitzungen: Arc<Sitzungen>, jetzt: fn() -> f64) -> Self {
+        Self { webauthn, passkeys, sitzungen, offen: Mutex::new(Vec::new()), jetzt }
+    }
+
+    fn sperre(&self) -> MutexGuard<'_, Vec<Offen>> {
+        self.offen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn befehl(pfad: &str) -> Option<&'static str> {
+        Self::BEFEHLE.iter().find(|(url, _)| *url == pfad).map(|(_, befehl)| *befehl)
+    }
+
+    pub(crate) fn ausfuehren(&self, befehl: &str, daten: &JsonWert, sitzung: Option<&str>) -> Ergebnis {
+        match befehl {
+            "anmeldung.registrieren_start" => self.starten(daten, sitzung),
+            "anmeldung.registrieren_ende" => self.beenden(daten, sitzung),
+            _ => Ok(Seite::fehlerteile(StatusCode::NOT_FOUND, "not_found", Seite::UNBEKANNT)),
+        }
+    }
+
+    fn abgelehnt(befehl: &str, grund: &str) -> Ergebnis {
+        Self::log("abgelehnt", &[("befehl", befehl), ("grund", grund)]);
+        Ok(Seite::fehlerteile(StatusCode::UNAUTHORIZED, "unauthorized", Self::NICHT_ERLAUBT))
+    }
+
+    fn text<'a>(daten: &'a JsonWert, name: &str) -> &'a str {
+        match daten.feld(name) {
+            Some(JsonWert::Text(text)) => text.as_str(),
+            _ => "",
+        }
+    }
+
+    fn name(daten: &JsonWert) -> String {
+        let name: String = Self::text(daten, "name").trim().chars().filter(|zeichen| !zeichen.is_control()).take(*Self::NAME.end()).collect();
+        if name.is_empty() { Self::STANDARDNAME.to_owned() } else { name }
+    }
+
+    fn starten(&self, daten: &JsonWert, sitzung: Option<&str>) -> Ergebnis {
+        const BEFEHL: &str = "anmeldung.registrieren_start";
+        let jetzt = (self.jetzt)();
+        let erster = self.passkeys.anzahl() == 0;
+        if erster {
+            let code = Self::text(daten, "code");
+            let verbraucht = code.len() <= Self::CODE_MAX && self.passkeys.verbrauchen(code, jetzt).map_err(|fehler| format!("Code nicht prüfbar: {fehler}"))?;
+            if !verbraucht {
+                return Self::abgelehnt(BEFEHL, "Code falsch, abgelaufen oder schon verbraucht");
+            }
+        } else if !self.sitzungen.gueltig(sitzung, jetzt) {
+            return Self::abgelehnt(BEFEHL, "keine gültige Sitzung");
+        }
+        let nutzer = self.passkeys.nutzer().unwrap_or_else(Uuid::new_v4);
+        let bekannt: Vec<_> = self.passkeys.alle().iter().map(|passkey| passkey.cred_id().clone()).collect();
+        let (optionen, zustand) = self
+            .webauthn
+            .start_passkey_registration(nutzer, Self::NUTZER, Self::ANZEIGE, Some(bekannt).filter(|liste| !liste.is_empty()))
+            .map_err(|fehler| format!("Registrierung nicht startbar: {fehler}"))?;
+        let optionen = serde_json::to_string(&optionen).map_err(|fehler| format!("Optionen nicht schreibbar: {fehler}"))?;
+        let ticket = Secret::token().ok_or("Kein Zufall verfügbar")?;
+        let name = Self::name(daten);
+        {
+            let mut offen = self.sperre();
+            offen.retain(|vorhanden| vorhanden.bis > jetzt);
+            if offen.len() >= Self::OFFEN {
+                offen.remove(0);
+            }
+            offen.push(Offen { ticket: ticket.clone(), bis: jetzt + Self::FRIST, zustand, nutzer, name: name.clone(), erster });
+        }
+        Self::log("gestartet", &[("name", &name), ("erster", if erster { "ja" } else { "nein" })]);
+        let koerper = format!("{{\"ticket\": \"{ticket}\", \"optionen\": {optionen}}}");
+        Ok((StatusCode::OK, Seite::JSON, koerper.into_bytes(), Seite::API_CACHE))
+    }
+
+    fn beenden(&self, daten: &JsonWert, sitzung: Option<&str>) -> Ergebnis {
+        const BEFEHL: &str = "anmeldung.registrieren_ende";
+        let jetzt = (self.jetzt)();
+        let ticket = Self::text(daten, "ticket");
+        let gefunden = {
+            let mut offen = self.sperre();
+            offen.retain(|vorhanden| vorhanden.bis > jetzt);
+            offen.iter().position(|vorhanden| Secret::equal(vorhanden.ticket.as_bytes(), ticket.as_bytes())).map(|stelle| offen.remove(stelle))
+        };
+        let Some(offen) = gefunden else { return Self::abgelehnt(BEFEHL, "Ticket unbekannt oder abgelaufen") };
+        if !offen.erster && !self.sitzungen.gueltig(sitzung, jetzt) {
+            return Self::abgelehnt(BEFEHL, "keine gültige Sitzung");
+        }
+        let ungueltig = |grund: &str, text: &str| {
+            Self::log("abgelehnt", &[("befehl", BEFEHL), ("grund", grund)]);
+            Ok(Seite::fehlerteile(StatusCode::BAD_REQUEST, "invalid", text))
+        };
+        let Some(anmeldedaten) = daten.feld("credential") else { return ungueltig("credential fehlt", Self::NICHT_GELESEN) };
+        let anmeldedaten: RegisterPublicKeyCredential = match serde_json::from_str(&JsonSchreiber::ZEILE.text(anmeldedaten)) {
+            Ok(anmeldedaten) => anmeldedaten,
+            Err(fehler) => return ungueltig(&format!("credential unlesbar: {fehler}"), Self::NICHT_GELESEN),
+        };
+        let passkey = match self.webauthn.finish_passkey_registration(&anmeldedaten, &offen.zustand) {
+            Ok(passkey) => passkey,
+            Err(fehler) => return ungueltig(&format!("Prüfung gescheitert: {fehler}"), Self::NICHT_GEPRUEFT),
+        };
+        let anzahl = self.passkeys.hinzufuegen(offen.nutzer, &offen.name, &passkey, jetzt).map_err(|fehler| format!("Passkey nicht speicherbar: {fehler}"))?;
+        Self::log("registriert", &[("name", &offen.name), ("anzahl", &anzahl.to_string())]);
+        Ok((StatusCode::OK, Seite::JSON, format!("{{\"ok\": true, \"anzahl\": {anzahl}}}").into_bytes(), Seite::API_CACHE))
+    }
+}
+
 pub(crate) struct Seite {
     wurzel: PathBuf,
     zertifikate: PathBuf,
@@ -3175,6 +3406,7 @@ pub(crate) struct Seite {
     puls: Option<Arc<Puls>>,
     herkunft: Option<Herkunft>,
     annahme: Option<Arc<Annahme>>,
+    registrierung: Option<Arc<Registrierung>>,
     client: Client,
 }
 
@@ -3189,8 +3421,12 @@ impl Part for Seite {
         Rule { text: "Der Seitenordner ist ein Ordner", holds: |seite| seite.wurzel.is_dir() },
         Rule { text: "Der Seitenordner enthält index.html", holds: |seite| seite.wurzel.join(Seite::START).is_file() },
         Rule {
-            text: "Die Herkunftsprüfung und die Annahme sind gültig",
-            holds: |seite| seite.herkunft.as_ref().is_none_or(|herkunft| herkunft.broken().is_empty()) && seite.annahme.as_ref().is_none_or(|annahme| annahme.broken().is_empty()),
+            text: "Die Herkunftsprüfung, die Annahme und die Registrierung sind gültig",
+            holds: |seite| {
+                seite.herkunft.as_ref().is_none_or(|herkunft| herkunft.broken().is_empty())
+                    && seite.annahme.as_ref().is_none_or(|annahme| annahme.broken().is_empty())
+                    && seite.registrierung.as_ref().is_none_or(|registrierung| registrierung.broken().is_empty())
+            },
         },
     ];
 }
@@ -3229,7 +3465,12 @@ impl Seite {
     const NICHT_ANGESCHLOSSEN: &'static str = "Diese Anfrage wird von der Rust-Seite noch nicht beantwortet.";
 
     fn neu(wurzel: PathBuf, zertifikate: PathBuf) -> Self {
-        Self { wurzel, zertifikate, lage: None, berichte: None, puls: None, herkunft: None, annahme: None, client: Client::ohne() }
+        Self { wurzel, zertifikate, lage: None, berichte: None, puls: None, herkunft: None, annahme: None, registrierung: None, client: Client::ohne() }
+    }
+
+    fn mit_registrierung(mut self, registrierung: Registrierung) -> Self {
+        self.registrierung = Some(Arc::new(registrierung));
+        self
     }
 
     fn mit_annahme(mut self, herkunft: Herkunft, annahme: Annahme) -> Self {
@@ -3258,10 +3499,20 @@ impl Seite {
             Err(abgelehnt) => return abgelehnt,
         };
         let pfad = kopf.uri.path();
+        if let Some(befehl) = Registrierung::befehl(pfad) {
+            let Some(registrierung) = &self.registrierung else { return Self::fehlerteile(StatusCode::NOT_IMPLEMENTED, "not_implemented", Self::NICHT_ANGESCHLOSSEN) };
+            Registrierung::log(befehl, &[("adresse", adresse)]);
+            let (arbeit, sitzung) = (Arc::clone(registrierung), Cookies::get(&kopf.headers, Sitzungen::COOKIE));
+            return Self::blockieren(pfad, move || arbeit.ausfuehren(befehl, &daten, sitzung.as_deref())).await;
+        }
         let Some(befehl) = Annahme::befehl(pfad) else { return Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT) };
         Annahme::log(befehl, &[("adresse", adresse)]);
         let arbeit = Arc::clone(annahme);
-        let fehler = match tokio::task::spawn_blocking(move || arbeit.ausfuehren(befehl, &daten)).await {
+        Self::blockieren(pfad, move || arbeit.ausfuehren(befehl, &daten)).await
+    }
+
+    async fn blockieren(pfad: &str, arbeit: impl FnOnce() -> Ergebnis + Send + 'static) -> Teile {
+        let fehler = match tokio::task::spawn_blocking(arbeit).await {
             Ok(Ok(teile)) => return teile,
             Ok(Err(fehler)) => fehler,
             Err(fehler) => fehler.to_string(),
@@ -3512,11 +3763,19 @@ impl SeiteBefehl {
         let lage = Arc::new(Lage::fuer(&ort));
         let (ordner, fuer_status, fuer_chat) = (ort.seite(), lage.clone(), lage.clone());
         let einstellungen = Einstellungen::laden();
+        let registrierung = Registrierung::aus(&einstellungen, Passkeys::an(&ort.wurzel().join(Ort::PASSKEYS.trim_start_matches('/'))), Arc::new(Sitzungen::neu()));
         let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf())
             .mit_client(Client::aus(&einstellungen))
             .mit_lage(Arc::new(move || fuer_status.status(&ordner)))
             .mit_berichten(Arc::new(move |name| lage.bericht(name)))
             .mit_annahme(Herkunft::aus(einstellungen), Annahme::fuer(&ort).mit_diensten(Dienste::fuer(&ort, Arc::new(move || fuer_chat.lage()))));
+        let seite = match registrierung {
+            Ok(registrierung) => seite.mit_registrierung(registrierung),
+            Err(grund) => {
+                Self::log("passkeys_aus", &[("grund", &grund)]);
+                seite
+            }
+        };
         let adresse = format!("{}:{}", Self::ADRESSE, ort.port());
         let laufzeit = tokio::runtime::Handle::try_current().map_err(|fehler| format!("Keine Laufzeit: {fehler}"))?;
         tokio::task::block_in_place(|| laufzeit.block_on(Bedienung::starten(&adresse, seite, zertifikat)))?;
@@ -5183,7 +5442,7 @@ pub(crate) mod tests {
             let seite_gut = Seite::neu(seite.clone(), zertifikate.clone()).mit_annahme(Herkunft::aus(Einstellungen::standard()), Annahme::mit(ordner, buch.clone(), || 0.0));
             assert!(seite_gut.broken().is_empty());
             let seite_kaputt = Seite::neu(seite, zertifikate).mit_annahme(Herkunft::aus(Einstellungen::standard()), fehlt);
-            assert_eq!(seite_kaputt.broken(), vec!["Die Herkunftsprüfung und die Annahme sind gültig"]);
+            assert_eq!(seite_kaputt.broken(), vec!["Die Herkunftsprüfung, die Annahme und die Registrierung sind gültig"]);
         }
 
         #[test]
@@ -6210,6 +6469,375 @@ pub(crate) mod tests {
             assert!(protokoll.contains("loadavg"), "{protokoll}");
             let (status, _, _) = laufzeit.block_on(holen(&router, Method::GET, "/app.js"));
             assert_eq!(status, StatusCode::OK, "die Seite lebt nach dem Fehler weiter");
+        }
+
+        mod passkeys {
+            use std::{
+                fs,
+                path::PathBuf,
+                sync::{
+                    Arc,
+                    atomic::{AtomicU64, Ordering},
+                },
+            };
+
+            use axum::http::StatusCode;
+            use serde_json::Value;
+            use webauthn_rs::prelude::CreationChallengeResponse;
+
+            use super::{Postfach, aufbauen};
+            use crate::fundament::tests::{Geraet, fundament::mitschreiben};
+            use crate::{Annahme, Bedienung, Client, Command, Einstellungen, Herkunft, JsonLeser, JsonWert, Part, PasskeyBefehl, Passkeys, Registrierung, Seite, Sitzungen, Tagebuch, Werft};
+
+            const OEFFENTLICH: &str = "https://werft.example.org";
+            const HEIMNETZ: &str = "192.168.178.50";
+            const START: &str = "/api/anmeldung/registrieren/start";
+            const ENDE: &str = "/api/anmeldung/registrieren/ende";
+            const JETZT: f64 = 1_000_000.0;
+            const UNGUELTIG: &str = r#"{"error": {"code": "unauthorized", "message": "Code oder Sitzung fehlt oder ist ungültig."}}"#;
+
+            static ZEIT: AtomicU64 = AtomicU64::new(0);
+
+            fn zeit() -> f64 {
+                f64::from_bits(ZEIT.load(Ordering::SeqCst))
+            }
+
+            struct Aufbau {
+                post: Postfach,
+                passkeys: Passkeys,
+                sitzungen: Arc<Sitzungen>,
+            }
+
+            fn aufbau(name: &str, zusatz: Vec<(String, JsonWert)>, jetzt: fn() -> f64) -> Aufbau {
+                let (seite, zertifikate) = aufbauen(name);
+                let wurzel: PathBuf = seite.parent().expect("Wurzel").to_path_buf();
+                fs::create_dir_all(wurzel.join("srv/seite")).expect("Ordner");
+                let text = |wert: &str| JsonWert::Text(wert.to_owned());
+                let mut einstellungen = Einstellungen::standard();
+                einstellungen.mischen(vec![("adresse".into(), text("192.168.178.38")), ("netze".into(), JsonWert::Liste(vec![text("192.168.178.0/24")])), ("oeffentlich".into(), text(OEFFENTLICH))]);
+                einstellungen.mischen(zusatz);
+                assert!(einstellungen.broken().is_empty(), "{:?}", einstellungen.broken());
+                let buch = wurzel.join("srv/seite/tagebuch.jsonl");
+                let annahme = Annahme::mit(wurzel.clone(), Tagebuch { ziel: Some(buch.clone()), quellen: vec![buch] }, || JETZT);
+                let passkeys = Passkeys::an(&wurzel.join("srv/seite/passkeys.json"));
+                let sitzungen = Arc::new(Sitzungen::neu());
+                let registrierung = Registrierung::mit(Geraet::webauthn(OEFFENTLICH), Passkeys::an(&passkeys.datei), Arc::clone(&sitzungen), jetzt);
+                let seite = Seite::neu(seite, zertifikate).mit_client(Client::aus(&einstellungen)).mit_annahme(Herkunft::aus(einstellungen), annahme).mit_registrierung(registrierung);
+                Aufbau { post: Postfach { router: Bedienung::router(seite), wurzel }, passkeys, sitzungen }
+            }
+
+            fn fest() -> f64 {
+                JETZT
+            }
+
+            fn standard(name: &str) -> Aufbau {
+                aufbau(name, Vec::new(), fest)
+            }
+
+            async fn senden(aufbau: &Aufbau, pfad: &str, inhalt: &str, cookie: Option<&str>) -> (StatusCode, String) {
+                let laenge = inhalt.len().to_string();
+                let cookie = cookie.map(|token| format!("{}={token}", Sitzungen::COOKIE));
+                let mut kopf = vec![("origin", OEFFENTLICH), ("content-type", "application/json"), ("content-length", laenge.as_str())];
+                if let Some(cookie) = cookie.as_deref() {
+                    kopf.push(("cookie", cookie));
+                }
+                let (status, _, text) = aufbau.post.roh(pfad, Some(HEIMNETZ), &kopf, inhalt).await;
+                (status, text)
+            }
+
+            async fn starten(aufbau: &Aufbau, code: &str, cookie: Option<&str>) -> (StatusCode, String) {
+                senden(aufbau, START, &format!(r#"{{"code": "{code}", "name": "Handy"}}"#), cookie).await
+            }
+
+            fn optionen(antwort: &str) -> (String, CreationChallengeResponse, Value) {
+                let wert: Value = serde_json::from_str(antwort).expect("JSON");
+                let ticket = wert["ticket"].as_str().expect("Ticket").to_owned();
+                (ticket, serde_json::from_value(wert["optionen"].clone()).expect("Optionen"), wert["optionen"].clone())
+            }
+
+            async fn registrieren(aufbau: &Aufbau, geraet: &mut Geraet, code: &str, cookie: Option<&str>) -> (StatusCode, String) {
+                let (status, antwort) = starten(aufbau, code, cookie).await;
+                assert_eq!(status, StatusCode::OK, "{antwort}");
+                let (ticket, optionen, _) = optionen(&antwort);
+                let anmeldedaten = serde_json::to_string(&geraet.beglaubigen(OEFFENTLICH, optionen)).expect("Anmeldedaten");
+                senden(aufbau, ENDE, &format!(r#"{{"ticket": "{ticket}", "credential": {anmeldedaten}}}"#), cookie).await
+            }
+
+            fn code(aufbau: &Aufbau) -> String {
+                let mut aus = Vec::new();
+                assert_eq!(PasskeyBefehl::ausstellen(&aufbau.passkeys, JETZT, &mut aus), Ok(0));
+                let text = String::from_utf8(aus).expect("UTF-8");
+                text.split("Passkey: ").nth(1).and_then(|rest| rest.split_whitespace().next()).expect("Code in der Ausgabe").to_owned()
+            }
+
+            #[tokio::test]
+            async fn der_erste_passkey_geht_nur_mit_dem_code_aus_dem_terminal() {
+                let aufbau = standard("passkey-erster");
+                for code in ["", "AAAAA-AAAAA", "x"] {
+                    assert_eq!(starten(&aufbau, code, None).await, (StatusCode::UNAUTHORIZED, UNGUELTIG.to_owned()), "{code:?}");
+                }
+                assert_eq!(senden(&aufbau, START, "{}", None).await, (StatusCode::UNAUTHORIZED, UNGUELTIG.to_owned()), "ohne Code");
+                assert_eq!(aufbau.passkeys.anzahl(), 0);
+                let code = code(&aufbau);
+                let mut geraet = Geraet::neu();
+                let (status, antwort) = registrieren(&aufbau, &mut geraet, &code, None).await;
+                assert_eq!((status, antwort.as_str()), (StatusCode::OK, r#"{"ok": true, "anzahl": 1}"#));
+                assert_eq!(aufbau.passkeys.anzahl(), 1);
+                assert_eq!(aufbau.passkeys.alle().len(), 1);
+            }
+
+            #[tokio::test]
+            async fn der_code_gilt_nur_einmal_auch_wenn_die_registrierung_nicht_zu_ende_geht() {
+                let aufbau = standard("passkey-code-einmal");
+                let code = code(&aufbau);
+                let (status, _) = starten(&aufbau, &code, None).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(starten(&aufbau, &code, None).await, (StatusCode::UNAUTHORIZED, UNGUELTIG.to_owned()), "zweiter Start mit demselben Code");
+                assert_eq!(aufbau.passkeys.anzahl(), 0, "ohne Ende wird nichts gespeichert");
+            }
+
+            #[tokio::test]
+            async fn ein_abgelaufener_code_wird_abgelehnt() {
+                let aufbau = standard("passkey-code-abgelaufen");
+                let mut aus = Vec::new();
+                PasskeyBefehl::ausstellen(&aufbau.passkeys, JETZT - Passkeys::CODE_FRIST - 1.0, &mut aus).expect("Code");
+                let text = String::from_utf8(aus).expect("UTF-8");
+                let alt = text.split("Passkey: ").nth(1).and_then(|rest| rest.split_whitespace().next()).expect("Code").to_owned();
+                assert_eq!(starten(&aufbau, &alt, None).await, (StatusCode::UNAUTHORIZED, UNGUELTIG.to_owned()));
+                let gegenprobe = standard("passkey-code-frisch");
+                let frisch = code(&gegenprobe);
+                assert_eq!(starten(&gegenprobe, &frisch, None).await.0, StatusCode::OK);
+            }
+
+            #[tokio::test]
+            async fn weitere_passkeys_gehen_nur_mit_gueltiger_sitzung_und_ein_code_hilft_nicht() {
+                let aufbau = standard("passkey-weitere");
+                let mut geraet = Geraet::neu();
+                let erster = code(&aufbau);
+                assert_eq!(registrieren(&aufbau, &mut geraet, &erster, None).await.0, StatusCode::OK);
+                assert!(PasskeyBefehl::ausstellen(&aufbau.passkeys, JETZT, &mut Vec::new()).is_err(), "kein Code, wenn es schon einen Passkey gibt");
+                let eingeschleust = aufbau.passkeys.ausstellen(JETZT).expect("Code");
+                assert_eq!(starten(&aufbau, &eingeschleust, None).await, (StatusCode::UNAUTHORIZED, UNGUELTIG.to_owned()), "Code allein reicht nicht");
+                assert_eq!(starten(&aufbau, &eingeschleust, Some("erfunden")).await, (StatusCode::UNAUTHORIZED, UNGUELTIG.to_owned()), "erfundene Sitzung");
+                assert_eq!(aufbau.passkeys.anzahl(), 1);
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                let (status, antwort) = registrieren(&aufbau, &mut geraet, "", Some(&sitzung)).await;
+                assert_eq!((status, antwort.as_str()), (StatusCode::OK, r#"{"ok": true, "anzahl": 2}"#));
+                assert_eq!(aufbau.passkeys.anzahl(), 2);
+            }
+
+            #[tokio::test]
+            async fn das_ende_einer_weiteren_registrierung_verlangt_die_sitzung_noch_einmal() {
+                let aufbau = standard("passkey-ende-sitzung");
+                let mut geraet = Geraet::neu();
+                let erster = code(&aufbau);
+                assert_eq!(registrierung_ende(&aufbau, &mut geraet, &erster, None, None).await.0, StatusCode::OK);
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                let (status, _) = registrierung_ende(&aufbau, &mut geraet, "", Some(&sitzung), None).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "Ende ohne Sitzung");
+                assert_eq!(aufbau.passkeys.anzahl(), 1);
+                let (status, _) = registrierung_ende(&aufbau, &mut geraet, "", Some(&sitzung), Some(&sitzung)).await;
+                assert_eq!(status, StatusCode::OK, "Gegenprobe mit Sitzung");
+                assert_eq!(aufbau.passkeys.anzahl(), 2);
+            }
+
+            async fn registrierung_ende(aufbau: &Aufbau, geraet: &mut Geraet, code: &str, start: Option<&str>, ende: Option<&str>) -> (StatusCode, String) {
+                let (status, antwort) = starten(aufbau, code, start).await;
+                assert_eq!(status, StatusCode::OK, "{antwort}");
+                let (ticket, optionen, _) = optionen(&antwort);
+                let anmeldedaten = serde_json::to_string(&geraet.beglaubigen(OEFFENTLICH, optionen)).expect("Anmeldedaten");
+                senden(aufbau, ENDE, &format!(r#"{{"ticket": "{ticket}", "credential": {anmeldedaten}}}"#), ende).await
+            }
+
+            #[tokio::test]
+            async fn schon_registrierte_passkeys_werden_vom_geraet_ausgeschlossen() {
+                let aufbau = standard("passkey-ausschluss");
+                let mut geraet = Geraet::neu();
+                let erster = code(&aufbau);
+                assert_eq!(registrieren(&aufbau, &mut geraet, &erster, None).await.0, StatusCode::OK);
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                let (_, antwort) = starten(&aufbau, "", Some(&sitzung)).await;
+                let (_, _, roh) = optionen(&antwort);
+                assert_eq!(roh["publicKey"]["excludeCredentials"].as_array().map(Vec::len), Some(1), "{roh}");
+            }
+
+            #[tokio::test]
+            async fn ein_ticket_gilt_einmal_und_nur_wenn_es_echt_ist() {
+                let aufbau = standard("passkey-ticket");
+                let mut geraet = Geraet::neu();
+                let code = code(&aufbau);
+                let (_, antwort) = starten(&aufbau, &code, None).await;
+                let (ticket, optionen, _) = optionen(&antwort);
+                let anmeldedaten = serde_json::to_string(&geraet.beglaubigen(OEFFENTLICH, optionen)).expect("Anmeldedaten");
+                for falsch in ["", "erfunden", &"0".repeat(64)] {
+                    let inhalt = format!(r#"{{"ticket": "{falsch}", "credential": {anmeldedaten}}}"#);
+                    assert_eq!(senden(&aufbau, ENDE, &inhalt, None).await, (StatusCode::UNAUTHORIZED, UNGUELTIG.to_owned()), "{falsch:?}");
+                }
+                let inhalt = format!(r#"{{"ticket": "{ticket}", "credential": {anmeldedaten}}}"#);
+                assert_eq!(senden(&aufbau, ENDE, &inhalt, None).await.0, StatusCode::OK, "Gegenprobe mit dem echten Ticket");
+                assert_eq!(senden(&aufbau, ENDE, &inhalt, None).await, (StatusCode::UNAUTHORIZED, UNGUELTIG.to_owned()), "zweite Benutzung");
+                assert_eq!(aufbau.passkeys.anzahl(), 1);
+            }
+
+            #[tokio::test]
+            async fn ein_abgelaufenes_ticket_wird_abgelehnt() {
+                ZEIT.store(JETZT.to_bits(), Ordering::SeqCst);
+                let aufbau = aufbau("passkey-ticket-ablauf", Vec::new(), zeit);
+                let mut geraet = Geraet::neu();
+                let code = code(&aufbau);
+                let (_, antwort) = starten(&aufbau, &code, None).await;
+                let (ticket, optionen, _) = optionen(&antwort);
+                let anmeldedaten = serde_json::to_string(&geraet.beglaubigen(OEFFENTLICH, optionen)).expect("Anmeldedaten");
+                ZEIT.store((JETZT + Registrierung::FRIST).to_bits(), Ordering::SeqCst);
+                let inhalt = format!(r#"{{"ticket": "{ticket}", "credential": {anmeldedaten}}}"#);
+                assert_eq!(senden(&aufbau, ENDE, &inhalt, None).await, (StatusCode::UNAUTHORIZED, UNGUELTIG.to_owned()));
+                assert_eq!(aufbau.passkeys.anzahl(), 0);
+            }
+
+            #[tokio::test]
+            async fn falsche_oder_fremde_anmeldedaten_werden_abgelehnt_und_das_ticket_ist_danach_verbraucht() {
+                let aufbau = standard("passkey-fremd");
+                let mut geraet = Geraet::neu();
+                let code = code(&aufbau);
+                let (_, erste) = starten(&aufbau, &code, None).await;
+                let (ticket, _, _) = optionen(&erste);
+                let (status, antwort) = senden(&aufbau, ENDE, &format!(r#"{{"ticket": "{ticket}", "credential": {{"id": 5}}}}"#), None).await;
+                assert_eq!((status, antwort.contains(r#""code": "invalid""#)), (StatusCode::BAD_REQUEST, true), "{antwort}");
+                assert_eq!(senden(&aufbau, ENDE, &format!(r#"{{"ticket": "{ticket}"}}"#), None).await.0, StatusCode::UNAUTHORIZED, "Ticket verbraucht");
+                let zweiter_code = aufbau.passkeys.ausstellen(JETZT).expect("Code");
+                let (_, andere) = starten(&aufbau, &zweiter_code, None).await;
+                let (ticket_b, _, _) = optionen(&andere);
+                let (_, optionen_a, _) = optionen(&erste);
+                let fremd = serde_json::to_string(&geraet.beglaubigen(OEFFENTLICH, optionen_a)).expect("Anmeldedaten");
+                let (status, antwort) = senden(&aufbau, ENDE, &format!(r#"{{"ticket": "{ticket_b}", "credential": {fremd}}}"#), None).await;
+                assert_eq!((status, antwort.contains("nicht akzeptiert")), (StatusCode::BAD_REQUEST, true), "Anmeldedaten einer anderen Herausforderung: {antwort}");
+                assert_eq!(aufbau.passkeys.anzahl(), 0);
+            }
+
+            #[tokio::test]
+            async fn anmeldedaten_fuer_eine_andere_herkunft_werden_abgelehnt() {
+                let aufbau = standard("passkey-herkunft");
+                let mut geraet = Geraet::neu();
+                let code = code(&aufbau);
+                let (_, antwort) = starten(&aufbau, &code, None).await;
+                let (ticket, optionen, _) = optionen(&antwort);
+                let boese = serde_json::to_string(&geraet.beglaubigen("https://boese.werft.example.org", optionen)).expect("Anmeldedaten");
+                let (status, _) = senden(&aufbau, ENDE, &format!(r#"{{"ticket": "{ticket}", "credential": {boese}}}"#), None).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(aufbau.passkeys.anzahl(), 0);
+            }
+
+            #[tokio::test]
+            async fn fremde_herkunft_und_fremdes_netz_kommen_nicht_bis_zum_code() {
+                let aufbau = standard("passkey-vorpruefung");
+                let code = code(&aufbau);
+                let inhalt = format!(r#"{{"code": "{code}"}}"#);
+                let laenge = inhalt.len().to_string();
+                let boese = [("origin", "https://boese.example"), ("content-type", "application/json"), ("content-length", laenge.as_str())];
+                assert_eq!(aufbau.post.roh(START, Some(HEIMNETZ), &boese, &inhalt).await.0, StatusCode::FORBIDDEN);
+                let gut = [("origin", OEFFENTLICH), ("content-type", "application/json"), ("content-length", laenge.as_str())];
+                assert_eq!(aufbau.post.roh(START, Some("8.8.8.8"), &gut, &inhalt).await.0, StatusCode::FORBIDDEN);
+                assert_eq!(starten(&aufbau, &code, None).await.0, StatusCode::OK, "der Code war nicht verbraucht");
+            }
+
+            #[tokio::test]
+            async fn ohne_registrierung_antwortet_die_seite_mit_501() {
+                let post = super::annahme("passkey-ohne");
+                assert_eq!(post.senden(START, r#"{"code": "x"}"#).await.0, StatusCode::NOT_IMPLEMENTED);
+                assert_eq!(post.senden(ENDE, r#"{"ticket": "x"}"#).await.0, StatusCode::NOT_IMPLEMENTED);
+            }
+
+            #[test]
+            fn code_und_ticket_stehen_nie_im_protokoll() {
+                let aufbau = standard("passkey-protokoll");
+                let code = code(&aufbau);
+                let registrierung = Registrierung::mit(Geraet::webauthn(OEFFENTLICH), Passkeys::an(&aufbau.passkeys.datei), Arc::clone(&aufbau.sitzungen), fest);
+                let daten = |code: &str| JsonLeser::lesen(format!(r#"{{"code": "{code}", "name": "Handy"}}"#).as_bytes()).expect("JSON");
+                let ((ticket, abgelehnt), protokoll) = mitschreiben(|| {
+                    let abgelehnt = registrierung.ausfuehren("anmeldung.registrieren_start", &daten("ZZZZZZZZZZ"), None).expect("Antwort").0;
+                    let (_, _, koerper, _) = registrierung.ausfuehren("anmeldung.registrieren_start", &daten(&code), None).expect("Antwort");
+                    (optionen(&String::from_utf8(koerper).expect("UTF-8")).0, abgelehnt)
+                });
+                assert_eq!(abgelehnt, StatusCode::UNAUTHORIZED);
+                assert!(protokoll.contains("abgelehnt") && protokoll.contains("gestartet"), "{protokoll}");
+                assert!(!protokoll.contains(&code) && !protokoll.contains(&ticket) && !protokoll.contains("ZZZZZZZZZZ"), "{protokoll}");
+            }
+
+            #[test]
+            fn die_befehle_der_registrierung_folgen_dem_schema_und_kollidieren_nicht() {
+                for (pfad, befehl) in Registrierung::BEFEHLE {
+                    assert!(Command::named(befehl) && pfad.starts_with("/api/anmeldung/"), "{pfad} {befehl}");
+                    assert_eq!(Registrierung::befehl(pfad), Some(*befehl));
+                    assert!(Annahme::befehl(pfad).is_none(), "{pfad} gehört der Annahme");
+                }
+                assert_eq!(Registrierung::befehl("/api/anmeldung/registrieren"), None);
+                assert!(Registrierung::BEFEHLE.iter().any(|(_, befehl)| *befehl == "anmeldung.registrieren_start"));
+                assert!(Registrierung::BEFEHLE.iter().any(|(_, befehl)| *befehl == "anmeldung.registrieren_ende"));
+            }
+
+            #[test]
+            fn webauthn_entsteht_aus_oeffentlicher_adresse_und_relying_party_id() {
+                let bauen = |zusatz: Vec<(String, JsonWert)>| {
+                    let mut einstellungen = Einstellungen::standard();
+                    einstellungen.mischen(zusatz);
+                    assert!(einstellungen.broken().is_empty(), "{:?}", einstellungen.broken());
+                    let ordner = crate::fundament::tests::ordner("passkey-aus");
+                    Registrierung::aus(&einstellungen, Passkeys::an(&ordner.join("passkeys.json")), Arc::new(Sitzungen::neu()))
+                };
+                let text = |wert: &str| JsonWert::Text(wert.to_owned());
+                let fehler = bauen(Vec::new()).err().expect("ohne öffentliche Adresse");
+                assert!(fehler.contains("öffentliche Adresse"), "{fehler}");
+                assert!(bauen(vec![("oeffentlich".into(), text(OEFFENTLICH))]).is_ok());
+                assert!(bauen(vec![("oeffentlich".into(), text(OEFFENTLICH)), ("rp_id".into(), text("example.org"))]).is_ok(), "übergeordnete Domain");
+                let fehler = bauen(vec![("oeffentlich".into(), text(OEFFENTLICH)), ("rp_id".into(), text("andere.example"))]).err().expect("fremde ID");
+                assert!(fehler.contains("Passkeys nicht möglich"), "{fehler}");
+                assert!(bauen(vec![("oeffentlich".into(), text("https://192.168.178.38"))]).is_err(), "eine IP-Adresse ist keine Relying-Party-ID");
+            }
+
+            #[test]
+            fn sitzungen_laufen_ab_gelten_nur_fuer_ihr_token_und_sind_begrenzt() {
+                let sitzungen = Sitzungen::neu();
+                let token = sitzungen.ausstellen(100.0).expect("Token");
+                assert!(sitzungen.gueltig(Some(&token), 101.0));
+                assert!(!sitzungen.gueltig(Some(&token), 100.0 + Sitzungen::DAUER), "abgelaufen");
+                for falsch in [None, Some(""), Some("erfunden"), Some(&token[1..])] {
+                    assert!(!sitzungen.gueltig(falsch, 101.0), "{falsch:?}");
+                }
+                let erste = sitzungen.ausstellen(200.0).expect("Token");
+                for _ in 0..70 {
+                    sitzungen.ausstellen(201.0).expect("Token");
+                }
+                assert!(!sitzungen.gueltig(Some(&erste), 202.0), "die älteste Sitzung wurde verdrängt");
+                assert!(sitzungen.broken().is_empty());
+            }
+
+            #[test]
+            fn die_regeln_der_registrierung_und_der_seite_melden_einen_kaputten_passkey_speicher() {
+                let gut = standard("passkey-regeln");
+                assert!(Registrierung::mit(Geraet::webauthn(OEFFENTLICH), Passkeys::an(&gut.passkeys.datei), Arc::clone(&gut.sitzungen), fest).broken().is_empty());
+                let kaputt = Registrierung::mit(Geraet::webauthn(OEFFENTLICH), Passkeys::an(&gut.post.wurzel.join("fehlt/passkeys.json")), Arc::clone(&gut.sitzungen), fest);
+                assert_eq!(kaputt.broken(), vec!["Der Passkey-Speicher ist gültig"]);
+                let (seite, zertifikate) = aufbauen("passkey-regeln-seite");
+                let seite = Seite::neu(seite, zertifikate).mit_registrierung(kaputt);
+                assert_eq!(seite.broken(), vec!["Die Herkunftsprüfung, die Annahme und die Registrierung sind gültig"]);
+            }
+
+            #[test]
+            fn der_befehl_passkey_code_gibt_den_code_aus_und_haelt_die_regeln() {
+                assert!(Werft::suchen("passkey-code").is_some() && Werft::suchen("passkeycode").is_some());
+                assert!(Werft.broken().is_empty());
+                assert_eq!(PasskeyBefehl::run(&["x".into()], &mut Vec::new()), Err("Aufruf: werft passkey-code".to_owned()));
+                let ordner = crate::fundament::tests::ordner("passkey-befehl");
+                let passkeys = Passkeys::an(&ordner.join("passkeys.json"));
+                let mut aus = Vec::new();
+                assert_eq!(PasskeyBefehl::ausstellen(&passkeys, JETZT, &mut aus), Ok(0));
+                let text = String::from_utf8(aus).expect("UTF-8");
+                assert!(text.contains("10 Minuten") && text.contains("einmal"), "{text}");
+                let code = text.split("Passkey: ").nth(1).and_then(|rest| rest.split_whitespace().next()).expect("Code");
+                assert!(passkeys.verbrauchen(code, JETZT + 1.0).expect("Prüfung"), "{code}");
+                let fremd = Passkeys::an(&ordner.join("fehlt").join("passkeys.json"));
+                assert!(PasskeyBefehl::ausstellen(&fremd, JETZT, &mut Vec::new()).expect_err("Ordner fehlt").contains("ungültig"));
+            }
         }
     }
 }
