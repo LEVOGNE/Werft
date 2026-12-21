@@ -1790,11 +1790,11 @@ impl<P: Prozess, A: Anfrage> Lage<P, A> {
     fn ki_verlauf(&self) -> JsonWert {
         let ordner =
             fs::read_dir(self.ort(Ort::BERICHTE)).ok().and_then(|eintraege| eintraege.flatten().filter(|eintrag| eintrag.path().join(Self::VERLAUF).is_file()).max_by_key(fs::DirEntry::file_name));
-        let gelesen = ordner.and_then(|ordner| fs::read(ordner.path().join(Self::VERLAUF)).ok().map(|roh| (ordner.file_name().to_string_lossy().into_owned(), roh)));
-        let Some((name, roh)) = gelesen else {
+        let berichte = self.ort(Ort::BERICHTE);
+        let gelesen = ordner.and_then(|ordner| Ort::lesen_unter(&ordner.path().join(Self::VERLAUF), &berichte).ok().map(|text| (ordner.file_name().to_string_lossy().into_owned(), text)));
+        let Some((name, text)) = gelesen else {
             return Kostenbuch::tafel(vec![("name", Self::text("")), ("schritte", JsonWert::Liste(Vec::new()))]);
         };
-        let text = String::from_utf8_lossy(&roh);
         let zeilen = Tagebuch::zeilen(&text);
         let mut schritte: Vec<JsonWert> = zeilen[zeilen.len().saturating_sub(Self::VERLAUFSZEILEN)..]
             .iter()
@@ -1953,15 +1953,16 @@ impl<P: Prozess, A: Anfrage> Lage<P, A> {
     }
 
     fn bericht(&self, name: &str) -> Result<Option<JsonWert>, String> {
-        let ordner = self.ort(Ort::BERICHTE).join(name);
+        let berichte = self.ort(Ort::BERICHTE);
+        let ordner = berichte.join(name);
         if !ordner.is_dir() {
             return Ok(None);
         }
         let mut paare = vec![("name".to_owned(), Self::text(name))];
         for (feld, datei) in Self::BERICHTSDATEIEN {
             let pfad = ordner.join(datei);
-            let inhalt = if pfad.is_file() { fs::read(&pfad).map_err(|fehler| format!("{}: {fehler}", pfad.display()))? } else { Vec::new() };
-            paare.push(((*feld).to_owned(), Self::text(&String::from_utf8_lossy(&inhalt).replace("\r\n", "\n").replace('\r', "\n"))));
+            let inhalt = if pfad.is_file() { Ort::lesen_unter(&pfad, &berichte).map_err(|fehler| format!("{}: {fehler}", pfad.display()))? } else { String::new() };
+            paare.push(((*feld).to_owned(), Self::text(&inhalt.replace("\r\n", "\n").replace('\r', "\n"))));
         }
         Ok(Some(JsonWert::Tafel(paare)))
     }
@@ -5751,6 +5752,26 @@ pub(crate) mod tests {
                 "{\"name\": \"zeilen\", \"bericht\": \"eins\\nzwei\\ndrei\u{fffd}\\n\", \"patch\": \"\"}",
                 "Zeilenenden und Ersatzzeichen wie read_text"
             );
+        }
+
+        #[test]
+        fn bericht_liest_keinen_verweis_und_nichts_ausserhalb_der_berichte() {
+            let (lage, wurzel) = lage("bericht-verweis", Vec::new());
+            fs::write(wurzel.join("geheim"), "sk-ant-api03-GEHEIMGEHEIMGEHEIM").expect("Geheimnis");
+            let ordner = wurzel.join("srv/pruef/berichte/verweis");
+            fs::create_dir_all(&ordner).expect("Ordner");
+            fs::write(ordner.join("bericht.md"), "echt").expect("Bericht");
+            let echt = lage.bericht("verweis").expect("lesbar").expect("vorhanden");
+            assert!(crate::JsonSchreiber::ZEILE.text(&echt).contains("\"bericht\": \"echt\""), "Gegenprobe: gewöhnliche Datei wird gelesen");
+            fs::remove_file(ordner.join("bericht.md")).expect("weg");
+            std::os::unix::fs::symlink(wurzel.join("geheim"), ordner.join("bericht.md")).expect("Verweis");
+            assert!(fs::read_to_string(ordner.join("bericht.md")).expect("Gegenprobe").contains("GEHEIM"), "gewöhnliches Lesen folgt dem Verweis");
+            assert!(lage.bericht("verweis").is_err(), "Verweis wird nicht gelesen");
+            fs::remove_file(ordner.join("bericht.md")).expect("weg");
+            fs::create_dir_all(wurzel.join("aussen")).expect("Ordner");
+            fs::write(wurzel.join("aussen/bericht.md"), "AUSSEN").expect("Außen");
+            std::os::unix::fs::symlink(wurzel.join("aussen"), wurzel.join("srv/pruef/berichte/fremd")).expect("Ordnerverweis");
+            assert!(lage.bericht("fremd").is_err(), "Ordner außerhalb der Berichte wird nicht gelesen");
         }
 
         #[tokio::test]

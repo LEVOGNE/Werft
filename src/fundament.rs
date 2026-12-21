@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{self, BufRead, Write as _},
     net::SocketAddr,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -113,6 +113,9 @@ impl Log {
     pub(crate) const LEER: &'static str = "-";
     pub(crate) const MASKE: &'static str = "***";
     pub(crate) const VERBORGEN: &'static str = "[verborgen]";
+    pub(crate) const GESCHWAERZT: &'static str = "[geschwärzt]";
+    pub(crate) const CRATES_PRAEFIX: &'static str = "cio";
+    pub(crate) const CRATES_LAENGE: usize = 24;
     pub(crate) const LAENGE: usize = 200;
     pub(crate) const PRAEFIXE: &'static [&'static str] = &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-ant-", "x-access-token:"];
     pub(crate) const ANMELDUNG: &'static [&'static str] = &["authorization:", "basic ", "bearer "];
@@ -211,7 +214,8 @@ impl Log {
             .min();
         let anmeldung = Self::ANMELDUNG.iter().filter_map(|wort| klein.find(wort).map(|start| start + wort.len())).filter_map(|nach| Self::anmeldewert(text, nach)).min();
         let zugang = Self::zugangsdaten(text);
-        [bekannt, praefix, anmeldung, zugang].into_iter().flatten().filter(|(start, ende)| ende > start).min()
+        let crates = Self::cratesschluessel(text);
+        [bekannt, praefix, anmeldung, zugang, crates].into_iter().flatten().filter(|(start, ende)| ende > start).min()
     }
 
     pub(crate) fn wortende(text: &str, ab: usize) -> usize {
@@ -242,15 +246,32 @@ impl Log {
     }
 
     pub(crate) fn reinigen(text: &str) -> String {
-        let mut rest: String = text.chars().map(|zeichen| if zeichen.is_control() { '?' } else { zeichen }).collect();
+        let rest: String = text.chars().map(|zeichen| if zeichen.is_control() { '?' } else { zeichen }).collect();
+        Self::schwaerzen_mit(&rest, Self::MASKE).chars().take(Self::LAENGE).collect()
+    }
+
+    pub(crate) fn schwaerzen(text: &str) -> String {
+        Self::schwaerzen_mit(text, Self::GESCHWAERZT)
+    }
+
+    pub(crate) fn schwaerzen_mit(text: &str, maske: &str) -> String {
+        let mut rest = text.to_owned();
         let mut sauber = String::new();
         while let Some((start, ende)) = Self::treffer(&rest) {
             sauber.push_str(&rest[..start]);
-            sauber.push_str(Self::MASKE);
+            sauber.push_str(maske);
             rest.drain(..ende);
         }
         sauber.push_str(&rest);
-        sauber.chars().take(Self::LAENGE).collect()
+        sauber
+    }
+
+    pub(crate) fn cratesschluessel(text: &str) -> Option<(usize, usize)> {
+        text.match_indices(Self::CRATES_PRAEFIX).find_map(|(start, wort)| {
+            let ab = start + wort.len();
+            let laenge = text[ab..].bytes().take_while(u8::is_ascii_alphanumeric).count();
+            (laenge >= Self::CRATES_LAENGE).then_some((start, ab + laenge))
+        })
     }
 }
 
@@ -863,6 +884,26 @@ impl Ort {
 
     pub(crate) fn fest(pfad: &'static str) -> &'static Path {
         Path::new(pfad)
+    }
+
+    pub(crate) fn lesen_unter(pfad: &Path, basis: &Path) -> io::Result<String> {
+        let name = pfad.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let eltern = pfad.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{name} hat keinen Ordner")))?;
+        if !fs::canonicalize(eltern)?.starts_with(fs::canonicalize(basis)?) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{name} liegt nicht unter {}", basis.display())));
+        }
+        let vorher = fs::symlink_metadata(pfad)?;
+        if !vorher.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{name} ist keine gewöhnliche Datei")));
+        }
+        let mut datei = fs::File::open(pfad)?;
+        let nachher = datei.metadata()?;
+        if (vorher.dev(), vorher.ino()) != (nachher.dev(), nachher.ino()) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{name} hat sich beim Öffnen verändert")));
+        }
+        let mut roh = Vec::new();
+        io::Read::read_to_end(&mut datei, &mut roh)?;
+        Ok(String::from_utf8_lossy(&roh).into_owned())
     }
 
     pub(crate) fn heim(&self) -> &Path {
@@ -4339,6 +4380,50 @@ pub(crate) mod tests {
             }
             assert_eq!(Log::reinigen("a ghp_abcdefghij b ghp_klmnopqrst c"), "a *** b *** c");
             assert_eq!(Log::reinigen("https://u:p@h/x https://v:q@i/y"), "https://***@h/x https://***@i/y");
+        }
+
+        #[test]
+        fn schwaerzen_ersetzt_schluessel_ohne_zu_kuerzen_und_ohne_zeilen_zu_aendern() {
+            let roh = "a sk-ant-api03-abcdefghijklmnop b\nghp_abcdefghijklmnopqrstuvwxyz12 c cio0123456789abcdefghijklmnop d";
+            assert!(Log::verraet(roh), "Gegenprobe: der Rohtext verrät Schlüssel");
+            let sauber = Log::schwaerzen(roh);
+            assert_eq!(sauber, "a [geschwärzt] b\n[geschwärzt] c [geschwärzt] d");
+            assert!(!Log::verraet(&sauber));
+            for harmlos in ["Zeile\nzwei", "cio kurz", "cio0123456789abcdefghij", "decision ohne Schlüssel", "cio_0123456789abcdefghijklmnop"] {
+                assert_eq!(Log::schwaerzen(harmlos), harmlos, "{harmlos}");
+            }
+            let lang = format!("{}\n{}", "ä".repeat(5_000), "x");
+            assert_eq!(Log::schwaerzen(&lang), lang, "kein Kürzen, keine Steuerzeichen-Ersetzung");
+            assert_ne!(Log::reinigen(&lang), lang, "Gegenprobe: reinigen kürzt für das Protokoll");
+            assert_eq!(Log::schwaerzen("sk-ant-api03-abcdefghijklmnop|ghp_abcdefghij"), "[geschwärzt]|[geschwärzt]");
+        }
+
+        #[test]
+        fn lesen_unter_liest_nur_gewoehnliche_dateien_unterhalb_der_basis() {
+            let wurzel = super::ordner("lesen-unter");
+            let basis = wurzel.join("berichte");
+            fs::create_dir_all(basis.join("x")).expect("Ordner");
+            fs::create_dir_all(wurzel.join("aussen")).expect("Ordner");
+            fs::write(wurzel.join("geheim"), "sk-ant-api03-GEHEIMGEHEIMGEHEIM").expect("Geheimnis");
+            fs::write(wurzel.join("aussen/bericht.md"), "AUSSEN").expect("Außen");
+            fs::write(basis.join("x/bericht.md"), b"ok \xc3\xa4 \xff\n").expect("Bericht");
+            assert_eq!(Ort::lesen_unter(&basis.join("x/bericht.md"), &basis).expect("gewöhnlich"), "ok ä \u{fffd}\n");
+            assert_eq!(Ort::lesen_unter(&basis.join("x/fehlt.md"), &basis).expect_err("fehlt").kind(), io::ErrorKind::NotFound);
+            assert!(Ort::lesen_unter(&basis.join("x"), &basis).is_err(), "ein Ordner ist keine Datei");
+
+            std::os::unix::fs::symlink(wurzel.join("geheim"), basis.join("x/verweis.md")).expect("Verweis");
+            assert!(fs::read_to_string(basis.join("x/verweis.md")).expect("Gegenprobe").contains("GEHEIM"), "gewöhnliches Lesen folgt dem Verweis");
+            assert!(Ort::lesen_unter(&basis.join("x/verweis.md"), &basis).is_err(), "Verweis auf Datei");
+
+            std::os::unix::fs::symlink(wurzel.join("aussen"), basis.join("y")).expect("Ordnerverweis");
+            assert_eq!(fs::read_to_string(basis.join("y/bericht.md")).expect("Gegenprobe"), "AUSSEN", "gewöhnliches Lesen folgt dem Ordnerverweis");
+            assert_eq!(Ort::lesen_unter(&basis.join("y/bericht.md"), &basis).expect_err("außerhalb").kind(), io::ErrorKind::PermissionDenied);
+            assert!(Ort::lesen_unter(&wurzel.join("aussen/bericht.md"), &basis).is_err(), "Datei neben der Basis");
+            assert!(Ort::lesen_unter(&basis.join("x/../../aussen/bericht.md"), &basis).is_err(), "Rückwärtspfad");
+
+            std::os::unix::fs::symlink(&basis, wurzel.join("link")).expect("Basisverweis");
+            assert_eq!(Ort::lesen_unter(&wurzel.join("link/x/bericht.md"), &basis).expect("Basis darf Verweis sein"), "ok ä \u{fffd}\n");
+            fs::remove_dir_all(&wurzel).expect("aufräumen");
         }
 
         #[test]

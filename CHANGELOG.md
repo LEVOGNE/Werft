@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.42 (2026-12-21)
+
+- Berichte, Chronik, Patches, Nacharbeits- und KI-Aufträge sowie die Projekt-`CLAUDE.md` werden nur noch als gewöhnliche Dateien innerhalb ihres Ordners gelesen. Verweise (Links) nach außen werden abgewiesen.
+- Schlüssel, auch crates.io-Schlüssel, werden im Protokoll, im Tagebuch, in Berichten und in PR-Beschreibungen durch „[geschwärzt]“ ersetzt. Die Zeilen bleiben dabei unverändert.
+- Die Projekt-`CLAUDE.md` wird beim Veröffentlichen nicht mehr kopiert, sondern aus dem sicher gelesenen Inhalt geschrieben.
+- Der Briefkasten überspringt Dateien mit Punkt am Anfang, die noch geschrieben werden.
+
 ## 0.1.41 (2026-12-21)
 
 - Die KI-Kasse rechnet jetzt im eigenen Abrechnungszeitraum der Projektliste statt im Kalendermonat, etwa ab dem 17. um 10:19 Uhr. Das gilt für Schlüssel, Tages- und Wochengeld, Wochenstart und die Übernahme alter Kassen.
