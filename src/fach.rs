@@ -2936,7 +2936,7 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
     }
 
     pub(crate) fn eintrag(&self, kennung: &str) -> JsonWert {
-        JsonWert::Tafel(self.zustand.projekt(kennung))
+        JsonWert::Tafel(self.zustand.frisch(kennung))
     }
 
     pub(crate) fn auftrag(&self, kennung: &str) -> (JsonWert, Option<JsonWert>) {
@@ -3105,6 +3105,20 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
         self.eintragen("auftrag", &format!("pausiert: {}", Self::UNTERBROCHEN), &aktiv);
     }
 
+    pub(crate) fn eingeschaetzt_heilen(&mut self, kennung: &str, mut laufend: JsonWert) {
+        if Self::status(&laufend) == "prüft" {
+            let zeit = laufend.feld("zeit").and_then(Projektliste::zahl).unwrap_or(0.0);
+            if self.zeit() - zeit < Self::HEILEN {
+                return;
+            }
+            laufend.setzen("status", Self::text("eingeschätzt"));
+            laufend.setzen("einschaetzung", Auswertung::tafel(vec![("status", Self::text("gescheitert")), ("grund", Self::text("Die Einschätzung wurde unterbrochen."))]));
+            self.sichern(kennung, &laufend);
+        }
+        self.eintragen("auftrag", "Einschätzung hing, der Auftrag wird ohne sie gebaut", kennung);
+        self.auftrag_freigeben(&Auswertung::tafel(vec![("projekt", Self::text(kennung)), ("regeln", JsonWert::Wahrheit(true))]));
+    }
+
     pub(crate) fn heilen(&mut self) {
         let kasten = self.ort(Ort::VORSCHLAEGE);
         let briefe = match Briefkasten::neu(&kasten).briefe() {
@@ -3119,6 +3133,10 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
         for projekt in self.alle() {
             let kennung = projekt.kennung.clone();
             let (_, laufend) = self.auftrag(&kennung);
+            if let Some(laufend) = laufend.as_ref().filter(|laufend| matches!(Self::status(laufend).as_str(), "prüft" | "eingeschätzt")) {
+                self.eingeschaetzt_heilen(&kennung, laufend.clone());
+                continue;
+            }
             let Some(mut laufend) = laufend.filter(|laufend| Self::status(laufend) == "veröffentlicht gerade") else { continue };
             if offen.contains(&kennung) {
                 continue;
@@ -3716,6 +3734,12 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
     pub(crate) fn melden(&mut self, brief: &JsonWert) {
         let kennung = Self::wort(brief.feld("projekt"));
         if !self.bekannt(&kennung) {
+            return;
+        }
+        if !Self::wahr(brief.feld("ok")) && !Self::wahr(brief.feld("auftrag")) {
+            let mut eintrag = self.eintrag(&kennung);
+            eintrag.setzen("ki_offen", JsonWert::Wahrheit(true));
+            self.speichern(&kennung, eintrag);
             return;
         }
         if Self::wahr(brief.feld("ok")) {
@@ -4849,6 +4873,7 @@ impl<A: Anfrage> Console<A> {
     pub(crate) const AUSZUG: usize = 200;
     pub(crate) const FEHLERTEXT: usize = 300;
     pub(crate) const KOSTENSEITE: &'static str = "1000";
+    pub(crate) const SPANNE: i64 = 30 * 86_400;
     pub(crate) const LISTENSEITE: &'static str = "100";
     pub(crate) const STUNDE: i64 = 3_600;
     pub(crate) const CENT: f64 = 100.0;
@@ -4990,9 +5015,24 @@ impl<A: Anfrage> Console<A> {
     pub(crate) fn kosten(&self, anfang: i64, ende: i64, gruppe: Option<&str>) -> Result<(Vec<Posten>, JsonWert), String> {
         let mut summen = Vec::new();
         let mut stand = JsonWert::Nichts;
-        if anfang >= ende {
-            return Ok((summen, stand));
+        let mut von = anfang;
+        while von < ende {
+            let bis = ende.min(von.saturating_add(Self::SPANNE));
+            let (teil, neu) = self.kosten_stueck(von, bis, gruppe)?;
+            for (kennung, betrag, anfragen) in teil {
+                Self::buchen(&mut summen, kennung, betrag, anfragen);
+            }
+            if KiKasse::wahr(&neu) {
+                stand = neu;
+            }
+            von = bis;
         }
+        Ok((summen, stand))
+    }
+
+    pub(crate) fn kosten_stueck(&self, anfang: i64, ende: i64, gruppe: Option<&str>) -> Result<(Vec<Posten>, JsonWert), String> {
+        let mut summen = Vec::new();
+        let mut stand = JsonWert::Nichts;
         let mut seite: Option<JsonWert> = None;
         loop {
             let mut parameter = vec![("starting_at", Uhr::utc_text(anfang)), ("ending_at", Uhr::utc_text(ende)), ("limit", Self::KOSTENSEITE.into())];
@@ -8755,6 +8795,7 @@ pub(crate) mod tests {
                 .expect("Zustand");
                 let liste = Projektliste {
                     datei: std::path::PathBuf::new(),
+                    defekt: false,
                     daten: JsonLeser::lesen(b"{\"projekte\": {\"chat\": {\"titel\": \"Chat\", \"budget\": 1000}}, \"chat_budget\": 1000.0}").expect("Liste"),
                 };
                 let projekt = Projekt::aus(&liste, "chat", &wurzel.join("projekte"), &wurzel.join("regeln"), std::path::PathBuf::from("/x"));
@@ -9498,6 +9539,7 @@ pub(crate) mod tests {
                 let wurzel = crate::fundament::tests::ordner("ki-hilfe-hindernis");
                 let liste = crate::Projektliste {
                     datei: PathBuf::new(),
+                    defekt: false,
                     daten: crate::JsonLeser::lesen(b"{\"projekte\": {\"chat\": {\"titel\": \"Chat\", \"budget\": 50}}, \"chat_budget\": 10.0}").expect("Liste"),
                 };
                 let projekt = crate::Projekt::aus(&liste, "chat", &wurzel.join("projekte"), &wurzel.join("regeln"), PathBuf::from("/x"));
@@ -9781,6 +9823,7 @@ pub(crate) mod tests {
                 fs::write(wurzel.join(".config/pruef/anthropic-key"), format!("{SCHLUESSEL}\n")).expect("Schlüssel");
                 let liste = crate::Projektliste {
                     datei: PathBuf::new(),
+                    defekt: false,
                     daten: crate::JsonLeser::lesen(b"{\"projekte\": {\"chat\": {\"titel\": \"Chat\", \"budget\": 1000, \"befehl\": [\"pruefe\", \"alles\"]}}, \"chat_budget\": 1000.0}")
                         .expect("Liste"),
                 };
@@ -10226,6 +10269,7 @@ pub(crate) mod tests {
                 fs::create_dir_all(wurzel.join("regeln")).expect("Regeln");
                 let liste = crate::Projektliste {
                     datei: PathBuf::new(),
+                    defekt: false,
                     daten: crate::JsonLeser::lesen(b"{\"projekte\": {\"chat\": {\"titel\": \"Chat\", \"budget\": 1000}}, \"chat_budget\": 1000.0}").expect("Liste"),
                 };
                 let projekt = crate::Projekt::aus(&liste, "chat", &wurzel.join("projekte"), &wurzel.join("regeln"), PathBuf::from("/x"));
@@ -11177,6 +11221,29 @@ pub(crate) mod tests {
                 }
                 assert!(!protokoll.contains(SCHLUESSEL), "kein Schlüssel im Protokoll: {protokoll}");
                 assert!(protokoll.contains("abfragen") && protokoll.contains("console.json"), "{protokoll}");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn console_fragt_nie_mehr_als_30_tage_auf_einmal_ab() {
+                let antwort = || Netzattrappe::antwort(200, br#"{"data": [{"cost": {"amount": 100, "requests": 1}}], "has_more": false}"#);
+                let (anfang, ende) = (1_792_224_000, 1_794_906_000);
+                let (wurzel, console) = aufbauen("spanne", vec![antwort(), antwort(), antwort()]);
+                let (summen, _) = console.kosten(anfang, ende, None).expect("kosten");
+                let gesuche = console.anfrage.gesuche();
+                assert_eq!(gesuche.len(), 2, "31 Tage und eine Stunde brauchen zwei Abfragen");
+                let spanne = Console::<Netzattrappe>::SPANNE;
+                let zeitraum = |von: i64, bis: i64| format!("starting_at={}&ending_at={}&", Uhr::utc_text(von).replace(':', "%3A"), Uhr::utc_text(bis).replace(':', "%3A"));
+                assert!(gesuche[0].adresse.contains(&zeitraum(anfang, anfang + spanne)), "{}", gesuche[0].adresse);
+                assert!(gesuche[1].adresse.contains(&zeitraum(anfang + spanne, ende)), "{}", gesuche[1].adresse);
+                assert_eq!(summen.len(), 1);
+                assert_eq!((summen[0].1, summen[0].2), (2.0, 2), "die Stücke werden zusammengezählt");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+                let (wurzel, console) = aufbauen("spanne-knapp", vec![antwort(), antwort()]);
+                console.kosten(anfang, anfang + Console::<Netzattrappe>::SPANNE, None).expect("kosten");
+                assert_eq!(console.anfrage.gesuche().len(), 1, "genau 30 Tage bleiben eine Abfrage");
+                console.kosten(ende, anfang, None).expect("leer");
+                assert_eq!(console.anfrage.gesuche().len(), 1, "ohne Zeitraum keine Abfrage");
                 fs::remove_dir_all(&wurzel).expect("aufräumen");
             }
 
@@ -13392,6 +13459,61 @@ pub(crate) mod tests {
                 for aufbau in [a, b, c, d, e] {
                     fs::remove_dir_all(&aufbau.wurzel).expect("aufräumen");
                 }
+            }
+
+            #[test]
+            fn heilen_haengende_einschaetzung_baut_ohne_sie_und_gegenprobe() {
+                let mut a = aufbau("lauf-heilen-prueft", &[], &auftrag("prüft", ""));
+                a.lauf.heilen();
+                let eintrag = feld(&zustand(&a, "chat"), "auftrag");
+                assert!(eintrag.contains("\"status\": \"neu\""), "{eintrag}");
+                assert!(eintrag.contains("\"einschaetzung\": {\"status\": \"gescheitert\", \"grund\": \"Die Einschätzung wurde unterbrochen.\"}"), "{eintrag}");
+                assert!(tagebuch(&a).contains("Einschätzung hing, der Auftrag wird ohne sie gebaut") && tagebuch(&a).contains("freigegeben, wird beim nächsten grünen Lauf geplant und gebaut"));
+                let mut b = aufbau("lauf-heilen-eingeschaetzt", &[], &auftrag("eingeschätzt", ""));
+                b.lauf.heilen();
+                assert!(feld(&zustand(&b, "chat"), "auftrag").contains("\"status\": \"neu\""), "eingeschätzt wird sofort freigegeben");
+                let jung = auftrag("prüft", "").replace("1796800000.0", "1796807700.0");
+                let mut c = aufbau("lauf-heilen-jung-prueft", &[], &jung);
+                c.lauf.heilen();
+                assert!(feld(&zustand(&c, "chat"), "auftrag").contains("\"status\": \"prüft\"") && tagebuch(&c).is_empty(), "unter einer Stunde wird eine laufende Einschätzung nicht angefasst");
+                let mut d = aufbau("lauf-heilen-baut", &[], &auftrag("baut", ""));
+                d.lauf.heilen();
+                assert!(feld(&zustand(&d, "chat"), "auftrag").contains("\"status\": \"baut\"") && tagebuch(&d).is_empty(), "andere Stände bleiben unberührt");
+                for aufbau in [a, b, c, d] {
+                    fs::remove_dir_all(&aufbau.wurzel).expect("aufräumen");
+                }
+            }
+
+            #[test]
+            fn gescheiterte_reparatur_ohne_auftrag_wird_wieder_versucht_und_gegenprobe() {
+                let mut a = aufbau("lauf-reparatur-ohne-auftrag", &[], "{\"chat\": {\"code\": 1}}");
+                a.lauf.melden(&json("{\"projekt\": \"chat\", \"ok\": false, \"auftrag\": \"\", \"grund\": \"rot\"}"));
+                let eintrag = zustand(&a, "chat");
+                assert_eq!((feld(&eintrag, "ki_offen"), feld(&eintrag, "code")), ("true".to_owned(), "1".to_owned()), "der Eintrag bleibt, ki_offen kommt dazu");
+                let mut b = aufbau("lauf-reparatur-mit-auftrag", &[], "{\"chat\": {\"code\": 1}}");
+                b.lauf.melden(&json("{\"projekt\": \"chat\", \"ok\": false, \"auftrag\": \"a1\", \"grund\": \"rot\"}"));
+                assert_eq!(feld(&zustand(&b, "chat"), "ki_offen"), "fehlt", "mit Auftrag gilt die Rückmeldung dem Auftrag");
+                b.lauf.melden(&json("{\"projekt\": \"fremd\", \"ok\": false, \"auftrag\": \"\", \"grund\": \"rot\"}"));
+                assert_eq!(feld(&zustand(&b, "fremd"), "ki_offen"), "fehlt", "unbekannte Projekte werden nicht angelegt");
+                for aufbau in [a, b] {
+                    fs::remove_dir_all(&aufbau.wurzel).expect("aufräumen");
+                }
+            }
+
+            #[test]
+            fn lauf_aendert_den_zustand_nur_frisch_gelesen_und_gegenprobe() {
+                let mut a = aufbau("lauf-frisch", &[], "{}");
+                a.lauf.speichern("chat", json("{\"code\": 1}"));
+                let datei = a.wurzel.join("srv/pruef/strecke/zustand.json");
+                let mut anderer = crate::Zustand::oeffnen(&datei);
+                anderer.setzen("rep", json("{\"code\": 0}")).expect("fremder Schreiber");
+                anderer.setzen("chat", json("{\"code\": 1, \"ki_offen\": true}")).expect("fremder Schreiber");
+                assert_eq!(feld(&a.lauf.eintrag("chat"), "ki_offen"), "true", "der Eintrag wird frisch aus der Datei gelesen");
+                a.lauf.sichern("chat", &json("{\"id\": \"a1\"}"));
+                let eintrag = zustand(&a, "chat");
+                assert_eq!((feld(&eintrag, "ki_offen"), feld(&eintrag, "auftrag")), ("true".to_owned(), "{\"id\": \"a1\"}".to_owned()), "fremde Änderung bleibt beim Sichern");
+                assert_eq!(feld(&zustand(&a, "rep"), "code"), "0", "ein Eintrag eines anderen Schreibers geht nicht verloren");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
             }
 
             #[test]
