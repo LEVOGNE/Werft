@@ -1187,22 +1187,9 @@ impl<P: Prozess, A: Anfrage> Lage<P, A> {
         Some((Uhr::tage(jahr, monat, tag) * Uhr::TAG + stunde * 3_600 + minute * 60 - versatz) as f64 + sekunden)
     }
 
-    fn kassenzeit(tage: i64) -> String {
-        Uhr::isominute(tage, 0)
-    }
-
     fn kassenlage(&self, kasse: &KiKasse, liste: &Projektliste) -> JsonWert {
         let JsonWert::Tafel(paare) = kasse.lage(liste) else { return JsonWert::Tafel(Vec::new()) };
-        let mut aus = Vec::with_capacity(paare.len() + 2);
-        for (name, wert) in paare {
-            let nach_monatstage = name == "monatstage";
-            aus.push((name, wert));
-            if nach_monatstage {
-                aus.push(("beginn".to_owned(), Self::text(&Self::kassenzeit(Uhr::monatsanfang(kasse.heute())))));
-                aus.push(("ende".to_owned(), Self::text(&Self::kassenzeit(kasse.monatsende()))));
-            }
-        }
-        JsonWert::Tafel(aus)
+        JsonWert::Tafel(paare)
     }
 
     fn ergebnis(eintrag: &JsonWert, laeuft: bool) -> &'static str {
@@ -1683,7 +1670,7 @@ impl<P: Prozess, A: Anfrage> Lage<P, A> {
     fn projekt(&self, projekt: &Projekt, liste: &Projektliste, zustand: &Zustand, console: &JsonWert, laeuft: bool, naechster: &str) -> JsonWert {
         let eintrag = JsonWert::Tafel(zustand.projekt(&projekt.kennung));
         let fehlt = projekt.broken();
-        let kasse = KiKasse::oeffnen(&self.kasse, &self.andere, &projekt.kennung, (self.jetzt)() as i64);
+        let kasse = KiKasse::oeffnen_nach(&self.kasse, &self.andere, &projekt.kennung, (self.jetzt)() as i64, liste);
         let buch = Kostenbuch::neu(Ort::KOSTENBUECHER.iter().map(|(_, datei)| self.ort(datei)).collect());
         let auftrag = eintrag.feld("auftrag");
         let warteschlange = Warteschlange::oeffnen(&self.ort(Ort::WARTESCHLANGE)).projekt(&projekt.kennung);
@@ -1916,7 +1903,7 @@ impl<P: Prozess, A: Anfrage> Lage<P, A> {
     }
 
     fn gesamtsicht(&self, liste: &Projektliste) -> JsonWert {
-        let kasse = KiKasse::oeffnen(&self.kasse, &self.andere, Projektliste::CHAT, (self.jetzt)() as i64);
+        let kasse = KiKasse::oeffnen_nach(&self.kasse, &self.andere, Projektliste::CHAT, (self.jetzt)() as i64, liste);
         let console = JsonLeser::datei_tafel::<Self>(&self.ort(Ort::CONSOLE)).map_or_else(|| Kostenbuch::tafel(vec![("fehler", Self::text(Self::CONSOLE_FEHLT))]), JsonWert::Tafel);
         let summe = kasse.gesamt();
         let verbraucht = kasse.echt(&console);
@@ -1936,7 +1923,7 @@ impl<P: Prozess, A: Anfrage> Lage<P, A> {
         let quoten = Modelltafel::QUOTEN.iter().map(|(modell, quote)| ((*modell).to_owned(), Self::ganz(*quote))).collect();
         let bauten = kasse.bauten().iter().map(|(_, zahl)| *zahl).fold(0_i64, i64::saturating_add);
         let (tag, uhrzeit, _) = liste.abrechnung();
-        let (beginn, ende) = kasse.zeitraum(liste);
+        let (beginn, ende) = kasse.zeitraum();
         let buch = Kostenbuch::neu(Ort::KOSTENBUECHER.iter().map(|(_, datei)| self.ort(datei)).collect());
         Kostenbuch::tafel(vec![
             ("budget", JsonWert::Komma(Projektliste::runden(liste.gesamt()))),
@@ -1992,7 +1979,7 @@ impl<P: Prozess, A: Anfrage> Lage<P, A> {
         let programm = Path::new(Ort::PROGRAMM).join("werft");
         let projekte: Vec<Projekt> = liste.projekte().iter().map(|(kennung, _)| Projekt::aus(&liste, kennung, &self.ort(Ort::PROJEKTE), &self.ort(Ort::REGELN), programm.clone())).collect();
         let sichten: Vec<JsonWert> = projekte.iter().map(|projekt| self.projekt(projekt, &liste, &zustand, &console, laeuft, &naechster)).collect();
-        let chat = KiKasse::oeffnen(&self.kasse, &self.andere, Projektliste::CHAT, jetzt as i64);
+        let chat = KiKasse::oeffnen_nach(&self.kasse, &self.andere, Projektliste::CHAT, jetzt as i64, &liste);
         let heute = chat.tag();
         let (mut tag, mut reparaturen) = (Vec::new(), 0_i64);
         for kasse in chat.kassen() {
@@ -5701,7 +5688,7 @@ pub(crate) mod tests {
                 crate::Projektliste::oeffnen(&datei)
             };
             let leer = crate::fundament::tests::ordner("abrechnung-kasse").join("fehlt.json");
-            let zeitraum = |zeit: i64, abrechnung: &str| crate::KiKasse::oeffnen(&leer, &[], "chat", zeit).zeitraum(&liste(abrechnung));
+            let zeitraum = |zeit: i64, abrechnung: &str| crate::KiKasse::oeffnen_nach(&leer, &[], "chat", zeit, &liste(abrechnung)).zeitraum();
             let paar = |beginn: &str, ende: &str| (beginn.to_owned(), ende.to_owned());
             let normal = r#"{"tag": 17, "uhrzeit": "10:19"}"#;
             assert_eq!(zeitraum(1_796_814_000, normal), paar("2026-11-17T10:19+01:00", "2026-12-17T10:19+01:00"));
@@ -5891,8 +5878,8 @@ pub(crate) mod tests {
             assert_eq!(Testlage::grob(59.0), "weniger als 1 min");
             assert_eq!(Testlage::grob(7_199.0), "119 min");
             assert_eq!(Testlage::grob(7_200.0), "2 h");
-            assert_eq!(Testlage::kassenzeit(crate::Uhr::monatsanfang(crate::Uhr::tage(2026, 6, 15))), "2026-06-01T00:00+02:00");
-            assert_eq!(Testlage::kassenzeit(crate::Uhr::tage(2027, 1, 1)), "2027-01-01T00:00+01:00");
+            assert_eq!(crate::Uhr::isominute(crate::Uhr::monatsanfang(crate::Uhr::tage(2026, 6, 15)), 0), "2026-06-01T00:00+02:00");
+            assert_eq!(crate::Uhr::isominute(crate::Uhr::tage(2027, 1, 1), 0), "2027-01-01T00:00+01:00");
             assert_eq!(Testlage::iso("2026-12-08T10:00:00.123456+00:00"), Some(1_796_724_000.123_456));
             assert_eq!(Testlage::iso("2026-12-08T11:00:00+01:00"), Some(1_796_724_000.0));
             assert_eq!(Testlage::iso("2026-12-08T10:00:00Z"), Some(1_796_724_000.0));

@@ -2230,7 +2230,7 @@ pub(crate) mod tests {
                     assert!(wert.is_finite() && wert >= 0.0, "Runde {runde}: {wert}");
                 }
                 assert!(kasse.echt(&wert(&mut dice, 0)) >= kasse.gesamt(), "Runde {runde}");
-                assert!(matches!(kasse.lage(&liste), JsonWert::Tafel(paare) if paare.len() == 13));
+                assert!(matches!(kasse.lage(&liste), JsonWert::Tafel(paare) if paare.len() == 15));
                 let _ = kasse.sperre(&liste, &wert(&mut dice, 0), dice.bis(2) == 0);
                 let betrag = dice.bis(100_000) as f64 / 10_000.0;
                 let reparatur = dice.bis(2) == 0;

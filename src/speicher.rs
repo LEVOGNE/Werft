@@ -681,6 +681,7 @@ pub(crate) struct KiKasse {
     pub(crate) zeit: i64,
     pub(crate) daten: JsonWert,
     pub(crate) andere: Vec<JsonWert>,
+    pub(crate) abrechnung: (i64, i64),
 }
 
 #[cfg_attr(not(test), expect(dead_code))]
@@ -693,16 +694,38 @@ impl KiKasse {
     pub(crate) fn fuer(ort: &Ort, konto: &str) -> Self {
         let datei = ort.kasse();
         let andere: Vec<PathBuf> = Ort::KASSEN.iter().map(|(_, kasse)| Ort::fest(kasse)).filter(|kasse| *kasse != datei).map(Path::to_path_buf).collect();
-        Self::oeffnen(datei, &andere, konto, Uhr::jetzt() as i64)
+        Self::oeffnen_nach(datei, &andere, konto, Uhr::jetzt() as i64, &Projektliste::laden())
     }
 
     pub(crate) fn oeffnen(datei: &Path, andere: &[PathBuf], konto: &str, zeit: i64) -> Self {
-        let monat = Uhr::monattext(Uhr::ortstag(zeit));
-        Self { konto: konto.to_owned(), datei: datei.to_path_buf(), zeit, daten: Self::laden(datei, &monat), andere: andere.iter().map(|quelle| Self::laden(quelle, &monat)).collect() }
+        Self::oeffnen_mit(datei, andere, konto, zeit, (1, 0))
     }
 
-    pub(crate) fn laden(datei: &Path, monat: &str) -> JsonWert {
-        let daten = JsonWert::Tafel(JsonLeser::datei_tafel::<Self>(datei).unwrap_or_default());
+    pub(crate) fn oeffnen_nach(datei: &Path, andere: &[PathBuf], konto: &str, zeit: i64, liste: &Projektliste) -> Self {
+        let (tag, _, sekunde) = liste.abrechnung();
+        Self::oeffnen_mit(datei, andere, konto, zeit, (tag, sekunde))
+    }
+
+    pub(crate) fn oeffnen_mit(datei: &Path, andere: &[PathBuf], konto: &str, zeit: i64, abrechnung: (i64, i64)) -> Self {
+        let mut kasse = Self { konto: konto.to_owned(), datei: datei.to_path_buf(), zeit, daten: JsonWert::Nichts, andere: Vec::new(), abrechnung };
+        kasse.daten = kasse.lesen(datei);
+        kasse.andere = andere.iter().map(|quelle| kasse.lesen(quelle)).collect();
+        kasse
+    }
+
+    pub(crate) fn lesen(&self, datei: &Path) -> JsonWert {
+        let kalender = Uhr::monattext(self.heute());
+        let uebernehmen = kalender != self.monat() && self.zeitraum_beginn() <= Uhr::mitternacht(Uhr::monatsanfang(self.heute()));
+        Self::laden(datei, &self.monat(), uebernehmen.then_some(kalender.as_str()))
+    }
+
+    pub(crate) fn laden(datei: &Path, monat: &str, alt: Option<&str>) -> JsonWert {
+        let mut daten = JsonWert::Tafel(JsonLeser::datei_tafel::<Self>(datei).unwrap_or_default());
+        if let (Some(JsonWert::Text(gelesen)), Some(alt)) = (daten.feld("monat"), alt)
+            && gelesen == alt
+        {
+            daten.setzen("monat", JsonWert::Text(monat.to_owned()));
+        }
         let passt = matches!(daten.feld("monat"), Some(JsonWert::Text(gelesen)) if gelesen == monat) && matches!(daten.feld("konten"), Some(JsonWert::Tafel(_)));
         if passt { daten } else { Self::leere_kasse(monat) }
     }
@@ -720,7 +743,10 @@ impl KiKasse {
     }
 
     pub(crate) fn monat(&self) -> String {
-        Uhr::monattext(self.heute())
+        let (start, _) = self.zeitraum_tage();
+        let sekunde = self.abrechnung.1;
+        let (_, _, tag) = Uhr::datum(start);
+        if tag == 1 && sekunde == 0 { Uhr::monattext(start) } else { format!("{}T{:02}:{:02}", Uhr::tagtext(start), sekunde / 3_600, sekunde % 3_600 / 60) }
     }
 
     pub(crate) fn tag(&self) -> String {
@@ -728,23 +754,32 @@ impl KiKasse {
     }
 
     pub(crate) fn monatsende(&self) -> i64 {
-        Uhr::naechster_monat(self.heute())
+        self.zeitraum_tage().1
     }
 
-    pub(crate) fn zeitraum(&self, liste: &Projektliste) -> (String, String) {
-        let (tag, _, sekunde) = liste.abrechnung();
+    pub(crate) fn zeitraum_tage(&self) -> (i64, i64) {
+        let (tag, sekunde) = self.abrechnung;
         let (jahr, monat, _) = Uhr::datum(self.heute());
         let mut start = Uhr::tage(jahr, monat, tag);
         if Uhr::wandzeit(start, sekunde).0 > self.zeit {
             start = Uhr::tage(jahr, monat - 1, tag);
         }
         let (jahr, monat, _) = Uhr::datum(start);
-        (Uhr::isominute(start, sekunde), Uhr::isominute(Uhr::tage(jahr, monat + 1, tag), sekunde))
+        (start, Uhr::tage(jahr, monat + 1, tag))
+    }
+
+    pub(crate) fn zeitraum_beginn(&self) -> i64 {
+        Uhr::wandzeit(self.zeitraum_tage().0, self.abrechnung.1).0
+    }
+
+    pub(crate) fn zeitraum(&self) -> (String, String) {
+        let (start, ende) = self.zeitraum_tage();
+        (Uhr::isominute(start, self.abrechnung.1), Uhr::isominute(ende, self.abrechnung.1))
     }
 
     pub(crate) fn wochenstart(&self) -> i64 {
         let heute = self.heute();
-        (heute - Uhr::wochentag(heute)).max(Uhr::monatsanfang(heute))
+        (heute - Uhr::wochentag(heute)).max(self.zeitraum_tage().0)
     }
 
     pub(crate) fn wochenende(&self) -> i64 {
@@ -769,7 +804,7 @@ impl KiKasse {
     pub(crate) fn buchen_um(&mut self, zeit: i64, betrag: f64, reparatur: bool) -> io::Result<()> {
         self.zeit = zeit;
         let _sperre = self.sperren()?;
-        self.daten = Self::laden(&self.datei, &self.monat());
+        self.daten = self.lesen(&self.datei);
         let heute = self.tag();
         let Some(konten) = self.daten.feld_mut("konten") else {
             return Err(io::Error::other("Kasse ohne Konten"));
@@ -812,7 +847,7 @@ impl KiKasse {
 
     pub(crate) fn streichen(&mut self) -> io::Result<()> {
         let _sperre = self.sperren()?;
-        self.daten = Self::laden(&self.datei, &self.monat());
+        self.daten = self.lesen(&self.datei);
         let Some(JsonWert::Tafel(konten)) = self.daten.feld_mut("konten") else { return Ok(()) };
         let Some(stelle) = konten.iter().position(|(name, _)| *name == self.konto) else { return Ok(()) };
         if matches!(konten.remove(stelle).1, JsonWert::Nichts) {
@@ -953,7 +988,9 @@ impl KiKasse {
             ("rest", komma(Self::positiv(self.budget(liste) - self.monat_kosten(None)))),
             ("resttage", ganz((ende - heute).max(1))),
             ("datum", JsonWert::Text(self.tag())),
-            ("monatstage", ganz(ende - Uhr::monatsanfang(heute))),
+            ("monatstage", ganz(ende - self.zeitraum_tage().0)),
+            ("beginn", JsonWert::Text(self.zeitraum().0)),
+            ("ende", JsonWert::Text(self.zeitraum().1)),
             ("wochentage", ganz(self.wochenende() - start)),
             ("wochenrest", ganz((ende - start).max(1))),
         ];
@@ -989,7 +1026,7 @@ impl KiKasse {
 
     pub(crate) fn bau_zaehlen(&mut self, modell: &str) -> io::Result<()> {
         let _sperre = self.sperren()?;
-        self.daten = Self::laden(&self.datei, &self.monat());
+        self.daten = self.lesen(&self.datei);
         let Some(konten) = self.daten.feld_mut("konten") else {
             return Err(io::Error::other("Kasse ohne Konten"));
         };
@@ -2588,6 +2625,37 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn kikasse_gilt_im_eigenen_abrechnungszeitraum_wie_python() {
+            let (ordner, eigen, andere) = kassen("kasse-zeitraum", ANDERE);
+            let reset = (17, 10 * 3_600 + 19 * 60);
+            let im_zeitraum = KiKasse::oeffnen_mit(&eigen, &andere, "beispiel", MITTWOCH, reset);
+            assert_eq!(im_zeitraum.monat(), "2026-11-17T10:19", "der Schlüssel der Kasse ist der Beginn des Zeitraums");
+            assert_eq!(im_zeitraum.zeitraum_tage(), (Uhr::tage(2026, 11, 17), Uhr::tage(2026, 12, 17)));
+            assert_eq!(im_zeitraum.monatsende(), Uhr::tage(2026, 12, 17), "Tagesgeld und Wochengeld rechnen bis zum Reset, nicht bis zum Monatsende");
+            assert_eq!(im_zeitraum.wochenstart(), Uhr::tage(2026, 12, 7));
+            assert_eq!(konten(&im_zeitraum.daten).len(), 3, "eine Kasse des Kalendermonats gilt weiter, solange der Zeitraum davor begann");
+            assert!(
+                JsonSchreiber::ZEILE
+                    .text(&im_zeitraum.lage(&Projektliste::oeffnen(&ordner.join("fehlt.json"))))
+                    .contains(r#""monatstage": 30, "beginn": "2026-11-17T10:19+01:00", "ende": "2026-12-17T10:19+01:00""#)
+            );
+            let neu_im_zeitraum = KiKasse::oeffnen_mit(&eigen, &andere, "beispiel", MITTWOCH + 11 * 86_400, reset);
+            assert_eq!(neu_im_zeitraum.monat(), "2026-12-17T10:19");
+            assert_eq!(konten(&neu_im_zeitraum.daten).len(), 0, "ein neuer Zeitraum beginnt mit leerer Kasse");
+            assert_eq!(konten(&neu_im_zeitraum.andere[0]).len(), 0, "auch die anderen Kassen");
+            assert_eq!(neu_im_zeitraum.wochenstart(), Uhr::tage(2026, 12, 17), "die Woche beginnt nie vor dem Zeitraum");
+            assert_eq!(neu_im_zeitraum.monatsende(), Uhr::tage(2027, 1, 17));
+            let kalender = KiKasse::oeffnen_mit(&eigen, &andere, "beispiel", MITTWOCH + 11 * 86_400, (1, 0));
+            assert_eq!((kalender.monat().as_str(), konten(&kalender.daten).len()), ("2026-12", 3), "gegenprobe: ohne eigenen Reset gilt der Kalendermonat");
+            assert_eq!(kalender.wochenstart(), Uhr::tage(2026, 12, 14));
+            let mut buchung = KiKasse::oeffnen_mit(&eigen, &andere, "beispiel", MITTWOCH + 11 * 86_400, reset);
+            buchung.buchen_um(MITTWOCH + 11 * 86_400, 1.0, false).expect("buchen");
+            let gespeichert = fs::read_to_string(&eigen).expect("Kasse");
+            assert!(gespeichert.contains(r#""monat": "2026-12-17T10:19""#), "{gespeichert}");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
         fn kikasse_wechselt_den_monat_nach_berliner_zeit() {
             let (ordner, eigen, andere) = kassen("kasse-monat", ANDERE);
             let silvester = Uhr::tage(2027, 1, 1) * 86_400 - 3_600;
@@ -2648,42 +2716,42 @@ pub(crate) mod tests {
                 (
                     "beispiel",
                     MITTWOCH,
-                    r#"{"teilung": "woche", "budget": 25.0, "monat": 5.14, "heute": 2.69, "tagesgeld": 0.98, "woche": 4.39, "wochengeld": 6.79, "rest": 19.86, "resttage": 23, "datum": "2026-12-09", "monatstage": 31, "wochentage": 7, "wochenrest": 25}"#,
+                    r#"{"teilung": "woche", "budget": 25.0, "monat": 5.14, "heute": 2.69, "tagesgeld": 0.98, "woche": 4.39, "wochengeld": 6.79, "rest": 19.86, "resttage": 23, "datum": "2026-12-09", "monatstage": 31, "beginn": "2026-12-01T00:00+01:00", "ende": "2027-01-01T00:00+01:00", "wochentage": 7, "wochenrest": 25}"#,
                 ),
                 (
                     "chat",
                     MITTWOCH,
-                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 9.5, "tagesgeld": 0.43, "woche": 9.5, "wochengeld": 2.8, "rest": 0.5, "resttage": 23, "datum": "2026-12-09", "monatstage": 31, "wochentage": 7, "wochenrest": 25}"#,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 9.5, "tagesgeld": 0.43, "woche": 9.5, "wochengeld": 2.8, "rest": 0.5, "resttage": 23, "datum": "2026-12-09", "monatstage": 31, "beginn": "2026-12-01T00:00+01:00", "ende": "2027-01-01T00:00+01:00", "wochentage": 7, "wochenrest": 25}"#,
                 ),
                 (
                     "ölmühle",
                     MITTWOCH,
-                    r#"{"teilung": "tag", "budget": 0.0, "monat": 0.0, "heute": 0.0, "tagesgeld": 0.0, "woche": 0.0, "wochengeld": 0.0, "rest": 0.0, "resttage": 23, "datum": "2026-12-09", "monatstage": 31, "wochentage": 7, "wochenrest": 25}"#,
+                    r#"{"teilung": "tag", "budget": 0.0, "monat": 0.0, "heute": 0.0, "tagesgeld": 0.0, "woche": 0.0, "wochengeld": 0.0, "rest": 0.0, "resttage": 23, "datum": "2026-12-09", "monatstage": 31, "beginn": "2026-12-01T00:00+01:00", "ende": "2027-01-01T00:00+01:00", "wochentage": 7, "wochenrest": 25}"#,
                 ),
                 (
                     "chat",
                     1_764_633_600,
-                    r#"{"teilung": "tag", "budget": 10.0, "monat": 0.0, "heute": 0.0, "tagesgeld": 0.33, "woche": 0, "wochengeld": 2.26, "rest": 10.0, "resttage": 30, "datum": "2025-12-02", "monatstage": 31, "wochentage": 7, "wochenrest": 31}"#,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 0.0, "heute": 0.0, "tagesgeld": 0.33, "woche": 0, "wochengeld": 2.26, "rest": 10.0, "resttage": 30, "datum": "2025-12-02", "monatstage": 31, "beginn": "2025-12-01T00:00+01:00", "ende": "2026-01-01T00:00+01:00", "wochentage": 7, "wochenrest": 31}"#,
                 ),
                 (
                     "chat",
                     1_796_122_800,
-                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 0.0, "tagesgeld": 0.02, "woche": 0, "wochengeld": 0.1, "rest": 0.5, "resttage": 31, "datum": "2026-12-01", "monatstage": 31, "wochentage": 6, "wochenrest": 31}"#,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 0.0, "tagesgeld": 0.02, "woche": 0, "wochengeld": 0.1, "rest": 0.5, "resttage": 31, "datum": "2026-12-01", "monatstage": 31, "beginn": "2026-12-01T00:00+01:00", "ende": "2027-01-01T00:00+01:00", "wochentage": 6, "wochenrest": 31}"#,
                 ),
                 (
                     "chat",
                     1_798_455_600,
-                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 0.0, "tagesgeld": 0.12, "woche": 0, "wochengeld": 0.5, "rest": 0.5, "resttage": 4, "datum": "2026-12-28", "monatstage": 31, "wochentage": 4, "wochenrest": 4}"#,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 0.0, "tagesgeld": 0.12, "woche": 0, "wochengeld": 0.5, "rest": 0.5, "resttage": 4, "datum": "2026-12-28", "monatstage": 31, "beginn": "2026-12-01T00:00+01:00", "ende": "2027-01-01T00:00+01:00", "wochentage": 4, "wochenrest": 4}"#,
                 ),
                 (
                     "chat",
                     1_798_714_800,
-                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 0.0, "tagesgeld": 0.5, "woche": 0, "wochengeld": 0.5, "rest": 0.5, "resttage": 1, "datum": "2026-12-31", "monatstage": 31, "wochentage": 4, "wochenrest": 4}"#,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 9.5, "heute": 0.0, "tagesgeld": 0.5, "woche": 0, "wochengeld": 0.5, "rest": 0.5, "resttage": 1, "datum": "2026-12-31", "monatstage": 31, "beginn": "2026-12-01T00:00+01:00", "ende": "2027-01-01T00:00+01:00", "wochentage": 4, "wochenrest": 4}"#,
                 ),
                 (
                     "chat",
                     1_803_812_400,
-                    r#"{"teilung": "tag", "budget": 10.0, "monat": 0.0, "heute": 0.0, "tagesgeld": 10.0, "woche": 0, "wochengeld": 10.0, "rest": 10.0, "resttage": 1, "datum": "2027-02-28", "monatstage": 28, "wochentage": 7, "wochenrest": 7}"#,
+                    r#"{"teilung": "tag", "budget": 10.0, "monat": 0.0, "heute": 0.0, "tagesgeld": 10.0, "woche": 0, "wochengeld": 10.0, "rest": 10.0, "resttage": 1, "datum": "2027-02-28", "monatstage": 28, "beginn": "2027-02-01T00:00+01:00", "ende": "2027-03-01T00:00+01:00", "wochentage": 7, "wochenrest": 7}"#,
                 ),
             ];
             for (konto, zeit, erwartet) in python {

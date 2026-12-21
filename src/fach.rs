@@ -1352,7 +1352,8 @@ impl Kassenlage {
         let datei = ort(Ort::KASSE);
         let andere: Vec<PathBuf> = Ort::KASSEN.iter().map(|(_, kasse)| ort(kasse)).filter(|kasse| *kasse != datei).collect();
         let console = fs::read(ort(Ort::CONSOLE)).ok().and_then(|roh| JsonLeser::lesen(&roh).ok()).unwrap_or(JsonWert::Tafel(Vec::new()));
-        Self { kasse: KiKasse::oeffnen(&datei, &andere, kennung, zeit), liste: Projektliste::oeffnen(&ort(Ort::PROJEKTLISTE)), console }
+        let liste = Projektliste::oeffnen(&ort(Ort::PROJEKTLISTE));
+        Self { kasse: KiKasse::oeffnen_nach(&datei, &andere, kennung, zeit, &liste), liste, console }
     }
 
     pub(crate) fn sperre(&self, reparatur: bool) -> Option<String> {
@@ -3321,13 +3322,24 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
         }
     }
 
-    pub(crate) fn momentaufnahme(&mut self, projekt: &Projekt, voll: bool) {
+    pub(crate) fn momentaufnahme(&mut self, projekt: &Projekt, voll: bool, roadmap: bool) {
         let mut lage = self.lage(&projekt.kennung);
         let aufnahme = Momentaufnahme { ordner: self.ki.orte.moment.clone() };
         if let Err(grund) = aufnahme.aufnehmen(&self.ki, &self.tagebuch, projekt, voll, &mut lage) {
             Self::fehler("momentaufnahme", &projekt.kennung, &grund);
         }
-        self.roadmap_pflegen(projekt, false);
+        if roadmap {
+            self.roadmap_pflegen(projekt, false);
+        }
+    }
+
+    pub(crate) fn letzter_teil(laufend: Option<&JsonWert>) -> bool {
+        let Some(laufend) = laufend else { return true };
+        let teile = match laufend.feld("teile") {
+            Some(JsonWert::Liste(teile)) => i64::try_from(teile.len()).unwrap_or(i64::MAX),
+            _ => 0,
+        };
+        Momentaufnahme::ganz(laufend.feld("aktuell"), 0) >= teile.saturating_sub(1)
     }
 
     pub(crate) fn roadmap_pflegen(&mut self, projekt: &Projekt, erzwingen: bool) {
@@ -3517,7 +3529,7 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
             self.eintragen("moment", &format!("neuer Stand ließ sich nicht holen: {grund}"), &kennung);
         }
         vormerken("zählen");
-        self.momentaufnahme(&projekt, true);
+        self.momentaufnahme(&projekt, true, true);
     }
 
     pub(crate) fn ziel(roh: Option<&JsonWert>) -> JsonWert {
@@ -3579,10 +3591,9 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
         self.sichern(&kennung, &auftrag);
         let empfehlung = ergebnis.feld("empfehlung").map_or_else(|| "–".to_owned(), |wert| Self::wort(Some(wert)));
         let konflikt = if Self::wahr(ergebnis.feld("konflikte")) { ", Regelkonflikt" } else { "" };
-        self.eintragen("auftrag", &format!("eingeschätzt: Empfehlung {empfehlung}{konflikt}"), &kennung);
-        if sofort && Self::wort(ergebnis.feld("status")) != "gescheitert" {
-            self.auftrag_freigeben(&Auswertung::tafel(vec![("projekt", Self::text(&kennung))]));
-        }
+        let gescheitert = if Self::wort(ergebnis.feld("status")) == "gescheitert" { ", Einschätzung gescheitert, es wird trotzdem gebaut" } else { "" };
+        self.eintragen("auftrag", &format!("eingeschätzt: Empfehlung {empfehlung}{konflikt}{gescheitert}"), &kennung);
+        self.auftrag_freigeben(&Auswertung::tafel(vec![("projekt", Self::text(&kennung)), ("regeln", JsonWert::Wahrheit(true))]));
     }
 
     pub(crate) fn auftrag_freigeben(&mut self, brief: &JsonWert) {
@@ -3653,7 +3664,19 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
             Some(JsonWert::Liste(teile)) => teile.iter().filter_map(|teil| teil.feld("version").filter(|version| KiKasse::wahr(version)).map(|version| Self::wort(Some(version)))).collect(),
             _ => Vec::new(),
         };
-        let text = format!("{grund} Veröffentlicht: {}.", if versionen.is_empty() { "nichts".to_owned() } else { versionen.join(", ") });
+        let stand = match auftrag.feld("ziel") {
+            Some(ziel @ JsonWert::Tafel(_)) if KiKasse::wahr(ziel) => {
+                let (abschnitt, von) = (Momentaufnahme::ganz(ziel.feld("abschnitt"), 0), Momentaufnahme::ganz(ziel.feld("von"), 0));
+                format!(
+                    " Das ist Abschnitt {abschnitt} von {von} „{}“ im Endziel „{}“, {}.",
+                    Self::feldtext(ziel.feld("titel")),
+                    Self::feldtext(ziel.feld("name")),
+                    if abschnitt >= von { "das Endziel ist damit erreicht" } else { "das Endziel ist noch nicht erreicht" }
+                )
+            }
+            _ => String::new(),
+        };
+        let text = format!("{grund}{stand} Veröffentlicht: {}.", if versionen.is_empty() { "nichts".to_owned() } else { versionen.join(", ") });
         self.eintragen("auftrag", &format!("{status}: {text}"), &projekt.kennung);
         self.melder.senden(&format!("Tower: Auftrag {} {status}", projekt.titel()), &text, "default", "tada");
         let mut lage = self.lage(&projekt.kennung);
@@ -3689,8 +3712,9 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
         }
         if Self::wahr(brief.feld("ok")) {
             let projekt = self.projekt(&kennung);
+            let letzter = Self::letzter_teil(self.auftrag(&kennung).1.as_ref());
             match projekt.holen_mit(&self.ki.git(&projekt.ordner)) {
-                Ok(_) => self.momentaufnahme(&projekt, false),
+                Ok(_) => self.momentaufnahme(&projekt, false, letzter),
                 Err(fehler) => Self::fehler("momentaufnahme nach Veröffentlichung", &kennung, &fehler.to_string()),
             }
         }
@@ -3893,7 +3917,7 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
         }
         self.speichern(&kennung, eintrag);
         if code != -3 {
-            self.momentaufnahme(projekt, false);
+            self.momentaufnahme(projekt, false, true);
         }
         let dauer = Uhr::dauer(sekunden);
         self.eintragen("lauf", &format!("{}, Code {code}, Dauer {dauer}", if code == 0 { "grün" } else { "rot" }), &kennung);
@@ -12724,7 +12748,7 @@ pub(crate) mod tests {
             const GOLD_SCHLANGE: &str =
                 "{\n \"chat\": [\n  {\n   \"projekt\": \"chat\",\n   \"text\": \"Zweiter Auftrag für später\",\n   \"sofort\": true,\n   \"zeit\": 1796807730.5,\n   \"ziel\": null\n  }\n ]\n}";
             const GOLD_VERWORFEN: &str = "{\n \"chat\": {\n  \"erledigt\": [\n   {\n    \"id\": \"eca2960265\",\n    \"text\": \"Baue eine Suche für den Chat bitte\",\n    \"zeit\": 1796807730.5,\n    \"status\": \"verworfen\",\n    \"teile\": [],\n    \"weggelassen\": [],\n    \"grund\": \"Nach der Einschätzung verworfen.\",\n    \"ziel\": {\n     \"name\": \"Suche\",\n     \"abschnitt\": 2,\n     \"von\": 5,\n     \"titel\": \"Teil zwei\"\n    },\n    \"einschaetzung\": {\n     \"vorhanden\": \"nein\",\n     \"aufwand\": \"klein\",\n     \"empfehlung\": \"bauen\",\n     \"titel\": \"Suche\",\n     \"wo\": \"\",\n     \"nutzen\": \"Finden.\",\n     \"risiko\": \"Gering.\",\n     \"grund\": \"Nützlich.\",\n     \"besser\": \"\",\n     \"konflikte\": [],\n     \"status\": \"fertig\",\n     \"kosten\": 0.123\n    },\n    \"ende\": 1796807730.5\n   }\n  ]\n }\n}";
-            const GOLD_TAGEBUCH: &str = "{\"zeit\": 1796807730.5, \"art\": \"auftrag\", \"projekt\": \"chat\", \"text\": \"wird eingeschätzt: Baue eine Suche für den Chat bitte\"}\n{\"zeit\": 1796807730.5, \"art\": \"auftrag\", \"projekt\": \"chat\", \"text\": \"eingeschätzt: Empfehlung bauen\"}\n{\"zeit\": 1796807730.5, \"art\": \"auftrag\", \"projekt\": \"chat\", \"text\": \"in die Warteschlange gestellt (Platz 1): Zweiter Auftrag für später\"}\n{\"zeit\": 1796807730.5, \"art\": \"auftrag\", \"projekt\": \"chat\", \"text\": \"nach der Einschätzung verworfen\"}\n";
+            const GOLD_TAGEBUCH: &str = "{\"zeit\": 1796807730.5, \"art\": \"auftrag\", \"projekt\": \"chat\", \"text\": \"wird eingeschätzt: Baue eine Suche für den Chat bitte\"}\n{\"zeit\": 1796807730.5, \"art\": \"auftrag\", \"projekt\": \"chat\", \"text\": \"eingeschätzt: Empfehlung bauen\"}\n{\"zeit\": 1796807730.5, \"art\": \"auftrag\", \"projekt\": \"chat\", \"text\": \"freigegeben, wird beim nächsten grünen Lauf geplant und gebaut\"}\n{\"zeit\": 1796807730.5, \"art\": \"auftrag\", \"projekt\": \"chat\", \"text\": \"in die Warteschlange gestellt (Platz 1): Zweiter Auftrag für später\"}\n{\"zeit\": 1796807730.5, \"art\": \"auftrag\", \"projekt\": \"chat\", \"text\": \"nach der Einschätzung verworfen\"}\n";
 
             type Aufrufe = Rc<RefCell<Vec<Vec<String>>>>;
             type Antworten = Rc<RefCell<Vec<(Vec<String>, String)>>>;
@@ -12858,13 +12882,79 @@ pub(crate) mod tests {
             }
 
             #[test]
+            fn einschaetzung_baut_ohne_rueckfrage_und_uebernimmt_regelaenderungen() {
+                let konflikt = EINSCHAETZUNG.replace(
+                    "\"konflikte\": []",
+                    "\"konflikte\": [{\"regel\": \"Keine Kommentare im Code.\", \"warum\": \"Der Auftrag braucht welche.\", \"neu\": \"Kommentare nur an Schnittstellen.\"}]",
+                );
+                let mut a = aufbau("lauf-ohne-rueckfrage", &[(&konflikt, 0.1)], "{}");
+                a.lauf.annehmen(&json("{\"art\": \"bauen\", \"projekt\": \"chat\", \"text\": \"Baue eine Suche für den Chat bitte\"}"));
+                assert!(feld(&zustand(&a, "chat"), "auftrag").contains("\"status\": \"neu\""), "ohne Klick und ohne sofort-Flagge gebaut");
+                let regeln = lesen(&a, "srv/pruef/strecke/regeln/chat.md");
+                assert!(regeln.contains("- Kommentare nur an Schnittstellen.") && !regeln.contains("- Keine Kommentare im Code."), "{regeln}");
+                assert!(tagebuch(&a).contains("1 Regel für den Auftrag angepasst") && tagebuch(&a).contains("freigegeben, wird beim nächsten grünen Lauf geplant und gebaut"));
+                let mut b = aufbau("lauf-ohne-konflikt", &[(EINSCHAETZUNG, 0.1)], "{}");
+                b.lauf.annehmen(&json("{\"art\": \"bauen\", \"projekt\": \"chat\", \"text\": \"Baue eine Suche für den Chat bitte\"}"));
+                assert_eq!(lesen(&b, "srv/pruef/strecke/regeln/chat.md"), REGELN, "Gegenprobe: ohne Konflikt bleiben die Regeln");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+                fs::remove_dir_all(&b.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn gescheiterte_einschaetzung_haelt_den_auftrag_nicht_an() {
+                let mut a = aufbau("lauf-einschaetzung-kaputt", &[("keine Einschätzung", 0.1)], "{}");
+                a.lauf.annehmen(&json("{\"art\": \"bauen\", \"projekt\": \"chat\", \"text\": \"Baue eine Suche für den Chat bitte\"}"));
+                let auftrag = feld(&zustand(&a, "chat"), "auftrag");
+                assert!(auftrag.contains("\"status\": \"neu\"") && auftrag.contains("\"status\": \"gescheitert\""), "{auftrag}");
+                assert!(tagebuch(&a).contains("eingeschätzt: Empfehlung –, Einschätzung gescheitert, es wird trotzdem gebaut"), "{}", tagebuch(&a));
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn abschlussmeldung_nennt_abschnitt_und_endziel() {
+                let antworten = [("Fertig.", 0.0), ("Fertig.", 0.0)];
+                let mut a = aufbau("lauf-abschluss", &antworten, "{}");
+                let projekt = a.lauf.projekt("chat");
+                let mitten =
+                    json("{\"id\": \"a1\", \"text\": \"Baue es\", \"teile\": [{\"version\": \"0.2.0\"}], \"ziel\": {\"name\": \"Suche\", \"abschnitt\": 2, \"von\": 5, \"titel\": \"Teil zwei\"}}");
+                a.lauf.beenden(&projekt, mitten, "fertig", "Alles gebaut.");
+                assert!(
+                    tagebuch(&a).contains("fertig: Alles gebaut. Das ist Abschnitt 2 von 5 „Teil zwei“ im Endziel „Suche“, das Endziel ist noch nicht erreicht. Veröffentlicht: 0.2.0."),
+                    "{}",
+                    tagebuch(&a)
+                );
+                let letzter = json("{\"id\": \"a2\", \"text\": \"Baue es\", \"teile\": [], \"ziel\": {\"name\": \"Suche\", \"abschnitt\": 5, \"von\": 5, \"titel\": \"Teil fünf\"}}");
+                a.lauf.beenden(&projekt, letzter, "fertig", "Alles gebaut.");
+                assert!(tagebuch(&a).contains("Das ist Abschnitt 5 von 5 „Teil fünf“ im Endziel „Suche“, das Endziel ist damit erreicht. Veröffentlicht: nichts."), "{}", tagebuch(&a));
+                let ohne = json("{\"id\": \"a3\", \"text\": \"Baue es\", \"teile\": []}");
+                a.lauf.beenden(&projekt, ohne, "abgebrochen", "Abgebrochen.");
+                assert!(tagebuch(&a).contains("abgebrochen: Abgebrochen. Veröffentlicht: nichts.\"}"), "Gegenprobe: ohne Endziel kein Abschnitt");
+                fs::remove_dir_all(&a.wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn roadmap_wird_nur_nach_dem_letzten_teil_neu_eingeschaetzt() {
+                let teile = |aktuell: i64, anzahl: usize| json(&format!("{{\"aktuell\": {aktuell}, \"teile\": [{}]}}", vec!["{}"; anzahl].join(", ")));
+                assert!(Lauf::<Kiattrappe, Prozessattrappe, Netzattrappe>::letzter_teil(None), "ohne Auftrag");
+                assert!(!Lauf::<Kiattrappe, Prozessattrappe, Netzattrappe>::letzter_teil(Some(&teile(0, 3))), "Teil 1 von 3");
+                assert!(!Lauf::<Kiattrappe, Prozessattrappe, Netzattrappe>::letzter_teil(Some(&teile(1, 3))), "Teil 2 von 3");
+                assert!(Lauf::<Kiattrappe, Prozessattrappe, Netzattrappe>::letzter_teil(Some(&teile(2, 3))), "Teil 3 von 3");
+                assert!(Lauf::<Kiattrappe, Prozessattrappe, Netzattrappe>::letzter_teil(Some(&teile(0, 1))), "einziger Teil");
+                assert!(Lauf::<Kiattrappe, Prozessattrappe, Netzattrappe>::letzter_teil(Some(&teile(0, 0))), "ohne Teile");
+            }
+
+            #[test]
             fn auftragsdatei_warteschlange_und_tagebuch_byte_fuer_byte_wie_python() {
                 let mut a = aufbau("lauf-gold", &[(EINSCHAETZUNG, 0.1234)], "{}");
                 a.lauf.annehmen(&json("{\"art\": \"bauen\", \"projekt\": \"chat\", \"text\": \"  Baue eine Suche für den Chat bitte \", \"ziel\": {\"name\": \"Suche\", \"abschnitt\": 2, \"von\": 5, \"titel\": \"Teil zwei\"}}"));
-                assert_eq!(lesen(&a, "srv/pruef/strecke/zustand.json"), GOLD_AUFTRAG);
+                assert_eq!(lesen(&a, "srv/pruef/strecke/zustand.json"), GOLD_AUFTRAG.replace("\"eingeschätzt\"", "\"neu\""), "nach der Einschätzung ohne Rückfrage freigegeben (2026-12-09)");
                 a.lauf.annehmen(&json("{\"projekt\": \"chat\", \"text\": \"Zweiter Auftrag für später\", \"sofort\": 1}"));
                 assert_eq!(lesen(&a, "srv/pruef/strecke/warteschlange.json"), GOLD_SCHLANGE);
                 assert_eq!(a.lauf.ki.ki.fragen().len(), 1, "die Warteschlange fragt die KI nicht");
+                let mut zurueck = a.lauf.auftrag("chat").1.expect("Auftrag");
+                zurueck.setzen("status", JsonWert::Text("eingeschätzt".into()));
+                a.lauf.sichern("chat", &zurueck);
+                assert_eq!(lesen(&a, "srv/pruef/strecke/zustand.json"), GOLD_AUFTRAG);
                 a.lauf.auftrag_verwerfen(&json("{\"projekt\": \"chat\"}"));
                 assert_eq!(lesen(&a, "srv/pruef/strecke/zustand.json"), GOLD_VERWORFEN);
                 assert_eq!(tagebuch(&a), GOLD_TAGEBUCH);
@@ -12954,10 +13044,7 @@ pub(crate) mod tests {
                 pruefung(&a, &[(0, "grün"), (0, "grün")]);
                 einwerfen(&a, 1, "{\"art\": \"bauen\", \"projekt\": \"rep\", \"text\": \"Baue eine Suche für das Repo bitte\"}");
                 a.lauf.wuensche(false);
-                assert!(feld(&zustand(&a, "rep"), "auftrag").contains("\"status\": \"eingeschätzt\""));
-                einwerfen(&a, 2, "{\"art\": \"auftrag-bauen\", \"projekt\": \"rep\"}");
-                a.lauf.wuensche(false);
-                assert!(feld(&zustand(&a, "rep"), "auftrag").contains("\"status\": \"neu\""));
+                assert!(feld(&zustand(&a, "rep"), "auftrag").contains("\"status\": \"neu\""), "nach der Einschätzung ohne Rückfrage freigegeben");
                 let projekt = a.lauf.projekt("rep");
                 a.lauf.bauen(&projekt);
                 let erster = feld(&zustand(&a, "rep"), "auftrag");

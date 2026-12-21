@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.41 (2026-12-21)
+
+- Die KI-Kasse rechnet jetzt im eigenen Abrechnungszeitraum der Projektliste statt im Kalendermonat, etwa ab dem 17. um 10:19 Uhr. Das gilt für Schlüssel, Tages- und Wochengeld, Wochenstart und die Übernahme alter Kassen.
+- Aufträge werden nach der Einschätzung sofort ohne Rückfrage gebaut, auch wenn die Einschätzung scheitert. Änderungen an den Regeln aus der Einschätzung werden übernommen.
+- Die Roadmap wird nach einer Veröffentlichung nur noch beim letzten Teil eines Auftrags neu eingeschätzt.
+- Die Abschlussmeldung nennt Abschnitt, Titel und Endziel und sagt, ob das Endziel erreicht ist.
+
 ## 0.1.40 (2026-12-21)
 
 - Der Server-Bereich (von `Admin` bis `TlsListener`) liegt jetzt in der eigenen Datei `src/server.rs`. `src/main.rs` enthält nur noch Schaltzentrale und Start.
