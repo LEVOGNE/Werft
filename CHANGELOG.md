@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.48 (2026-12-21)
+
+- Neue Anmeldeseite unter `/anmelden` mit Passkey. Nach der Einrichtung folgt die Anmeldung gleich.
+- Eilmeldungen erscheinen als Benachrichtigung. In der Leiste links lassen sie sich ein- und ausschalten.
+- Die Leiste links hat einen neuen Knopf „Abmelden“.
+- Die App lässt sich installieren: Das Manifest ist vollständig und der Service Worker `/sw.js` wird ausgeliefert.
+
 ## 0.1.47 (2026-12-21)
 
 - Neu: Grundlage für Web-Push-Eilmeldungen. Das VAPID-Schlüsselpaar wird bei der Einrichtung einmal angelegt und bleibt erhalten. Der Versand an Geräte folgt in einem späteren Schritt.

@@ -6,7 +6,7 @@ class Ordnung {
   static layers = { Foundation: 1, Storage: 2, Domain: 3, Language: 4, Interface: 5, Control: 6 };
   static command = /^[a-z][a-z0-9_]*\.[a-z]+$/;
   static sources = [
-    ['js', ['static/app.js', 'starter/app.js', 'strecke/seite/app.js']],
+    ['js', ['static/app.js', 'starter/app.js', 'strecke/seite/app.js', 'strecke/seite/sw.js']],
     ['py', ['main.py', 'server-python/main.py', 'strecke/strecke.py']],
     ['rk', ['src/fundament.rs', 'src/leser.rs', 'src/speicher.rs', 'src/fach.rs', 'src/server.rs', 'src/main.rs']],
     ['rs', ['server-rust/src/main.rs']],

@@ -3748,7 +3748,7 @@ dependencies = [
 
 [[package]]
 name = "werft"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "axum",
  "futures-util",

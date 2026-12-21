@@ -192,6 +192,11 @@ class Device extends Foundation {
     return Device.current;
   }
 
+  static get label() {
+    const { browser, os } = Device.info;
+    return `${Device.browserNames[browser]} auf ${Device.osNames[os]}`.slice(0, 40);
+  }
+
   static os(ua, touchPoints) {
     if (/iPad/.test(ua) || (/Macintosh/.test(ua) && touchPoints > 1 && !navigator.userAgentData)) return 'ipados';
     if (/iPhone|iPod/.test(ua)) return 'ios';
@@ -738,6 +743,20 @@ class Clipboard extends Foundation {
     }
     area.remove();
     return copied;
+  }
+}
+
+class Bytes extends Foundation {
+  static encode(buffer) {
+    let text = '';
+    for (const byte of new Uint8Array(buffer)) text += String.fromCharCode(byte);
+    return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  static decode(text) {
+    const plain = String(text).replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(plain.padEnd(Math.ceil(plain.length / 4) * 4, '='));
+    return Uint8Array.from(raw, (char) => char.charCodeAt(0)).buffer;
   }
 }
 
@@ -1365,6 +1384,8 @@ class View extends Interface {
   }
 
   leave() {}
+
+  refresh() {}
 }
 
 class Router extends Interface {
@@ -2097,6 +2118,251 @@ class Auth extends Interface {
   }
 }
 
+class Passkey extends Interface {
+  static path = '/anmelden';
+  static flag = 'passkey';
+  static missing = [404, 501];
+  static failed = 'Der Passkey konnte nicht verwendet werden.';
+  static messages = {
+    NotAllowedError: 'Die Anmeldung wurde abgebrochen.',
+    InvalidStateError: 'Dieses Gerät hat schon einen Passkey für die Werft.',
+    SecurityError: 'Die Adresse der Seite passt nicht zum Passkey.',
+    NotSupportedError: 'Dieses Gerät kann keinen Passkey anlegen.'
+  };
+
+  constructor(app) {
+    super();
+    this.app = app;
+    this.active = app.store.get(Passkey.flag, false) === true;
+  }
+
+  get available() {
+    return window.isSecureContext && typeof window.PublicKeyCredential === 'function' && Boolean(navigator.credentials);
+  }
+
+  get commands() {
+    return { 'anmeldung.abmelden': () => this.logout() };
+  }
+
+  static entry() {
+    const here = location.pathname + location.search;
+    return here === '/' || here.startsWith(Passkey.path) ? Passkey.path : `${Passkey.path}?ziel=${encodeURIComponent(here)}`;
+  }
+
+  static target(path) {
+    const target = Auth.target(path);
+    return target.startsWith(Passkey.path) ? '/' : target;
+  }
+
+  static clean(object) {
+    return Object.fromEntries(Object.entries(object).filter(([, value]) => value !== null && value !== undefined));
+  }
+
+  static known(list) {
+    return (list || []).map((item) => ({ ...item, id: Bytes.decode(item.id) }));
+  }
+
+  static request(options) {
+    const key = options.publicKey;
+    return Passkey.clean({ ...key, challenge: Bytes.decode(key.challenge), allowCredentials: Passkey.known(key.allowCredentials) });
+  }
+
+  static creation(options) {
+    const key = options.publicKey;
+    return Passkey.clean({ ...key, challenge: Bytes.decode(key.challenge), user: { ...key.user, id: Bytes.decode(key.user.id) }, excludeCredentials: Passkey.known(key.excludeCredentials) });
+  }
+
+  static credential(credential, response) {
+    return { id: credential.id, rawId: Bytes.encode(credential.rawId), type: credential.type, extensions: credential.getClientExtensionResults(), response };
+  }
+
+  static assertion(credential) {
+    const { authenticatorData, clientDataJSON, signature, userHandle } = credential.response;
+    return Passkey.credential(credential, {
+      authenticatorData: Bytes.encode(authenticatorData),
+      clientDataJSON: Bytes.encode(clientDataJSON),
+      signature: Bytes.encode(signature),
+      userHandle: userHandle ? Bytes.encode(userHandle) : null
+    });
+  }
+
+  static attestation(credential) {
+    const { attestationObject, clientDataJSON } = credential.response;
+    return Passkey.credential(credential, { attestationObject: Bytes.encode(attestationObject), clientDataJSON: Bytes.encode(clientDataJSON) });
+  }
+
+  remember(active) {
+    if (this.active === active) return;
+    this.active = active;
+    if (active) this.app.store.set(Passkey.flag, true);
+    else this.app.store.remove(Passkey.flag);
+  }
+
+  required() {
+    this.remember(true);
+    if (location.pathname.startsWith(Passkey.path)) return;
+    this.app.push.reset();
+    this.app.router.go(Passkey.entry(), { replace: true });
+  }
+
+  async ask(run) {
+    try {
+      const credential = await run();
+      if (!credential) throw new ApiError(0, 'passkey', Passkey.failed);
+      return credential;
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      const reason = error && error.name ? error.name : 'Error';
+      Passkey.log('abgebrochen', reason);
+      throw new ApiError(0, 'passkey', Passkey.messages[reason] || Passkey.failed);
+    }
+  }
+
+  async login() {
+    const begin = await this.app.api.post('/anmeldung/start', {}, { key: 'passkey-start' });
+    const credential = await this.ask(() => navigator.credentials.get({ publicKey: Passkey.request(begin.optionen) }));
+    await this.app.api.post('/anmeldung/ende', { ticket: begin.ticket, credential: Passkey.assertion(credential) }, { key: 'passkey-ende' });
+    this.remember(true);
+    Passkey.log('angemeldet');
+  }
+
+  async register(code) {
+    const begin = await this.app.api.post('/anmeldung/registrieren/start', { code, name: Device.label }, { key: 'passkey-registrieren-start' });
+    const credential = await this.ask(() => navigator.credentials.create({ publicKey: Passkey.creation(begin.optionen) }));
+    await this.app.api.post('/anmeldung/registrieren/ende', { ticket: begin.ticket, credential: Passkey.attestation(credential) }, { key: 'passkey-registrieren-ende' });
+    this.remember(true);
+    Passkey.log('registriert');
+  }
+
+  async logout() {
+    try {
+      await this.app.api.post('/anmeldung/abmelden', {}, { key: 'passkey-abmelden' });
+    } catch (error) {
+      if (!(error instanceof ApiError) || !Passkey.missing.includes(error.status)) throw error;
+      this.remember(false);
+      this.app.router.view.refresh();
+      return;
+    }
+    this.app.push.reset();
+    await this.app.router.go(Passkey.path, { replace: true });
+    this.app.ui.toast.show('Abgemeldet.', 'success');
+  }
+}
+
+class Eilmeldung extends Interface {
+  static worker = '/sw.js';
+  static failed = 'Die Eilmeldungen konnten nicht eingerichtet werden.';
+
+  constructor(app) {
+    super();
+    this.app = app;
+    this.key = null;
+    this.state = null;
+    this.checked = null;
+    this.busy = false;
+  }
+
+  get supported() {
+    return window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  }
+
+  get commands() {
+    return { 'eilmeldung.umschalten': (target) => this.toggle(target) };
+  }
+
+  reset() {
+    this.key = null;
+    this.state = null;
+    this.checked = null;
+  }
+
+  ready() {
+    if (!this.checked) this.checked = this.probe();
+    return this.checked;
+  }
+
+  async probe() {
+    if (!this.supported) return false;
+    try {
+      const { schluessel } = await this.app.api.post('/push/schluessel', {}, { key: 'push-schluessel' });
+      if (typeof schluessel !== 'string' || schluessel === '') return false;
+      this.key = schluessel;
+      await navigator.serviceWorker.register(Eilmeldung.worker, { scope: '/' });
+      const registration = await navigator.serviceWorker.ready;
+      const subscription = await registration.pushManager.getSubscription();
+      this.state = Boolean(subscription) && Notification.permission === 'granted';
+      if (this.state) await this.send(subscription);
+      Eilmeldung.log('bereit', this.state ? 'an' : 'aus');
+      return true;
+    } catch (error) {
+      this.state = null;
+      Eilmeldung.log('nicht angeboten', error instanceof ApiError ? `${error.status} ${error.code}` : String(error));
+      return false;
+    } finally {
+      const view = this.app.router.view;
+      if (view) view.refresh();
+    }
+  }
+
+  send(subscription) {
+    const { endpoint, keys } = subscription.toJSON();
+    return this.app.api.post('/push/abonnieren', { endpoint, keys, name: Device.label }, { key: 'push-abonnieren' });
+  }
+
+  async toggle(target) {
+    if (this.busy || this.state === null) return;
+    this.busy = true;
+    target.setAttribute('aria-busy', 'true');
+    try {
+      if (this.state) await this.off();
+      else await this.on();
+    } finally {
+      this.busy = false;
+      target.removeAttribute('aria-busy');
+    }
+  }
+
+  async subscribe(registration) {
+    const existing = await registration.pushManager.getSubscription();
+    if (existing) return existing;
+    try {
+      return await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: Bytes.decode(this.key) });
+    } catch (error) {
+      Eilmeldung.log('abo gescheitert', error && error.name ? error.name : String(error));
+      throw new ApiError(0, 'push', Eilmeldung.failed);
+    }
+  }
+
+  async on() {
+    const permission = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+    if (permission !== 'granted') {
+      this.app.ui.toast.show('Eilmeldungen sind im Browser nicht erlaubt. Bitte in den Einstellungen der Seite zulassen.', 'warning');
+      return;
+    }
+    const registration = await navigator.serviceWorker.ready;
+    await this.send(await this.subscribe(registration));
+    this.change(true);
+    this.app.ui.toast.show('Eilmeldungen sind an.', 'success');
+  }
+
+  async off() {
+    const registration = await navigator.serviceWorker.ready;
+    const subscription = await registration.pushManager.getSubscription();
+    if (subscription) {
+      await this.app.api.post('/push/abmelden', { endpoint: subscription.endpoint }, { key: 'push-abmelden' });
+      await subscription.unsubscribe();
+    }
+    this.change(false);
+    this.app.ui.toast.show('Eilmeldungen sind aus.', 'success');
+  }
+
+  change(state) {
+    this.state = state;
+    const view = this.app.router.view;
+    if (view) view.refresh();
+  }
+}
+
 class UI extends Interface {
   constructor(app) {
     super();
@@ -2266,7 +2532,20 @@ class TowerView extends View {
     document.addEventListener('visibilitychange', this.onVisible, { passive: true });
     if (document.visibilityState === 'visible') this.live.start();
     await this.load();
+    if (this.data) this.app.push.ready();
     return this.shell;
+  }
+
+  refresh() {
+    if (this.data) this.render();
+  }
+
+  access() {
+    const { push, passkey } = this.app;
+    return [
+      push.state === null ? null : Dom.el('button', { class: 'rail__item', type: 'button', dataset: { action: 'eilmeldung.umschalten' }, 'aria-pressed': String(push.state), text: push.state ? 'Eilmeldungen: an' : 'Eilmeldungen: aus' }),
+      passkey.active ? Dom.el('button', { class: 'rail__item', type: 'button', dataset: { action: 'anmeldung.abmelden' }, text: 'Abmelden' }) : null
+    ];
   }
 
   leave() {
@@ -2312,7 +2591,7 @@ class TowerView extends View {
     const project = projekte.find((item) => item.kennung === this.selected) || projekte[0] || null;
     const keys = project ? (tresor.projekte.find((item) => item.kennung === project.kennung) || { schluessel: [] }).schluessel : [];
     const gesamt = this.data.gesamt;
-    const stamp = JSON.stringify([projekte.map((item) => [item.kennung, item.titel]), project, keys, tresor.allgemein, gesamt], (key, value) => (key === 'live' ? undefined : value));
+    const stamp = JSON.stringify([projekte.map((item) => [item.kennung, item.titel]), project, keys, tresor.allgemein, gesamt, this.app.push.state, this.app.passkey.active], (key, value) => (key === 'live' ? undefined : value));
     if (stamp === this.drawn && this.pulse(project)) return;
     const typing = document.activeElement;
     if ((typing instanceof HTMLInputElement || typing instanceof HTMLTextAreaElement) && this.shell.contains(typing)) {
@@ -2343,6 +2622,7 @@ class TowerView extends View {
         ]);
       }),
       Dom.el('button', { class: 'rail__item rail__vault', type: 'button', dataset: { action: 'tresor.oeffnen' }, text: `Tresor${tresor.allgemein.every((item) => item.vorhanden && item.ok !== false) ? '' : ' !'}` }),
+      ...this.access(),
       this.health(this.data.tower)
     ]);
     this.current = project;
@@ -3791,6 +4071,46 @@ class LoginView extends View {
   }
 }
 
+class PasskeyView extends View {
+  get title() {
+    return 'Anmelden';
+  }
+
+  async build() {
+    const gate = this.app.passkey;
+    const target = Passkey.target(this.params.ziel);
+    if (!gate.available) {
+      return Dom.el('div', { class: 'stack narrow' }, [
+        Dom.el('h1', { class: 'page-title', text: 'Anmelden' }),
+        Dom.el('div', { class: 'alert alert--warning', role: 'alert' }, [Dom.el('p', { text: 'Dieses Gerät oder diese Adresse kann keine Passkeys verwenden. Bitte die Werft über https öffnen.' })])
+      ]);
+    }
+    const enter = Form.build([], { submit: 'Mit Passkey anmelden' });
+    new Form(enter, {
+      submit: async () => {
+        await gate.login();
+        await this.app.router.go(target, { replace: true });
+      }
+    });
+    const setup = Form.build([{ name: 'code', label: 'Einmaliger Code aus dem Terminal', required: true, max: 64, autocomplete: 'one-time-code' }], { submit: 'Passkey einrichten' });
+    new Form(setup, {
+      submit: async ({ code }) => {
+        await gate.register(code);
+        this.app.ui.toast.show('Passkey eingerichtet. Jetzt anmelden.', 'success');
+        await gate.login();
+        await this.app.router.go(target, { replace: true });
+      }
+    });
+    return Dom.el('div', { class: 'stack narrow' }, [
+      Dom.el('h1', { class: 'page-title', text: 'Anmelden' }),
+      enter,
+      Dom.el('h2', { class: 'section-title', text: 'Passkey einrichten' }),
+      Dom.el('p', { class: 'hint', text: 'Den Code gibt das Terminal des Towers mit „werft passkey-code“ aus. Er gilt kurz und nur einmal.' }),
+      setup
+    ]);
+  }
+}
+
 class AccountView extends View {
   get title() {
     return 'Konto';
@@ -4067,8 +4387,10 @@ class App extends Control {
     this.connection = new Connection(document.querySelector('[data-role="offline"]'));
     this.ui = new UI(this);
     this.auth = new Auth(this, document.querySelector('[data-role="account"]'));
+    this.passkey = new Passkey(this);
+    this.push = new Eilmeldung(this);
     this.schema = null;
-    this.api.onUnauthorized = () => this.auth.expired();
+    this.api.onUnauthorized = () => (this.auth.account ? this.auth.expired() : this.passkey.required());
     this.router = new Router(this, document.querySelector('[data-role="page"]'));
     this.routes();
   }
@@ -4080,11 +4402,12 @@ class App extends Control {
   routes() {
     this.router
       .add('/', TowerView)
+      .add(Passkey.path, PasskeyView)
       .missing(NotFoundView);
   }
 
   get commands() {
-    return { ...this.theme.commands, ...this.auth.commands };
+    return { ...this.theme.commands, ...this.auth.commands, ...this.passkey.commands, ...this.push.commands };
   }
 
   async resource(name) {
