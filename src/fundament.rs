@@ -290,8 +290,10 @@ impl Command {
         let Some((area, verb)) = name.split_once('.') else { return false };
         area.starts_with(|c: char| c.is_ascii_lowercase())
             && area.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            && !verb.is_empty()
-            && verb.chars().all(|c| c.is_ascii_lowercase())
+            && verb.starts_with(|c: char| c.is_ascii_lowercase())
+            && !verb.ends_with('_')
+            && !verb.contains("__")
+            && verb.chars().all(|c| c.is_ascii_lowercase() || c == '_')
     }
 }
 
@@ -823,6 +825,7 @@ impl Ort {
     pub(crate) const TRESORSTAND: &'static str = "/srv/auftrag/tresor.json";
     pub(crate) const CONSOLE: &'static str = "/srv/auftrag/console.json";
     pub(crate) const PROJEKTLISTE: &'static str = "/srv/seite/projekte.json";
+    pub(crate) const PASSKEYS: &'static str = "/srv/seite/passkeys.json";
     pub(crate) const STAND: &'static str = "/srv/auftrag/stand.json";
     pub(crate) const ARBEIT: &'static str = "/srv/freigabe/arbeit";
     pub(crate) const TRESOR: &'static str = "/srv/freigabe/.config/freigabe";
@@ -1721,6 +1724,7 @@ impl Part for Einstellungen {
         },
         Rule { text: "Die öffentliche Adresse ist eine https-Adresse ohne Pfad", holds: |einstellungen| einstellungen.leer_oder("oeffentlich", |text| Einstellungen::herkunft(text).is_some()) },
         Rule { text: "Die Proxy-Adresse ist eine IP-Adresse", holds: |einstellungen| einstellungen.leer_oder("proxy", |text| text.parse::<IpAddr>().is_ok()) },
+        Rule { text: "Die Relying-Party-ID ist ein Rechnername", holds: |einstellungen| einstellungen.leer_oder("rp_id", |text| Einstellungen::rechnername(&text.to_ascii_lowercase()).is_some()) },
     ];
 }
 
@@ -1806,6 +1810,13 @@ impl Einstellungen {
     pub(crate) fn oeffentlich(&self) -> Option<String> {
         match self.wert("oeffentlich") {
             Some(JsonWert::Text(text)) => Self::herkunft(text.trim()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn rp_id(&self) -> Option<String> {
+        match self.wert("rp_id") {
+            Some(JsonWert::Text(text)) => Self::rechnername(&text.trim().to_ascii_lowercase()),
             _ => None,
         }
     }
@@ -3930,10 +3941,10 @@ pub(crate) mod tests {
 
         #[test]
         fn befehlsnamen_folgen_bereich_verb() {
-            for name in ["auth.login", "projekt_2.lesen", "a.b"] {
+            for name in ["auth.login", "projekt_2.lesen", "a.b", "anmeldung.registrieren_start"] {
                 assert!(Command::named(name), "{name}");
             }
-            for name in ["", ".", "auth", "auth.", ".login", "Auth.login", "auth.Login", "2auth.login", "auth.log-in", "auth.login.neu", "auth.lögin"] {
+            for name in ["", ".", "auth", "auth.", ".login", "Auth.login", "auth.Login", "2auth.login", "auth.log-in", "auth.login.neu", "auth.lögin", "auth._login", "auth.login_", "auth.log__in"] {
                 assert!(!Command::named(name), "{name}");
             }
         }
@@ -4139,6 +4150,27 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn relying_party_id_hat_ihre_regel_gebrochen_und_erfuellt() {
+            let text = |wert: &str| JsonWert::Text(wert.into());
+            assert!(Einstellungen::standard().rp_id().is_none());
+            for (wert, kanonisch) in [("werft.example", "werft.example"), ("  Example.ORG ", "example.org"), ("localhost", "localhost")] {
+                let einstellungen = gemischt("rp_id", text(wert));
+                assert!(einstellungen.broken().is_empty(), "{wert}");
+                assert_eq!(einstellungen.rp_id().as_deref(), Some(kanonisch), "{wert}");
+            }
+            for leer in [text(""), text("  "), JsonWert::Nichts] {
+                let einstellungen = gemischt("rp_id", leer);
+                assert!(einstellungen.broken().is_empty() && einstellungen.rp_id().is_none());
+            }
+            for kaputt in ["https://werft.example", "werft.example:8443", "werft..example", "-werft.example", "werft example", "192.168.178.38/24", "wer\u{e4}ft.example"] {
+                let einstellungen = gemischt("rp_id", text(kaputt));
+                assert_eq!(einstellungen.broken(), vec!["Die Relying-Party-ID ist ein Rechnername"], "{kaputt}");
+                assert!(einstellungen.rp_id().is_none(), "{kaputt}");
+            }
+            assert_eq!(gemischt("rp_id", JsonWert::Liste(Vec::new())).broken(), vec!["Die Relying-Party-ID ist ein Rechnername"]);
+        }
+
+        #[test]
         fn herkunft_wird_bei_beliebigen_eingaben_ohne_panik_und_ist_idempotent() {
             const TEILE: &[&str] =
                 &["https://", "http://", "[", "]", ":", "/", "?", "#", "@", ".", "-", "werft", "Example", "443", "8443", "0", "65536", "::1", "2001:db8", " ", "\u{e4}", "\u{0}", "%", "x"];
@@ -4182,7 +4214,13 @@ pub(crate) mod tests {
             assert!(Einstellungen::standard().broken().is_empty());
             assert_eq!(
                 Einstellungen::RULES.iter().map(|regel| regel.text).collect::<Vec<_>>(),
-                ["Die Adresse ist eine IP-Adresse", "Die Netze sind gültige Netze", "Die öffentliche Adresse ist eine https-Adresse ohne Pfad", "Die Proxy-Adresse ist eine IP-Adresse"]
+                [
+                    "Die Adresse ist eine IP-Adresse",
+                    "Die Netze sind gültige Netze",
+                    "Die öffentliche Adresse ist eine https-Adresse ohne Pfad",
+                    "Die Proxy-Adresse ist eine IP-Adresse",
+                    "Die Relying-Party-ID ist ein Rechnername"
+                ]
             );
             let ziel = datei(
                 "mischen",
@@ -5214,6 +5252,34 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&ordner);
         std::fs::create_dir_all(&ordner).expect("Ordner");
         ordner
+    }
+
+    pub(crate) struct Geraet {
+        soft: webauthn_authenticator_rs::softpasskey::SoftPasskey,
+    }
+
+    impl Geraet {
+        pub(crate) fn neu() -> Self {
+            Self { soft: webauthn_authenticator_rs::softpasskey::SoftPasskey::new(true) }
+        }
+
+        pub(crate) fn webauthn(herkunft: &str) -> webauthn_rs::prelude::Webauthn {
+            let adresse = webauthn_rs::prelude::Url::parse(herkunft).expect("Herkunft");
+            let rp = adresse.host_str().expect("Rechner").to_owned();
+            webauthn_rs::prelude::WebauthnBuilder::new(&rp, &adresse).expect("Bauer").rp_name("Werft").build().expect("Webauthn")
+        }
+
+        pub(crate) fn beglaubigen(&mut self, herkunft: &str, optionen: webauthn_rs::prelude::CreationChallengeResponse) -> webauthn_rs::prelude::RegisterPublicKeyCredential {
+            let adresse = webauthn_rs::prelude::Url::parse(herkunft).expect("Herkunft");
+            webauthn_authenticator_rs::WebauthnAuthenticator::do_registration(&mut self.soft, adresse, optionen).expect("Registrierung im Gerät")
+        }
+
+        pub(crate) fn passkey(&mut self, herkunft: &str) -> webauthn_rs::prelude::Passkey {
+            let webauthn = Self::webauthn(herkunft);
+            let (optionen, zustand) = webauthn.start_passkey_registration(webauthn_rs::prelude::Uuid::new_v4(), "werft", "Werft", None).expect("Start");
+            let anmeldedaten = self.beglaubigen(herkunft, optionen);
+            webauthn.finish_passkey_registration(&anmeldedaten, &zustand).expect("Ende")
+        }
     }
 
     pub(crate) struct Netzattrappe {

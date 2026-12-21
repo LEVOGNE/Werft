@@ -98,8 +98,9 @@ impl Werft {
         ("werft.nacharbeit", LaufBefehl::nacharbeit),
         ("werft.aktualisieren", AktualisierungBefehl::aktualisieren),
         ("werft.installieren", AktualisierungBefehl::installieren),
+        ("werft.passkeycode", PasskeyBefehl::run),
     ];
-    const SCHREIBWEISEN: &'static [(&'static str, &'static str)] = &[("tresor-bestand", "tresorbestand")];
+    const SCHREIBWEISEN: &'static [(&'static str, &'static str)] = &[("tresor-bestand", "tresorbestand"), ("passkey-code", "passkeycode")];
 
     fn melden(ergebnis: Result<String, String>, aus: &mut dyn io::Write) -> Result<i32, String> {
         writeln!(aus, "{}", ergebnis?).map_err(|fehler| format!("Ausgabe nicht möglich: {fehler}"))?;

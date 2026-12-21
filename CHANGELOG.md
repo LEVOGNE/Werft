@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.45 (2026-12-21)
+
+- Neu: Passkeys werden jetzt sicher gespeichert. Die Ersteinrichtung läuft über einen Einmalcode, der 10 Minuten gilt und mit `werft passkey-code` im Terminal ausgegeben wird.
+- Neu: Die Einstellung `rp_id` legt fest, für welche Domain Passkeys gelten. Fehlt sie oder passt sie nicht zur öffentlichen Adresse, antworten die Passkey-Routen mit 501.
+- Neu: Der Code gilt nur für den ersten Passkey. Weitere Passkeys lassen sich nur mit gültiger Sitzung registrieren.
+- Neu: Ein Registrierungsticket gilt 5 Minuten und nur einmal. Bricht die Registrierung ab, wird ein neuer Code benötigt.
+
 ## 0.1.44 (2026-12-21)
 
 - Neu: Hinter einem Reverse Proxy erkennt der Server die echte Kundenadresse aus `X-Forwarded-For`. Der Kopf wird nur gewertet, wenn die Anfrage vom eingestellten Proxy kommt, sonst wird er ignoriert.
