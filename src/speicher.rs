@@ -82,6 +82,54 @@ impl Database {
     }
 }
 
+pub(crate) struct Tafelspeicher;
+
+impl Tafelspeicher {
+    pub(crate) fn aendern(datei: &Path, daten: &mut Vec<(String, JsonWert)>, recht: Option<u32>, wie: impl FnOnce(&mut Vec<(String, JsonWert)>) -> bool) -> io::Result<()> {
+        let sperre = fs::OpenOptions::new().write(true).create(true).truncate(true).open(datei.with_extension("lock"))?;
+        sperre.lock()?;
+        let frisch = Self::frisch(datei, daten);
+        *daten = frisch;
+        if !wie(daten) {
+            return Ok(());
+        }
+        JsonSchreiber::DATEI.ablegen_mit(datei, &JsonWert::Tafel(daten.clone()), recht)
+    }
+
+    pub(crate) fn frisch(datei: &Path, daten: &[(String, JsonWert)]) -> Vec<(String, JsonWert)> {
+        match fs::read(datei) {
+            Err(fehler) if fehler.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(fehler) => {
+                Self::log("unlesbar", &[("datei", &datei.to_string_lossy()), ("grund", &fehler.to_string()), ("ergebnis", "Stand im Speicher benutzt")]);
+                daten.to_vec()
+            }
+            Ok(roh) => match JsonLeser::lesen(&roh) {
+                Ok(JsonWert::Tafel(paare)) => paare,
+                _ => {
+                    Self::log("unlesbar", &[("datei", &datei.to_string_lossy()), ("ergebnis", "Stand im Speicher benutzt")]);
+                    daten.to_vec()
+                }
+            },
+        }
+    }
+
+    pub(crate) fn setzen(daten: &mut Vec<(String, JsonWert)>, kennung: &str, eintrag: JsonWert) -> bool {
+        match daten.iter_mut().find(|(name, _)| name == kennung) {
+            Some(paar) => paar.1 = eintrag,
+            None => daten.push((kennung.to_owned(), eintrag)),
+        }
+        true
+    }
+
+    pub(crate) fn streichen(daten: &mut Vec<(String, JsonWert)>, kennung: &str) -> bool {
+        let Some(stelle) = daten.iter().position(|(name, _)| name == kennung) else {
+            return false;
+        };
+        daten.remove(stelle);
+        true
+    }
+}
+
 pub(crate) struct Zustand {
     pub(crate) datei: PathBuf,
     pub(crate) daten: Vec<(String, JsonWert)>,
@@ -104,29 +152,19 @@ impl Zustand {
         }
     }
 
-    pub(crate) fn setzen(&mut self, kennung: &str, eintrag: JsonWert) -> io::Result<()> {
-        match self.daten.iter_mut().find(|(name, _)| name == kennung) {
-            Some(paar) => paar.1 = eintrag,
-            None => self.daten.push((kennung.to_owned(), eintrag)),
+    pub(crate) fn frisch(&self, kennung: &str) -> Vec<(String, JsonWert)> {
+        match Tafelspeicher::frisch(&self.datei, &self.daten).into_iter().find(|(name, _)| name == kennung) {
+            Some((_, JsonWert::Tafel(paare))) => paare,
+            _ => Vec::new(),
         }
-        self.sichern()
+    }
+
+    pub(crate) fn setzen(&mut self, kennung: &str, eintrag: JsonWert) -> io::Result<()> {
+        Tafelspeicher::aendern(&self.datei, &mut self.daten, None, |frisch| Tafelspeicher::setzen(frisch, kennung, eintrag))
     }
 
     pub(crate) fn streichen(&mut self, kennung: &str) -> io::Result<()> {
-        let Some(stelle) = self.daten.iter().position(|(name, _)| name == kennung) else {
-            return Ok(());
-        };
-        self.daten.remove(stelle);
-        self.sichern()
-    }
-
-    pub(crate) fn sichern(&mut self) -> io::Result<()> {
-        let wert = JsonWert::Tafel(std::mem::take(&mut self.daten));
-        let ergebnis = JsonSchreiber::DATEI.ablegen(&self.datei, &wert);
-        if let JsonWert::Tafel(paare) = wert {
-            self.daten = paare;
-        }
-        ergebnis
+        Tafelspeicher::aendern(&self.datei, &mut self.daten, None, |frisch| Tafelspeicher::streichen(frisch, kennung))
     }
 }
 
@@ -308,6 +346,7 @@ impl Brief {
 pub(crate) struct Projektliste {
     pub(crate) datei: PathBuf,
     pub(crate) daten: JsonWert,
+    pub(crate) defekt: bool,
 }
 
 #[cfg_attr(not(test), expect(dead_code))]
@@ -337,7 +376,9 @@ impl Projektliste {
     }
 
     pub(crate) fn oeffnen(datei: &Path) -> Self {
-        Self { datei: datei.to_path_buf(), daten: JsonWert::Tafel(JsonLeser::datei_tafel::<Self>(datei).unwrap_or_else(Self::start)) }
+        let gelesen = JsonLeser::datei_tafel::<Self>(datei);
+        let defekt = gelesen.is_none() && !matches!(fs::metadata(datei), Err(fehler) if fehler.kind() == io::ErrorKind::NotFound);
+        Self { datei: datei.to_path_buf(), daten: JsonWert::Tafel(gelesen.unwrap_or_else(Self::start)), defekt }
     }
 
     pub(crate) fn projekte(&self) -> &[(String, JsonWert)] {
@@ -533,6 +574,9 @@ impl Projektliste {
     }
 
     pub(crate) fn speichern(&self) -> io::Result<()> {
+        if self.defekt {
+            return Err(io::Error::other("Die Projektliste ist unlesbar, gespeichert wird erst nach einer Reparatur"));
+        }
         JsonSchreiber::DATEI.ablegen_mit(&self.datei, &self.daten, Some(Self::RECHT))
     }
 
@@ -1316,16 +1360,18 @@ impl Stand {
     }
 
     pub(crate) fn offen(&self, kennung: &str) -> bool {
-        Self::status(&self.projekt(kennung)).is_some_and(|status| Self::OFFEN.contains(&status))
+        let eintrag = self.projekt(kennung);
+        Self::status(&eintrag).is_some_and(|status| Self::OFFEN.contains(&status) || (status == "gescheitert" && eintrag.feld("zusammen").is_some_and(KiKasse::wahr)))
     }
 
     pub(crate) fn setzen(&mut self, kennung: &str, mut eintrag: JsonWert, zeit: f64) -> io::Result<()> {
         eintrag.setzen("zeit", JsonWert::Komma(zeit));
-        match self.daten.iter_mut().find(|(name, _)| name == kennung) {
-            Some(paar) => paar.1 = eintrag,
-            None => self.daten.push((kennung.to_owned(), eintrag)),
-        }
-        JsonSchreiber::DATEI.ablegen_mit(&self.datei, &JsonWert::Tafel(self.daten.clone()), Some(Self::RECHT))
+        Tafelspeicher::aendern(&self.datei, &mut self.daten, Some(Self::RECHT), |frisch| Tafelspeicher::setzen(frisch, kennung, eintrag))
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn streichen(&mut self, kennung: &str) -> io::Result<()> {
+        Tafelspeicher::aendern(&self.datei, &mut self.daten, Some(Self::RECHT), |frisch| Tafelspeicher::streichen(frisch, kennung))
     }
 }
 
@@ -1779,7 +1825,7 @@ impl Kostenbuch {
     }
 }
 
-parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse, Paket, Stand, Anweisungen, Warteschlange, Buchung, Kostenposten, Kostenbuch);
+parts!(Storage = 2: Database, Tafelspeicher, Zustand, Tagebuch, Briefkasten, Brief, Projektliste, KiKasse, Paket, Stand, Anweisungen, Warteschlange, Buchung, Kostenposten, Kostenbuch);
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1795,7 +1841,7 @@ pub(crate) mod tests {
         };
 
         use super::{BEISPIELE, Netzattrappe, TAGEBUCH, ordner};
-        use crate::{Brief, BriefeBefehl, Briefkasten, Crates, Https, JsonLeser, JsonSchreiber, JsonWert, KiKasse, Netzfehler, Ort, Paket, Part, Projektliste, Tagebuch, Uhr, Zustand};
+        use crate::{Brief, BriefeBefehl, Briefkasten, Crates, Https, JsonLeser, JsonSchreiber, JsonWert, KiKasse, Netzfehler, Ort, Paket, Part, Projektliste, Stand, Tagebuch, Uhr, Zustand};
 
         const SERDE: &[u8] =
             br#"{"crate": {"id": "serde", "max_version": "1.0.228", "downloads": 812345678, "updated_at": "2026-11-30T08:15:00.123456+00:00", "keywords": ["serde"]}, "versions": []}"#;
@@ -1930,7 +1976,7 @@ pub(crate) mod tests {
             zustand.setzen("b", JsonWert::Liste(vec![JsonWert::Komma(1.5), JsonWert::Nichts])).expect("setzen");
             zustand.setzen("a", tafel(&[("status", text("fertig"))])).expect("setzen");
             assert_eq!(inhalt(&datei), "{\n \"a\": {\n  \"status\": \"fertig\"\n },\n \"b\": [\n  1.5,\n  null\n ]\n}");
-            assert_eq!(eintraege(&ordner), ["zustand.json"], "keine Zwischendatei bleibt liegen");
+            assert_eq!(eintraege(&ordner), ["zustand.json", "zustand.lock"], "nur die Sperrdatei bleibt liegen, keine Zwischendatei");
             assert_eq!(JsonSchreiber::ZEILE.text(&JsonWert::Tafel(zustand.projekt("a"))), "{\"status\": \"fertig\"}");
             assert!(zustand.projekt("b").is_empty(), "kein Projekt ohne Tafel");
             assert!(zustand.projekt("fehlt").is_empty());
@@ -1959,8 +2005,84 @@ pub(crate) mod tests {
             assert!(verzeichnis.daten.is_empty());
             assert!(verzeichnis.setzen("a", JsonWert::Nichts).is_err());
             assert_eq!(verzeichnis.daten.len(), 1, "der Zustand im Speicher bleibt wie in Python gesetzt");
+            fs::remove_file(ordner.with_extension("lock")).expect("Sperrdatei neben dem Ordner");
             let mut ohne_ordner = Zustand::oeffnen(&ordner.join("fehlt").join("zustand.json"));
             assert!(ohne_ordner.setzen("a", JsonWert::Nichts).is_err());
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn zustand_gestrichenes_kehrt_nicht_zurueck_und_gegenprobe() {
+            let ordner = ordner("zustand-frisch");
+            let datei = ordner.join("zustand.json");
+            Zustand::oeffnen(&datei).setzen("a", tafel(&[("x", JsonWert::Ganz("1".into()))])).expect("setzen");
+            let mut alt = Zustand::oeffnen(&datei);
+            assert_eq!(json(Some(&JsonWert::Tafel(alt.projekt("a")))), "{\"x\": 1}");
+            Zustand::oeffnen(&datei).streichen("a").expect("streichen");
+            alt.setzen("b", tafel(&[("y", JsonWert::Ganz("2".into()))])).expect("setzen");
+            assert_eq!(inhalt(&datei), "{\n \"b\": {\n  \"y\": 2\n }\n}", "a bleibt gestrichen, der alte Stand überschreibt nichts");
+            assert_eq!(alt.daten.len(), 1, "der Speicher folgt der Datei");
+            Zustand::oeffnen(&datei).setzen("d", tafel(&[("z", JsonWert::Ganz("3".into()))])).expect("setzen");
+            assert_eq!(json(Some(&JsonWert::Tafel(alt.frisch("d")))), "{\"z\": 3}", "frisch liest die Datei, nicht den alten Speicher");
+            assert!(alt.projekt("d").is_empty(), "frisch lesen ändert den Speicher nicht");
+            fs::write(&datei, "{kaputt").expect("kaputt");
+            assert_eq!(json(Some(&JsonWert::Tafel(alt.frisch("b")))), "{\"y\": 2}", "kaputte Datei: frisch fällt auf den Speicher zurück");
+            alt.setzen("e", JsonWert::Nichts).expect("setzen");
+            let neu = Zustand::oeffnen(&datei);
+            assert!(neu.projekt("b").len() == 1 && neu.daten.iter().any(|(name, _)| name == "e"), "kaputte Datei: der Speicher wird geschrieben statt verloren");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn zustand_und_stand_parallele_schreiber_verlieren_nichts() {
+            let ordner = ordner("zustand-parallel");
+            let (zustand, stand) = (ordner.join("zustand.json"), ordner.join("stand.json"));
+            let schreiber: Vec<_> = (0..8)
+                .map(|nummer| {
+                    let (zustand, stand) = (zustand.clone(), stand.clone());
+                    std::thread::spawn(move || {
+                        for runde in 0..10 {
+                            let kennung = format!("p{nummer}-{runde}");
+                            Zustand::oeffnen(&zustand).setzen(&kennung, tafel(&[("n", JsonWert::Ganz(nummer.to_string()))])).expect("Zustand");
+                            Stand::oeffnen(&stand).setzen(&kennung, tafel(&[("status", text("läuft"))]), 1.0).expect("Stand");
+                        }
+                    })
+                })
+                .collect();
+            for schreiber in schreiber {
+                schreiber.join().expect("Schreiber");
+            }
+            assert_eq!((Zustand::oeffnen(&zustand).daten.len(), Stand::oeffnen(&stand).daten.len()), (80, 80), "kein Eintrag paralleler Schreiber geht verloren");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn stand_gestrichen_bleibt_weg_gemergt_gescheitert_ist_offen_und_recht() {
+            let ordner = ordner("stand-frisch");
+            let datei = ordner.join("stand.json");
+            Stand::oeffnen(&datei).setzen("a", tafel(&[("status", text("läuft"))]), 1.0).expect("setzen");
+            let mut alt = Stand::oeffnen(&datei);
+            Stand::oeffnen(&datei).streichen("a").expect("streichen");
+            alt.streichen("b").expect("streichen");
+            Stand::oeffnen(&datei).setzen("c", tafel(&[("status", text("gescheitert")), ("zusammen", text("abc"))]), 2.0).expect("setzen");
+            let gelesen = Stand::oeffnen(&datei);
+            assert!(gelesen.daten.iter().all(|(name, _)| name != "a"), "gestrichen bleibt weg, auch wenn ein alter Stand weiterschreibt");
+            assert!(gelesen.offen("c"), "gemergt und gescheitert ist offen");
+            assert_eq!(json(gelesen.projekt("c").feld("zeit")), "2.0");
+            assert_eq!(fs::metadata(&datei).expect("Metadaten").permissions().mode() & 0o777, 0o644);
+            alt.setzen("d", tafel(&[("status", text("gescheitert"))]), 3.0).expect("setzen");
+            let danach = Stand::oeffnen(&datei);
+            assert!(danach.offen("c") && !danach.offen("d"), "gescheitert ohne Merge ist nicht offen");
+            assert!(!danach.offen("fehlt"));
+            for status in ["wartet", "nacharbeit", "frage", "läuft"] {
+                Stand::oeffnen(&datei).setzen("e", tafel(&[("status", text(status))]), 4.0).expect("setzen");
+                assert!(Stand::oeffnen(&datei).offen("e"), "{status}");
+            }
+            for status in ["veröffentlicht", "verworfen"] {
+                Stand::oeffnen(&datei).setzen("e", tafel(&[("status", text(status)), ("zusammen", text("abc"))]), 4.0).expect("setzen");
+                assert!(!Stand::oeffnen(&datei).offen("e"), "{status}");
+            }
+            assert_eq!(eintraege(&ordner), ["stand.json", "stand.lock"]);
             fs::remove_dir_all(&ordner).expect("aufräumen");
         }
 
@@ -1984,7 +2106,7 @@ pub(crate) mod tests {
             assert_ne!(fs::read(&datei).expect("lesen"), roh);
             zustand.setzen("zweites-projekt", zweites).expect("setzen");
             assert_eq!(fs::read(&datei).expect("lesen"), roh);
-            assert_eq!(eintraege(&ordner), ["zustand.json"]);
+            assert_eq!(eintraege(&ordner), ["zustand.json", "zustand.lock"]);
             fs::remove_dir_all(&ordner).expect("aufräumen");
         }
 
@@ -2615,6 +2737,30 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn unlesbare_projektliste_wird_nicht_ueberschrieben_und_gegenprobe() {
+            let ordner = ordner("projektliste-defekt");
+            let datei = ordner.join("projekte.json");
+            for roh in [&b"{kaputt"[..], b"", b"[1]", b"null", b"\xff"] {
+                fs::write(&datei, roh).expect("schreiben");
+                let mut liste = Projektliste::oeffnen(&datei);
+                assert!(liste.defekt, "{}", String::from_utf8_lossy(roh));
+                assert!(liste.speichern().is_err_and(|fehler| fehler.to_string().contains("unlesbar")));
+                assert!(liste.streichen("x").is_err() && liste.budget_setzen("chat", 5.0, None).is_err());
+                assert!(liste.anlegen(&neu("{\"titel\": \"Werft\", \"github\": \"a/b\", \"budget\": 5}")).is_err_and(|fehler| fehler.starts_with("Projektliste nicht gespeichert")));
+                assert_eq!(fs::read(&datei).expect("lesen"), roh, "die Datei bleibt, wie sie ist");
+            }
+            fs::remove_file(&datei).expect("weg");
+            let mut fehlt = Projektliste::oeffnen(&datei);
+            assert!(!fehlt.defekt, "eine fehlende Datei ist keine defekte");
+            fehlt.anlegen(&neu("{\"titel\": \"Werft\", \"github\": \"a/b\", \"budget\": 5}")).expect("anlegen");
+            assert!(datei.exists());
+            let mut heil = Projektliste::oeffnen(&datei);
+            assert!(!heil.defekt);
+            heil.streichen("b").expect("speichern");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
         fn projektliste_speichert_atomar_mit_recht_0644() {
             let (ordner, mut liste) = liste_aus("projektliste-recht", PROJEKTE);
             let datei = ordner.join("projekte.json");
@@ -2660,7 +2806,7 @@ pub(crate) mod tests {
         }
 
         fn projekte() -> Projektliste {
-            Projektliste { datei: std::path::PathBuf::new(), daten: JsonLeser::lesen(PROJEKTE).expect("Projektliste") }
+            Projektliste { datei: std::path::PathBuf::new(), daten: JsonLeser::lesen(PROJEKTE).expect("Projektliste"), defekt: false }
         }
 
         fn konten(kasse: &JsonWert) -> Vec<String> {

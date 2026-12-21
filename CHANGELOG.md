@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.43 (2026-12-21)
+
+- Änderungen an Zustand und Stand werden jetzt gesperrt und frisch gelesen, sodass gleichzeitige Schreibvorgänge nichts mehr verlieren und gestrichene Einträge nicht zurückkehren.
+- Hängende Einschätzungen und Prüfungen werden automatisch geheilt: Einschätzungen sofort, Prüfungen nach einer Stunde. Danach wird der Auftrag ohne Einschätzung freigegeben und gebaut.
+- Eine unlesbare Projektliste wird nicht mehr überschrieben, und eine fehlgeschlagene Reparatur ohne Auftrag wird erneut aufgenommen.
+- Die Konsolenkosten lassen sich über beliebig lange Zeiträume abfragen, da die Abfrage in Stücken von höchstens 30 Tagen erfolgt.
+
 ## 0.1.42 (2026-12-21)
 
 - Berichte, Chronik, Patches, Nacharbeits- und KI-Aufträge sowie die Projekt-`CLAUDE.md` werden nur noch als gewöhnliche Dateien innerhalb ihres Ordners gelesen. Verweise (Links) nach außen werden abgewiesen.

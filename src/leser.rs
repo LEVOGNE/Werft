@@ -1860,7 +1860,7 @@ pub(crate) mod tests {
                 if let JsonWert::Komma(zahl) = wert {
                     assert!((betrag - zahl).abs() <= 0.005 + 1e-9, "{zahl} → {betrag}");
                 }
-                let mut liste = Projektliste { datei: std::path::PathBuf::new(), daten: JsonWert::Tafel(Projektliste::start()) };
+                let mut liste = Projektliste { datei: std::path::PathBuf::new(), daten: JsonWert::Tafel(Projektliste::start()), defekt: false };
                 liste.daten.setzen("projekte", JsonWert::Tafel(vec![(Projektliste::kennung(&eingabe), JsonWert::Tafel(vec![("budget".into(), JsonWert::Komma(betrag))]))]));
                 assert!(liste.frei(None) >= 0.0 && liste.reserviert(None) == betrag);
                 assert!(liste.passt(None, liste.frei(None)).is_none());
@@ -2198,7 +2198,7 @@ pub(crate) mod tests {
             let mut dice = Dice::new(0x4B41_5353);
             let ordner = super::ordner("kasse-zufall");
             let (eigen, fremd) = (ordner.join("ki-kasse.json"), ordner.join("andere.json"));
-            let liste = Projektliste { datei: std::path::PathBuf::new(), daten: JsonLeser::lesen(BEISPIELE[2].1).expect("Projektliste") };
+            let liste = Projektliste { datei: std::path::PathBuf::new(), daten: JsonLeser::lesen(BEISPIELE[2].1).expect("Projektliste"), defekt: false };
             let (mut behalten, mut geleert, mut gerechnet) = (0_u64, 0_u64, 0_u64);
             for runde in 0..Dice::rounds(1_500) {
                 let (roh, kosten, gueltig) = zufallskasse(&mut dice);
