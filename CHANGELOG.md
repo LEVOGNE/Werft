@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.38 (2026-12-21)
+
+- Die Fachlogik (von `Projekt` bis `Ampel`) liegt jetzt in der eigenen Datei `src/fach.rs`, damit der Code übersichtlicher ist.
+- Das Verhalten der Anwendung bleibt unverändert.
+
+## Fach-Bereich ausgelagert (2026-12-21)
+
+- Der Fach-Bereich (alle `Domain`-Klassen von Projekt bis Ampel) liegt jetzt in einer eigenen Datei `src/fach.rs`.
+- Das Verhalten bleibt unverändert: keine neue Logik, nichts umbenannt, nur `mod`, `use` und `pub(crate)`. Die Tests `tests::fach` bleiben vorerst in `src/main.rs`, alle 380 Tests laufen mit unveränderter Zahl je Bereich.
+
 ## Korrektur ohne neue Fassung (2026-12-21)
 
 - Veröffentlichen scheiterte mit „corrupt patch“, sobald ein Vorschlag auf eine leere Kontextzeile endete: Die Werft kürzte die Ausgabe von `git diff` mit `strip()`. Die Patches werden jetzt unverkürzt geschrieben (`Git.flicken`), ein Test mit Gegenprobe hält das fest.
