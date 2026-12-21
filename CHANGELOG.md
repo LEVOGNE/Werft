@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.46 (2026-12-21)
+
+- Neu: Anmeldung per Passkey. Nach erfolgreicher Anmeldung bleibt man zwölf Stunden angemeldet und kann sich jederzeit abmelden.
+- Neu: Alle Seiten und Schnittstellen verlangen eine gültige Sitzung. Ohne Anmeldung erreichbar bleiben nur Anmeldung, Registrierung und die öffentlichen Dateien der Seite.
+- Neu: Zu viele Anmeldeversuche von einer Adresse werden für 15 Minuten gesperrt.
+- Ändert: Ohne öffentliche Adresse ist keine Anmeldung möglich. Der Server antwortet dann mit 503 statt ungeschützt offen zu sein.
+
 ## 0.1.45 (2026-12-21)
 
 - Neu: Passkeys werden jetzt sicher gespeichert. Die Ersteinrichtung läuft über einen Einmalcode, der 10 Minuten gilt und mit `werft passkey-code` im Terminal ausgegeben wird.

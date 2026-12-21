@@ -105,7 +105,7 @@ class Vergleich {
     try { linkSync(program, copy); } catch { copyFileSync(program, copy); }
     symlinkSync(join(Vergleich.root, 'strecke', 'seite'), join(folder, 'seite'));
     mkdirSync(join(this.temp, 'rust-tls'));
-    return this.start(copy, ['seite'], { WERFT_PORT: String(Vergleich.rustPort), WERFT_TLS: join(this.temp, 'rust-tls'), WERFT_WURZEL: this.wurzel }, 'Rust-Seite');
+    return this.start(copy, ['seite'], { WERFT_PORT: String(Vergleich.rustPort), WERFT_TLS: join(this.temp, 'rust-tls'), WERFT_WURZEL: this.wurzel, WERFT_OHNE_ANMELDUNG: 'nur-vergleichstest' }, 'Rust-Seite');
   }
 
   paths() {

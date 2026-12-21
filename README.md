@@ -61,6 +61,16 @@ Der Code hat 10 Zeichen, gilt 10 Minuten und genau einmal; gespeichert wird nur 
 - `POST /api/anmeldung/registrieren/ende` (Befehl `anmeldung.registrieren_ende`) nimmt `{"ticket": "…", "credential": {…}}`. Das Ticket gilt 5 Minuten und einmal. Antwort: `{"ok": true, "anzahl": n}`.
 - Fehlt der Code oder die Sitzung, antwortet die Seite mit 401; Herkunft und Netz werden vorher wie bei jeder schreibenden Anfrage geprüft.
 
+Anmeldung mit dem Passkey und Sitzung:
+
+- `POST /api/anmeldung/start` (Befehl `anmeldung.start`) nimmt `{}`. Antwort: `{"ticket": "…", "optionen": {…}}` für `navigator.credentials.get`. Gibt es noch keinen Passkey, antwortet die Seite mit 409; sind die Passkeys nicht eingerichtet (siehe oben), mit 503.
+- `POST /api/anmeldung/ende` (Befehl `anmeldung.ende`) nimmt `{"ticket": "…", "credential": {…}}`. Das Ticket gilt 5 Minuten, genau einmal und nur für die Adresse, die es geholt hat. Bei Erfolg antwortet die Seite mit `{"ok": true}` und setzt das Cookie `werft_sitzung` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, `Max-Age=43200`). Die Sitzung ist 12 Stunden gültig; der Ablauf steht auch auf dem Server, gespeichert wird nur der Hash des Tokens. Sonst 401.
+- `POST /api/anmeldung/abmelden` (Befehl `anmeldung.abmelden`) nimmt `{}`, beendet die Sitzung auf dem Server und löscht das Cookie. Ohne Sitzung ist es harmlos.
+- Jede andere Route verlangt eine gültige Sitzung und antwortet sonst mit 401 und `{"error": {"code": "unauthorized", …}}`. Ohne Sitzung erreichbar sind nur die drei Anmelde-Routen, die zwei Registrier-Routen (mit eigener Prüfung auf Code oder Sitzung) und GET oder HEAD auf alles außerhalb von `/api/` (Seite, Skript, Stile, Symbole, Manifest, Zertifikat der Werft).
+- Sperre: Jeder Start einer Anmeldung und jedes unbekannte Ticket zählt je Adresse des Kunden (hinter dem vertrauten Proxy die Adresse aus `X-Forwarded-For`); eine gelungene Anmeldung gibt ihren Platz zurück. Nach 8 Versuchen in 15 Minuten antwortet die Seite mit 429 und `too_many`, bis das Fenster vorbei ist. Andere Adressen bleiben frei.
+- Das Protokoll (`journalctl`, Quelle `Einlass`) nennt Adresse, Befehl und Ausgang, nie ein Token, ein Ticket oder die Anmeldedaten.
+- Nur für den Vergleichstest mit Python schaltet die Umgebungsvariable `WERFT_OHNE_ANMELDUNG=nur-vergleichstest` die Sitzungspflicht ab; jeder andere Wert lässt sie an. Die Seite schreibt dann eine Warnung ins Protokoll. In keine Unit gehört diese Variable.
+
 Briefe in einem Briefkasten-Ordner zeigt:
 
 ```sh
