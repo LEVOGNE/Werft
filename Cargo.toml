@@ -1,6 +1,6 @@
 [package]
 name = "werft"
-version = "0.1.46"
+version = "0.1.47"
 edition = "2024"
 
 [dependencies]
@@ -22,6 +22,8 @@ tracing-journald = "0.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 webauthn-rs = "0.6.3"
+openssl = { version = "0.10", features = ["vendored"] }
+web-push = { version = "0.11.0", default-features = false }
 
 [profile.release]
 lto = true

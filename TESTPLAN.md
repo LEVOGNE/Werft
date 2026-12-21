@@ -44,6 +44,8 @@ Rust-Tests liegen nur in den Bereichsdateien, je Bereich als `<bereich>::tests::
 
 Rust-Eingaben: `src/`, `Cargo.toml`, `Cargo.lock`, `rustfmt.toml`, `build.rs`, `rust-toolchain.toml`, `tests/beispiele/` (Beispieldateien im Python-Format, die Python und Rust gemeinsam lesen; der Rust-Test bindet sie mit `include_bytes!` ein). Fehlende Pfade gehen als „fehlt“ in den Abdruck ein, ein neuer Pfad macht den Bereich also fällig.
 
+Eilmeldungen (Web Push), je Bereich ein Untermodul: `tests::fundament` (`Secret::base64url` und `entbase64url`, `Vapid` mit Zufalls- und Fuzz-Eingaben), `tests::speicher::abos` (`VapidSchluessel`, `Abo`, `Abos`: einmaliges Paar, kaputtes Paar nie überschrieben, Recht 0600, Abos je Gerät atomar und gleichzeitig, Grenze 32, jede Regel von `Abo` gebrochen und gehalten, Fuzz über `Dice`), `tests::fach::push` (`Ereignis`, `Eilmeldung`, `Pushdienst` hinter `Versender` mit `Netzattrappe` statt echter Push-Stelle, `Eilmeldungen`: Zuordnung der Ereignisse, verschlüsseltes Gesuch mit VAPID, 404 und 410 entfernen das Abo, andere Fehler nicht, kein Endpunkt und kein Schlüssel im Protokoll), `tests::fach::werft` (Einrichtungsschritt für das VAPID-Paar), `tests::server::push` (Routen `push.schluessel`, `push.abonnieren`, `push.abmelden` mit und ohne Sitzung, auch ohne die Schranke der Seite). Die Bereiche und Befehle bleiben unverändert.
+
 Konservativ auf Crate-Ebene: Alle Rust-Bereiche teilen dieselben Eingaben. Ändert sich irgendetwas an der Crate, werden alle Rust-Bereiche fällig. Ein funktionsgenauer Analysator ist bewusst nicht vorgesehen.
 
 Ein Bereich ohne Test (Ergebnis `leer`) gilt nie als grün, bleibt fällig und wird im Bericht ausgewiesen. Ein Lauf, in dem insgesamt kein einziger Test grün gezählt ist, ist rot.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.47 (2026-12-21)
+
+- Neu: Grundlage für Web-Push-Eilmeldungen. Das VAPID-Schlüsselpaar wird bei der Einrichtung einmal angelegt und bleibt erhalten. Der Versand an Geräte folgt in einem späteren Schritt.
+- Neu: Geräte können Push-Benachrichtigungen abonnieren und sich wieder abmelden, je Gerät ein Abo, höchstens 32 Geräte.
+- Geänderte Abos, die die Push-Stelle als ungültig meldet, werden automatisch entfernt.
+- Behoben: Absturz beim Erzeugen des öffentlichen Schlüssels aus einer leeren Eingabe.
+
 ## 0.1.46 (2026-12-21)
 
 - Neu: Anmeldung per Passkey. Nach erfolgreicher Anmeldung bleibt man zwölf Stunden angemeldet und kann sich jederzeit abmelden.

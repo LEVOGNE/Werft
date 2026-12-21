@@ -12,7 +12,7 @@ use std::{
 
 use axum::http::StatusCode;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use webauthn_rs::prelude::{AuthenticationResult, Passkey, Uuid};
+use webauthn_rs::prelude::{AuthenticationResult, Passkey, Url, Uuid};
 
 use crate::fundament::*;
 use crate::leser::*;
@@ -321,6 +321,273 @@ impl Passkeys {
             geaendert && Tafelspeicher::setzen(frisch, "passkeys", JsonWert::Liste(liste))
         })?;
         Ok(geaendert)
+    }
+}
+
+pub(crate) struct VapidSchluessel {
+    pub(crate) datei: PathBuf,
+}
+
+impl Part for VapidSchluessel {
+    type Level = Tier<2>;
+    const NAME: &'static str = "VapidSchluessel";
+    const RULES: &'static [Rule<Self>] = &[Rule { text: "Die Datei des VAPID-Schlüssels liegt in einem Ordner", holds: |schluessel| schluessel.datei.parent().is_some_and(Path::is_dir) }];
+}
+
+impl Storage for VapidSchluessel {}
+
+impl VapidSchluessel {
+    const RECHT: u32 = 0o600;
+
+    pub(crate) fn an(datei: &Path) -> Self {
+        Self { datei: datei.to_path_buf() }
+    }
+
+    pub(crate) fn privat(&self) -> Option<String> {
+        let tafel = Tafelspeicher::frisch(&self.datei, &[]);
+        let Some((_, JsonWert::Text(privat))) = tafel.iter().find(|(name, _)| name == "privat") else { return None };
+        Vapid::oeffentlich(privat).ok()?;
+        Log::verbergen(privat);
+        Some(privat.clone())
+    }
+
+    pub(crate) fn oeffentlich(&self) -> Option<String> {
+        Vapid::oeffentlich(&self.privat()?).ok()
+    }
+
+    pub(crate) fn sicherstellen(&self, jetzt: f64) -> io::Result<bool> {
+        if self.datei.exists() && self.privat().is_none() {
+            return Err(io::Error::other("Der vorhandene VAPID-Schlüssel ist unlesbar, nichts wurde überschrieben"));
+        }
+        let (mut neu, mut grund) = (false, None);
+        let mut tafel = Vec::new();
+        Tafelspeicher::aendern(&self.datei, &mut tafel, Some(Self::RECHT), |frisch| {
+            if frisch.iter().any(|(name, _)| name == "privat") {
+                return false;
+            }
+            match Vapid::erzeugen() {
+                Ok(privat) => {
+                    Log::verbergen(&privat);
+                    Tafelspeicher::setzen(frisch, "privat", JsonWert::Text(privat));
+                    neu = Tafelspeicher::setzen(frisch, "seit", JsonWert::Komma(jetzt));
+                    true
+                }
+                Err(fehler) => {
+                    grund = Some(fehler);
+                    false
+                }
+            }
+        })?;
+        if let Some(grund) = grund {
+            return Err(io::Error::other(grund));
+        }
+        if neu {
+            Self::log("erzeugt", &[("datei", &self.datei.to_string_lossy()), ("ergebnis", "VAPID-Schlüsselpaar angelegt")]);
+        }
+        Ok(neu)
+    }
+}
+
+pub(crate) struct Abo {
+    pub(crate) geraet: String,
+    pub(crate) name: String,
+    pub(crate) endpoint: String,
+    pub(crate) p256dh: String,
+    pub(crate) auth: String,
+    pub(crate) seit: f64,
+}
+
+impl Part for Abo {
+    type Level = Tier<2>;
+    const NAME: &'static str = "Abo";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Der Endpunkt ist eine https-Adresse einer öffentlichen Push-Stelle", holds: |abo| Abo::endpunkt_passt(&abo.endpoint) },
+        Rule {
+            text: "Das Gerät hat einen unkomprimierten P-256-Schlüssel",
+            holds: |abo| Secret::entbase64url(&abo.p256dh).is_some_and(|schluessel| schluessel.len() == Abo::SCHLUESSEL && schluessel[0] == 4),
+        },
+        Rule { text: "Das Geheimnis der Anmeldung hat 16 Bytes", holds: |abo| Secret::entbase64url(&abo.auth).is_some_and(|geheimnis| geheimnis.len() == Abo::GEHEIMNIS) },
+        Rule { text: "Die Gerätekennung gehört zum Endpunkt", holds: |abo| abo.geraet == Abo::kennung(&abo.endpoint) },
+        Rule { text: "Der Gerätename ist 1 bis 40 Zeichen lang", holds: |abo| (1..=Abo::NAME).contains(&abo.name.chars().count()) },
+    ];
+}
+
+impl Storage for Abo {}
+
+impl Abo {
+    pub(crate) const ENDPUNKT: usize = 2_048;
+    pub(crate) const NAME: usize = 40;
+    pub(crate) const STANDARDNAME: &'static str = "Gerät";
+    const SCHLUESSEL: usize = 65;
+    const GEHEIMNIS: usize = 16;
+    const PRIVAT: &'static [&'static str] = &[".local", ".localhost", ".internal", ".lan", ".home.arpa", ".intranet"];
+
+    pub(crate) fn kennung(endpoint: &str) -> String {
+        Secret::digest(endpoint).chars().take(16).collect()
+    }
+
+    pub(crate) fn endpunkt_passt(endpoint: &str) -> bool {
+        if endpoint.len() > Self::ENDPUNKT || endpoint.chars().any(char::is_control) {
+            return false;
+        }
+        let Ok(adresse) = Url::parse(endpoint) else { return false };
+        let Some(rechner) = adresse.domain().map(str::to_ascii_lowercase) else { return false };
+        adresse.scheme() == "https"
+            && adresse.username().is_empty()
+            && adresse.password().is_none()
+            && adresse.port().is_none()
+            && adresse.fragment().is_none()
+            && rechner.contains('.')
+            && !rechner.ends_with('.')
+            && !Self::PRIVAT.iter().any(|ende| rechner.ends_with(ende))
+    }
+
+    pub(crate) fn text(daten: &JsonWert, name: &str) -> String {
+        match daten.feld(name) {
+            Some(JsonWert::Text(text)) => text.clone(),
+            _ => String::new(),
+        }
+    }
+
+    pub(crate) fn lesen(daten: &JsonWert, jetzt: f64) -> Result<Self, Vec<&'static str>> {
+        let schluessel = daten.feld("keys").cloned().unwrap_or(JsonWert::Nichts);
+        let endpoint = Self::text(daten, "endpoint");
+        let name: String = Self::text(daten, "name").trim().chars().filter(|zeichen| !zeichen.is_control()).take(Self::NAME).collect();
+        let abo = Self {
+            geraet: Self::kennung(&endpoint),
+            name: if name.is_empty() { Self::STANDARDNAME.to_owned() } else { name },
+            endpoint,
+            p256dh: Self::text(&schluessel, "p256dh"),
+            auth: Self::text(&schluessel, "auth"),
+            seit: jetzt,
+        };
+        let gebrochen = abo.broken();
+        if gebrochen.is_empty() { Ok(abo) } else { Err(gebrochen) }
+    }
+
+    pub(crate) fn eintrag(&self) -> JsonWert {
+        let text = |wert: &str| JsonWert::Text(wert.to_owned());
+        JsonWert::Tafel(vec![
+            ("geraet".into(), text(&self.geraet)),
+            ("name".into(), text(&self.name)),
+            ("endpoint".into(), text(&self.endpoint)),
+            ("p256dh".into(), text(&self.p256dh)),
+            ("auth".into(), text(&self.auth)),
+            ("seit".into(), JsonWert::Komma(self.seit)),
+        ])
+    }
+
+    pub(crate) fn aus_eintrag(eintrag: &JsonWert) -> Option<Self> {
+        let seit = match eintrag.feld("seit") {
+            Some(JsonWert::Komma(zeit)) => *zeit,
+            Some(JsonWert::Ganz(ziffern)) => ziffern.parse().ok()?,
+            _ => 0.0,
+        };
+        let abo = Self {
+            geraet: Self::text(eintrag, "geraet"),
+            name: Self::text(eintrag, "name"),
+            endpoint: Self::text(eintrag, "endpoint"),
+            p256dh: Self::text(eintrag, "p256dh"),
+            auth: Self::text(eintrag, "auth"),
+            seit,
+        };
+        abo.broken().is_empty().then_some(abo)
+    }
+
+    pub(crate) fn rechner(&self) -> String {
+        Url::parse(&self.endpoint).ok().and_then(|adresse| adresse.domain().map(str::to_owned)).unwrap_or_default()
+    }
+}
+
+pub(crate) struct Abos {
+    pub(crate) datei: PathBuf,
+}
+
+impl Part for Abos {
+    type Level = Tier<2>;
+    const NAME: &'static str = "Abos";
+    const RULES: &'static [Rule<Self>] = &[Rule { text: "Die Datei der Abos liegt in einem Ordner", holds: |abos| abos.datei.parent().is_some_and(Path::is_dir) }];
+}
+
+impl Storage for Abos {}
+
+impl Abos {
+    pub(crate) const GRENZE: usize = 32;
+    const RECHT: u32 = 0o600;
+
+    pub(crate) fn an(datei: &Path) -> Self {
+        Self { datei: datei.to_path_buf() }
+    }
+
+    fn liste(tafel: &[(String, JsonWert)]) -> &[JsonWert] {
+        match tafel.iter().find(|(name, _)| name == "abos") {
+            Some((_, JsonWert::Liste(liste))) => liste,
+            _ => &[],
+        }
+    }
+
+    fn kennung(eintrag: &JsonWert, geraet: &str) -> bool {
+        matches!(eintrag.feld("geraet"), Some(JsonWert::Text(vorhanden)) if vorhanden == geraet)
+    }
+
+    pub(crate) fn alle(&self) -> Vec<Abo> {
+        let tafel = Tafelspeicher::frisch(&self.datei, &[]);
+        Self::liste(&tafel)
+            .iter()
+            .filter_map(|eintrag| {
+                let abo = Abo::aus_eintrag(eintrag);
+                if abo.is_none() {
+                    Self::log("unlesbar", &[("datei", &self.datei.to_string_lossy()), ("ergebnis", "Abo übersprungen")]);
+                }
+                abo
+            })
+            .collect()
+    }
+
+    pub(crate) fn anzahl(&self) -> usize {
+        Self::liste(&Tafelspeicher::frisch(&self.datei, &[])).len()
+    }
+
+    pub(crate) fn abonnieren(&self, abo: &Abo) -> io::Result<usize> {
+        let gebrochen = abo.broken();
+        if !gebrochen.is_empty() {
+            return Err(io::Error::other(gebrochen.join("; ")));
+        }
+        let eintrag = abo.eintrag();
+        let mut anzahl = None;
+        let mut tafel = Vec::new();
+        Tafelspeicher::aendern(&self.datei, &mut tafel, Some(Self::RECHT), |frisch| {
+            let mut liste = Self::liste(frisch).to_vec();
+            match liste.iter().position(|vorhanden| Self::kennung(vorhanden, &abo.geraet)) {
+                Some(stelle) => liste[stelle] = eintrag.clone(),
+                None if liste.len() >= Self::GRENZE => return false,
+                None => liste.push(eintrag.clone()),
+            }
+            anzahl = Some(liste.len());
+            Tafelspeicher::setzen(frisch, "abos", JsonWert::Liste(liste))
+        })?;
+        let anzahl = anzahl.ok_or_else(|| io::Error::other(format!("Höchstens {} Geräte", Self::GRENZE)))?;
+        Self::log("abonniert", &[("geraet", &abo.geraet), ("rechner", &abo.rechner()), ("anzahl", &anzahl.to_string())]);
+        Ok(anzahl)
+    }
+
+    pub(crate) fn entfernen(&self, geraete: &[String]) -> io::Result<usize> {
+        let mut entfernt = 0;
+        let mut tafel = Vec::new();
+        Tafelspeicher::aendern(&self.datei, &mut tafel, Some(Self::RECHT), |frisch| {
+            let liste = Self::liste(frisch);
+            let uebrig: Vec<JsonWert> = liste.iter().filter(|eintrag| !geraete.iter().any(|geraet| Self::kennung(eintrag, geraet))).cloned().collect();
+            entfernt = liste.len() - uebrig.len();
+            entfernt > 0 && Tafelspeicher::setzen(frisch, "abos", JsonWert::Liste(uebrig))
+        })?;
+        for geraet in geraete.iter().take(entfernt.min(Self::GRENZE)) {
+            Self::log("entfernt", &[("geraet", geraet)]);
+        }
+        Ok(entfernt)
+    }
+
+    pub(crate) fn abmelden(&self, endpoint: &str) -> io::Result<bool> {
+        Ok(self.entfernen(&[Abo::kennung(endpoint)])? > 0)
     }
 }
 
@@ -3475,6 +3742,244 @@ pub(crate) mod tests {
                 assert!(passkeys.broken().is_empty());
                 let fremd = Passkeys::an(&ordner.join("fehlt").join("passkeys.json"));
                 assert_eq!(fremd.broken(), vec!["Die Datei der Passkeys liegt in einem Ordner"]);
+            }
+        }
+
+        mod abos {
+            use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
+
+            use crate::fundament::tests::fundament::mitschreiben;
+            use crate::{Abo, Abos, Dice, JsonLeser, JsonWert, Part, Secret, VapidSchluessel};
+
+            const SCHLUESSEL: &str = "BGa4N1PI79lboMR_YrwCiCsgp35DRvedt7opHcf0yM3iOBTSoQYqQLwWxAfRKE6tsDnReWmhsImkhDF_DBdkNSU";
+            const GEHEIMNIS: &str = "EvcWjEgzr4rbvhfi3yds0A";
+            const FCM: &str = "https://fcm.googleapis.com/fcm/send/geheimer-pfad-1";
+
+            fn speicher(name: &str) -> (PathBuf, Abos, VapidSchluessel) {
+                let ordner = super::super::ordner(name);
+                let (abos, schluessel) = (Abos::an(&ordner.join("push.json")), VapidSchluessel::an(&ordner.join("vapid.json")));
+                (ordner, abos, schluessel)
+            }
+
+            fn anfrage(endpoint: &str, p256dh: &str, auth: &str, name: &str) -> JsonWert {
+                let text = |wert: &str| serde_json::to_string(wert).expect("Text");
+                JsonLeser::lesen(format!(r#"{{"endpoint": {}, "keys": {{"p256dh": {}, "auth": {}}}, "name": {}}}"#, text(endpoint), text(p256dh), text(auth), text(name)).as_bytes()).expect("JSON")
+            }
+
+            fn abo(endpoint: &str, name: &str) -> Abo {
+                Abo::lesen(&anfrage(endpoint, SCHLUESSEL, GEHEIMNIS, name), 100.0).expect("gültiges Abo")
+            }
+
+            #[test]
+            fn das_vapid_paar_entsteht_einmal_ist_brauchbar_und_nur_fuer_den_besitzer_lesbar() {
+                let (_, _, schluessel) = speicher("vapid-einmal");
+                assert!(schluessel.privat().is_none() && schluessel.oeffentlich().is_none());
+                let (neu, protokoll) = mitschreiben(|| schluessel.sicherstellen(100.0));
+                assert!(neu.expect("Schlüssel"), "beim ersten Mal entsteht ein Paar");
+                let privat = schluessel.privat().expect("privat");
+                let oeffentlich = schluessel.oeffentlich().expect("öffentlich");
+                assert_eq!(Secret::entbase64url(&privat).map(|bytes| bytes.len()), Some(32));
+                let punkt = Secret::entbase64url(&oeffentlich).expect("Punkt");
+                assert_eq!((punkt.len(), punkt[0]), (65, 4), "unkomprimierter P-256-Punkt");
+                assert_eq!(fs::metadata(&schluessel.datei).expect("Rechte").permissions().mode() & 0o777, 0o600);
+                assert!(protokoll.contains("was=erzeugt"), "{protokoll}");
+                assert!(!protokoll.contains(&privat), "der private Schlüssel steht nicht im Protokoll: {protokoll}");
+                let vorher = fs::read(&schluessel.datei).expect("Datei");
+                assert!(!schluessel.sicherstellen(200.0).expect("zweites Mal"), "Gegenprobe: ein vorhandenes Paar bleibt");
+                assert_eq!(fs::read(&schluessel.datei).expect("Datei"), vorher);
+                assert_eq!(schluessel.oeffentlich().as_deref(), Some(oeffentlich.as_str()));
+            }
+
+            #[test]
+            fn ein_kaputter_schluessel_wird_nie_ueberschrieben() {
+                let (_, _, schluessel) = speicher("vapid-kaputt");
+                for kaputt in ["", "kein json", r#"{"privat": 5}"#, r#"{"privat": "zu kurz"}"#, r#"{"x": 1}"#] {
+                    fs::write(&schluessel.datei, kaputt).expect("Datei");
+                    assert!(schluessel.privat().is_none(), "{kaputt:?}");
+                    assert!(schluessel.sicherstellen(100.0).is_err(), "{kaputt:?}");
+                    assert_eq!(fs::read_to_string(&schluessel.datei).expect("Datei"), kaputt, "nichts überschrieben");
+                }
+                fs::remove_file(&schluessel.datei).expect("weg");
+                assert!(schluessel.sicherstellen(100.0).expect("neu"), "Gegenprobe: ohne Datei entsteht ein Paar");
+            }
+
+            #[test]
+            fn zwei_gleichzeitige_einrichtungen_erzeugen_genau_ein_paar() {
+                let (_, _, schluessel) = speicher("vapid-gleichzeitig");
+                let schluessel = Arc::new(schluessel);
+                let faeden: Vec<_> = (0..6)
+                    .map(|_| {
+                        let schluessel = Arc::clone(&schluessel);
+                        std::thread::spawn(move || usize::from(schluessel.sicherstellen(100.0).expect("Schlüssel")))
+                    })
+                    .collect();
+                let neu: usize = faeden.into_iter().map(|faden| faden.join().expect("Faden")).sum();
+                assert_eq!(neu, 1);
+                assert!(schluessel.privat().is_some());
+            }
+
+            #[test]
+            fn abos_gelten_je_geraet_atomar_und_mit_recht_0600() {
+                let (_, abos, _) = speicher("abos-geraet");
+                assert_eq!((abos.anzahl(), abos.alle().len()), (0, 0));
+                let handy = abo(FCM, "Handy");
+                assert_eq!(abos.abonnieren(&handy).expect("Handy"), 1);
+                assert_eq!(abos.abonnieren(&abo("https://updates.push.services.mozilla.com/wpush/v2/zwei", "Laptop")).expect("Laptop"), 2);
+                assert_eq!(fs::metadata(&abos.datei).expect("Rechte").permissions().mode() & 0o777, 0o600);
+                let umbenannt = abo(FCM, "Neues Handy");
+                assert_eq!(abos.abonnieren(&umbenannt).expect("erneut"), 2, "dasselbe Gerät ersetzt seinen Eintrag");
+                let alle = abos.alle();
+                assert_eq!(alle.iter().map(|abo| abo.name.as_str()).collect::<Vec<_>>(), ["Neues Handy", "Laptop"]);
+                assert_eq!(alle[0].geraet, Abo::kennung(FCM));
+                assert_eq!((alle[0].endpoint.as_str(), alle[0].p256dh.as_str(), alle[0].auth.as_str()), (FCM, SCHLUESSEL, GEHEIMNIS));
+                assert!(
+                    !fs::read_dir(abos.datei.parent().expect("Ordner")).expect("Ordner").flatten().any(|eintrag| eintrag.file_name().to_string_lossy().starts_with(".push")),
+                    "keine Zwischendatei bleibt"
+                );
+            }
+
+            #[test]
+            fn abmelden_entfernt_nur_das_eine_geraet_und_unbekanntes_aendert_nichts() {
+                let (_, abos, _) = speicher("abos-abmelden");
+                abos.abonnieren(&abo(FCM, "Handy")).expect("Handy");
+                abos.abonnieren(&abo("https://web.push.apple.com/zwei", "iPad")).expect("iPad");
+                let vorher = fs::read(&abos.datei).expect("Datei");
+                assert!(!abos.abmelden("https://fcm.googleapis.com/fcm/send/anderer").expect("unbekannt"));
+                assert_eq!(fs::read(&abos.datei).expect("Datei"), vorher, "Gegenprobe: nichts geändert");
+                assert!(abos.abmelden(FCM).expect("Handy weg"));
+                assert_eq!(abos.alle().iter().map(|abo| abo.name.as_str()).collect::<Vec<_>>(), ["iPad"]);
+                assert!(!abos.abmelden(FCM).expect("zweites Mal"));
+            }
+
+            #[test]
+            fn die_grenze_von_32_geraeten_haelt_und_ein_vorhandenes_geraet_darf_trotzdem_erneuern() {
+                let (_, abos, _) = speicher("abos-grenze");
+                for nummer in 0..Abos::GRENZE {
+                    abos.abonnieren(&abo(&format!("https://fcm.googleapis.com/fcm/send/g{nummer}"), "Gerät")).expect("Gerät");
+                }
+                let vorher = fs::read(&abos.datei).expect("Datei");
+                let fehler = abos.abonnieren(&abo("https://fcm.googleapis.com/fcm/send/zuviel", "Gerät")).expect_err("Grenze");
+                assert!(fehler.to_string().contains("Höchstens 32"), "{fehler}");
+                assert_eq!(fs::read(&abos.datei).expect("Datei"), vorher);
+                assert_eq!(abos.abonnieren(&abo("https://fcm.googleapis.com/fcm/send/g3", "Erneuert")).expect("erneuert"), 32);
+                assert_eq!(abos.anzahl(), 32);
+            }
+
+            #[test]
+            fn gleichzeitige_anmeldungen_verlieren_kein_abo() {
+                let (_, abos, _) = speicher("abos-gleichzeitig");
+                let abos = Arc::new(abos);
+                let faeden: Vec<_> = (0..12)
+                    .map(|nummer| {
+                        let abos = Arc::clone(&abos);
+                        std::thread::spawn(move || abos.abonnieren(&abo(&format!("https://fcm.googleapis.com/fcm/send/t{nummer}"), "Gerät")).expect("Gerät"))
+                    })
+                    .collect();
+                for faden in faeden {
+                    faden.join().expect("Faden");
+                }
+                assert_eq!(abos.alle().len(), 12);
+            }
+
+            #[test]
+            fn entfernen_mehrerer_geraete_geschieht_in_einem_schritt() {
+                let (_, abos, _) = speicher("abos-entfernen");
+                let endpunkte: Vec<String> = (0..4).map(|nummer| format!("https://fcm.googleapis.com/fcm/send/e{nummer}")).collect();
+                for endpunkt in &endpunkte {
+                    abos.abonnieren(&abo(endpunkt, "Gerät")).expect("Gerät");
+                }
+                let weg = vec![Abo::kennung(&endpunkte[1]), Abo::kennung(&endpunkte[3]), "gibtsnicht".to_owned()];
+                assert_eq!(abos.entfernen(&weg).expect("entfernen"), 2);
+                assert_eq!(abos.alle().iter().map(|abo| abo.endpoint.clone()).collect::<Vec<_>>(), [endpunkte[0].clone(), endpunkte[2].clone()]);
+                assert_eq!(abos.entfernen(&[]).expect("nichts"), 0);
+            }
+
+            #[test]
+            fn jede_regel_des_abos_wird_einmal_gebrochen_und_einmal_gehalten() {
+                let gut = |endpoint: &str| Abo::lesen(&anfrage(endpoint, SCHLUESSEL, GEHEIMNIS, "Handy"), 1.0);
+                assert!(gut(FCM).is_ok() && gut("https://wns2-par02p.notify.windows.com/w/?token=x").is_ok(), "Gegenprobe: öffentliche Push-Stellen gelten");
+                let endpunkt = "Der Endpunkt ist eine https-Adresse einer öffentlichen Push-Stelle";
+                for schlecht in [
+                    "http://fcm.googleapis.com/x",
+                    "https://127.0.0.1/x",
+                    "https://192.168.178.38/x",
+                    "https://[::1]/x",
+                    "https://localhost/x",
+                    "https://tower.local/x",
+                    "https://dienst.internal/x",
+                    "https://nutzer:pass@fcm.googleapis.com/x",
+                    "https://fcm.googleapis.com:8443/x",
+                    "https://fcm.googleapis.com/x#teil",
+                    "https://einwort/x",
+                    "ftp://fcm.googleapis.com/x",
+                    "fcm.googleapis.com/x",
+                    "",
+                    "https://fcm.googleapis.com/\n",
+                ] {
+                    assert!(gut(schlecht).err().is_some_and(|regeln| regeln == vec![endpunkt]), "{schlecht:?}");
+                }
+                let lang = format!("https://fcm.googleapis.com/{}", "a".repeat(Abo::ENDPUNKT));
+                assert!(gut(&lang).is_err(), "zu lang");
+                let mut punkt = vec![4_u8; 65];
+                let falsche_laenge = Secret::base64url(&punkt[..64]);
+                punkt[0] = 2;
+                let komprimiert = Secret::base64url(&punkt);
+                for schluessel in [falsche_laenge.as_str(), komprimiert.as_str(), "", "kein base64!", "A"] {
+                    let fehler = Abo::lesen(&anfrage(FCM, schluessel, GEHEIMNIS, "Handy"), 1.0).err().expect("Schlüssel");
+                    assert_eq!(fehler, vec!["Das Gerät hat einen unkomprimierten P-256-Schlüssel"], "{schluessel:?}");
+                }
+                for geheimnis in [Secret::base64url(&[7_u8; 15]).as_str(), Secret::base64url(&[7_u8; 17]).as_str(), "", "%%"] {
+                    let fehler = Abo::lesen(&anfrage(FCM, SCHLUESSEL, geheimnis, "Handy"), 1.0).err().expect("Geheimnis");
+                    assert_eq!(fehler, vec!["Das Geheimnis der Anmeldung hat 16 Bytes"], "{geheimnis:?}");
+                }
+                let mut verfaelscht = abo(FCM, "Handy");
+                verfaelscht.geraet = "andere".into();
+                assert_eq!(verfaelscht.broken(), vec!["Die Gerätekennung gehört zum Endpunkt"]);
+                assert_eq!(Abos::an(&PathBuf::from("/nicht/da/push.json")).broken(), vec!["Die Datei der Abos liegt in einem Ordner"]);
+                assert_eq!(VapidSchluessel::an(&PathBuf::from("/nicht/da/vapid.json")).broken(), vec!["Die Datei des VAPID-Schlüssels liegt in einem Ordner"]);
+            }
+
+            #[test]
+            fn der_name_wird_gereinigt_gekuerzt_und_hat_einen_standard() {
+                assert_eq!(abo(FCM, "  Handy\u{7}\n von mir  ").name, "Handy von mir");
+                assert_eq!(abo(FCM, &"ä".repeat(90)).name.chars().count(), Abo::NAME);
+                for leer in ["", "   ", "\n\t"] {
+                    assert_eq!(abo(FCM, leer).name, Abo::STANDARDNAME, "{leer:?}");
+                }
+            }
+
+            #[test]
+            fn unlesbare_eintraege_werden_uebersprungen_und_gueltige_bleiben() {
+                let (_, abos, _) = speicher("abos-unlesbar");
+                let gut = abo(FCM, "Handy");
+                let text = crate::JsonSchreiber::ZEILE.text(&gut.eintrag());
+                fs::write(&abos.datei, format!(r#"{{"abos": [5, {{"geraet": "x"}}, {{"endpoint": "http://a"}}, {text}, null]}}"#)).expect("Datei");
+                assert_eq!((abos.anzahl(), abos.alle().len()), (5, 1));
+                assert_eq!(abos.alle()[0].geraet, gut.geraet);
+            }
+
+            #[test]
+            fn beliebige_dateien_und_anfragen_bringen_nichts_zum_absturz() {
+                const ZEICHEN: &[u8] = b"{}[]\":, 0123456789abcdefABCDEF-_nulltruefalse\\\xc3\xa4httpsfcm.googleapis.com/endpointkeysp256dhauthabosgeraet";
+                let (_, abos, schluessel) = speicher("abos-fuzz");
+                let mut dice = Dice::new(0xAB05_0001);
+                for _ in 0..Dice::rounds(300) {
+                    let laenge = (dice.zahl() % 160) as usize;
+                    let roh: Vec<u8> = (0..laenge).map(|_| ZEICHEN[(dice.zahl() % ZEICHEN.len() as u64) as usize]).collect();
+                    fs::write(&abos.datei, &roh).expect("Datei");
+                    fs::write(&schluessel.datei, &roh).expect("Datei");
+                    let _ = (abos.anzahl(), abos.alle(), schluessel.privat(), schluessel.oeffentlich());
+                    if let Ok(daten) = JsonLeser::lesen(&roh) {
+                        if let Ok(abo) = Abo::lesen(&daten, 1.0) {
+                            assert!(abo.broken().is_empty());
+                        }
+                        let _ = Abo::aus_eintrag(&daten);
+                    }
+                    let text = String::from_utf8_lossy(&roh).into_owned();
+                    assert!(Abo::lesen(&anfrage(&text, &text, &text, &text), 1.0).is_err(), "{text:?}");
+                    let _ = (Secret::entbase64url(&text), Abo::endpunkt_passt(&text));
+                    assert!(abos.abmelden(&text).is_ok());
+                }
             }
         }
 
