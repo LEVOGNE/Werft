@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.49 (2026-12-21)
+
+- Behoben: Patches aus `git diff` behalten jetzt ihre letzte Leerzeile und lassen sich mit `git apply` sauber anwenden.
+- Geändert: Die Ausgabe von Git-Befehlen wird nicht mehr gekürzt, damit Patch-Dateien vollständig bleiben.
+- Geändert: Die Fehlermeldung bei fehlgeschlagenen Git-Befehlen steht jetzt an einer einzigen Stelle.
+
 ## 0.1.48 (2026-12-21)
 
 - Neue Anmeldeseite unter `/anmelden` mit Passkey. Nach der Einrichtung folgt die Anmeldung gleich.

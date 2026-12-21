@@ -2028,11 +2028,16 @@ impl Befehl {
 
     pub(crate) fn ausfuehren(&self, prozess: &impl Prozess) -> Result<String, Fehlschlag> {
         let ausgabe = self.roh(prozess)?;
-        if ausgabe.code != 0 {
-            let meldung = if ausgabe.fehler.is_empty() { &ausgabe.aus } else { &ausgabe.fehler };
-            return Err(Fehlschlag::Code { kopf: self.kopf(), meldung: Self::ende(meldung) });
-        }
+        self.pruefen(&ausgabe)?;
         Ok(ausgabe.aus.trim().to_string())
+    }
+
+    pub(crate) fn pruefen(&self, ausgabe: &Ausgabe) -> Result<(), Fehlschlag> {
+        if ausgabe.code == 0 {
+            return Ok(());
+        }
+        let meldung = if ausgabe.fehler.is_empty() { &ausgabe.aus } else { &ausgabe.fehler };
+        Err(Fehlschlag::Code { kopf: self.kopf(), meldung: Self::ende(meldung) })
     }
 
     pub(crate) fn roh(&self, prozess: &impl Prozess) -> Result<Ausgabe, Fehlschlag> {
@@ -2271,9 +2276,20 @@ impl<P: Prozess> Git<P> {
     }
 
     pub(crate) fn aufruf(&self, argumente: &[&str], eingabe: Option<&str>) -> Result<String, Fehlschlag> {
+        self.befehl(self.alle(argumente)).mit_eingabe(eingabe).ausfuehren(&self.prozess)
+    }
+
+    pub(crate) fn flicken(&self, argumente: &[&str]) -> Result<String, Fehlschlag> {
+        let befehl = self.befehl(self.alle(argumente));
+        let ausgabe = befehl.roh(&self.prozess)?;
+        befehl.pruefen(&ausgabe)?;
+        Ok(ausgabe.aus)
+    }
+
+    fn alle(&self, argumente: &[&str]) -> Vec<OsString> {
         let mut alle: Vec<OsString> = vec!["git".into(), "-C".into(), self.ordner.clone().into()];
         alle.extend(argumente.iter().map(OsString::from));
-        self.befehl(alle).mit_eingabe(eingabe).ausfuehren(&self.prozess)
+        alle
     }
 
     pub(crate) fn holen(&self, repo: &str, zweig: &str) -> Result<(), Fehlschlag> {
@@ -4910,6 +4926,32 @@ pub(crate) mod tests {
             assert_eq!(git.prozess.aufrufe.borrow()[0].2.as_deref(), Some("Nachricht"));
             assert!(git.holen("o/r", "main").is_err());
             assert_eq!(git.prozess.aufrufe.borrow().len(), 2);
+        }
+
+        #[test]
+        fn git_flicken_behaelt_die_leerzeile_am_ende_des_patches() {
+            let wurzel = super::ordner("git-flicken");
+            let arbeit = wurzel.join("arbeit");
+            let git = repo(&arbeit);
+            git.aufruf(&["init", "--quiet", "--initial-branch=main"], None).expect("init");
+            fs::write(arbeit.join("datei.txt"), "a\nb\nc\n\nd\n").expect("schreiben");
+            git.aufruf(&["add", "-A"], None).expect("add");
+            git.aufruf(&["-c", "user.name=Werft", "-c", "user.email=werft@example.invalid", "commit", "--quiet", "-m", "eins"], None).expect("commit");
+            fs::write(arbeit.join("datei.txt"), "A\nb\nc\n\nd\n").expect("ändern");
+            git.aufruf(&["add", "-A"], None).expect("add");
+            let patch = git.flicken(&["diff", "--cached", "--binary", "HEAD"]).expect("patch");
+            assert!(patch.ends_with("\n c\n \n"), "{patch:?}");
+            let klon = wurzel.join("klon");
+            let (quelle, ziel) = (arbeit.to_string_lossy().into_owned(), klon.to_string_lossy().into_owned());
+            Befehl::neu(["git", "clone", "--quiet", quelle.as_str(), ziel.as_str()]).ausfuehren(&Prozesse).expect("klonen");
+            let frisch = Git::neu(&klon, None);
+            let datei = wurzel.join("reparatur.patch");
+            let pfad = datei.to_string_lossy().into_owned();
+            fs::write(&datei, &patch).expect("patch schreiben");
+            frisch.aufruf(&["apply", "--check", pfad.as_str()], None).expect("git apply --check nimmt den ungekürzten Patch an");
+            fs::write(&datei, format!("{}\n", patch.trim())).expect("gekürzt schreiben");
+            assert!(matches!(frisch.aufruf(&["apply", "--check", pfad.as_str()], None), Err(Fehlschlag::Code { .. })), "der gekürzte Patch muss scheitern");
+            fs::remove_dir_all(&wurzel).expect("aufräumen");
         }
 
         fn repo(ordner: &Path) -> Git {
