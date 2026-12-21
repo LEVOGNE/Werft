@@ -742,8 +742,7 @@ parts!(Foundation = 1: TomlLeser, Benutzerdatenbank, Fassung, Aenderung, Eintrag
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::fundament::tests::ordner;
-    use crate::tests::{BEISPIELE, TAGEBUCH};
+    use crate::fundament::tests::{BEISPIELE, TAGEBUCH, ordner};
 
     pub(crate) mod leser {
         use std::{collections::BTreeMap, ffi::OsStr, fs, io::Write as _, os::unix::ffi::OsStrExt};

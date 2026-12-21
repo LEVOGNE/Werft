@@ -29,7 +29,7 @@ Mit `--pruefen` am Ende zeigt der Installer nur, was noch fehlt, und ändert nic
 
 ## Werft in Rust
 
-Die Werft zieht gerade nach Rust um. Das Programm `werft` kann schon zeigen, welche Einstellungen gelten:
+Die Werft zieht gerade nach Rust um. Der Quelltext liegt in sechs Dateien unter `src/`, geordnet von unten nach oben: `fundament.rs` → `leser.rs` → `speicher.rs` → `fach.rs` → `server.rs` → `main.rs` (Schaltzentrale). Jede Datei trägt ihre Tests selbst. Das Programm `werft` kann schon zeigen, welche Einstellungen gelten:
 
 ```sh
 werft einstellungen            # liest /etc/werft/einstellungen.json

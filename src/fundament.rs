@@ -3507,6 +3507,16 @@ parts!(Foundation = 1: Settings, Problem, SecurityLog, Secret, Cookies, Client, 
 
 #[cfg(test)]
 pub(crate) mod tests {
+    pub(crate) const BEISPIELE: [(&str, &[u8]); 5] = [
+        ("zustand.json", include_bytes!("../tests/beispiele/zustand.json")),
+        ("briefe/20261209-061605-4242-123456.json", include_bytes!("../tests/beispiele/briefe/20261209-061605-4242-123456.json")),
+        ("projekte.json", include_bytes!("../tests/beispiele/projekte.json")),
+        ("ki-kasse.json", include_bytes!("../tests/beispiele/ki-kasse.json")),
+        ("einstellungen.json", include_bytes!("../tests/beispiele/einstellungen.json")),
+    ];
+
+    pub(crate) const TAGEBUCH: &[u8] = include_bytes!("../tests/beispiele/tagebuch.jsonl");
+
     pub(crate) mod fundament {
         use std::{
             env,
