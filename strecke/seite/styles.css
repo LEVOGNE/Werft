@@ -1737,6 +1737,10 @@ html[data-form="tv"] :focus-visible {
   }
 }
 
+.rail__item[aria-pressed="true"] {
+  color: var(--color-text);
+}
+
 .rail__item[aria-current="true"] {
   background: var(--glass-bg);
   color: var(--color-text);

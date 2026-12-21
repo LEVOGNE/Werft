@@ -3756,6 +3756,7 @@ impl Seite {
         ("/icons/maskable-icon-512x512.png", "icons/maskable-icon-512x512.png", "image/png"),
         ("/manifest.webmanifest", "manifest.webmanifest", "application/manifest+json"),
     ];
+    const DIENSTE: &'static [(&'static str, &'static str, &'static str)] = &[("/sw.js", "sw.js", "text/javascript; charset=utf-8")];
     const ZERTIFIKATE: &'static [(&'static str, &'static str, &'static str)] = &[("/tower-ca.crt", "ca.crt", "application/x-x509-ca-cert")];
     const UNBEKANNT: &'static str = "Unbekannte Anfrage.";
     const NICHT_LESBAR: &'static str = "Die Daten konnten nicht gelesen werden. Details im Protokoll.";
@@ -3897,7 +3898,7 @@ impl Seite {
 
     fn quelle(&self, pfad: &str) -> Option<(PathBuf, &'static str)> {
         let finden = |tafel: &'static [(&'static str, &'static str, &'static str)], ordner: &Path| tafel.iter().find(|(url, _, _)| *url == pfad).map(|(_, datei, typ)| (ordner.join(datei), *typ));
-        finden(Self::DATEIEN, &self.wurzel).or_else(|| finden(Self::ZERTIFIKATE, &self.zertifikate))
+        finden(Self::DATEIEN, &self.wurzel).or_else(|| finden(Self::DIENSTE, &self.wurzel)).or_else(|| finden(Self::ZERTIFIKATE, &self.zertifikate))
     }
 
     async fn lesen(&self, pfad: &str, datei: PathBuf, typ: &'static str) -> Teile {
@@ -4353,7 +4354,7 @@ pub(crate) mod tests {
             let zertifikate = wurzel.join("tls");
             fs::create_dir_all(&zertifikate).expect("TLS");
             let seite = wurzel.join("seite");
-            for (url, datei, _) in Seite::DATEIEN {
+            for (url, datei, _) in Seite::DATEIEN.iter().chain(Seite::DIENSTE) {
                 let ziel = seite.join(datei);
                 fs::create_dir_all(ziel.parent().expect("Ordner")).expect("Unterordner");
                 fs::write(ziel, inhalt(url)).expect("Datei");
@@ -4388,7 +4389,7 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn dateien_kommen_mit_typ_inhalt_und_koepfen() {
             let (router, _, _) = router("server-dateien");
-            let tafel = Seite::DATEIEN.iter().chain(Seite::ZERTIFIKATE);
+            let tafel = Seite::DATEIEN.iter().chain(Seite::DIENSTE).chain(Seite::ZERTIFIKATE);
             let mut zahl = 0;
             for (url, _, typ) in tafel {
                 let (status, kopf, koerper) = holen(&router, Method::GET, url).await;
@@ -4400,9 +4401,87 @@ pub(crate) mod tests {
                 sicherheitskoepfe(&kopf);
                 zahl += 1;
             }
-            assert_eq!(zahl, 12);
+            assert_eq!(zahl, 13);
             let (_, _, mit_frage) = holen(&router, Method::GET, "/app.js?v=3").await;
             assert_eq!(mit_frage, inhalt("/app.js"));
+        }
+
+        fn seite_lesen(datei: &str) -> String {
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("strecke/seite").join(datei)).unwrap_or_else(|fehler| panic!("{datei}: {fehler}"))
+        }
+
+        #[test]
+        fn die_seite_im_repo_hat_alle_ausgelieferten_dateien() {
+            let seite = Path::new(env!("CARGO_MANIFEST_DIR")).join("strecke/seite");
+            for (url, datei, _) in Seite::DATEIEN.iter().chain(Seite::DIENSTE) {
+                assert!(seite.join(datei).is_file(), "{url} wird ausgeliefert, aber {datei} fehlt in strecke/seite");
+            }
+            assert!(!seite.join("irgendwas-fehlt.js").is_file(), "Gegenprobe: eine fehlende Datei fällt auf");
+        }
+
+        #[test]
+        fn das_manifest_macht_die_seite_installierbar() {
+            let manifest = JsonLeser::lesen(seite_lesen("manifest.webmanifest").as_bytes()).expect("Manifest ist JSON");
+            let text = |name: &str| match manifest.feld(name) {
+                Some(JsonWert::Text(wert)) => wert.clone(),
+                _ => String::new(),
+            };
+            for feld in ["id", "name", "short_name", "start_url", "scope", "background_color", "theme_color", "description"] {
+                assert!(!text(feld).is_empty(), "{feld} fehlt");
+            }
+            assert_eq!(text("display"), "standalone");
+            assert_eq!(text("start_url"), "/");
+            let Some(JsonWert::Liste(symbole)) = manifest.feld("icons") else { panic!("icons fehlt") };
+            let symbol = |groesse: &str, zweck: &str| {
+                symbole.iter().any(|eintrag| {
+                    let feld = |name: &str| match eintrag.feld(name) {
+                        Some(JsonWert::Text(wert)) => wert.clone(),
+                        _ => String::new(),
+                    };
+                    feld("sizes") == groesse && feld("purpose") == zweck && feld("type") == "image/png" && Seite::DATEIEN.iter().any(|(url, _, _)| *url == feld("src"))
+                })
+            };
+            assert!(symbol("192x192", "any"), "192er Symbol fehlt oder wird nicht ausgeliefert");
+            assert!(symbol("512x512", "any"), "512er Symbol fehlt oder wird nicht ausgeliefert");
+            assert!(symbol("512x512", "maskable"), "maskierbares Symbol fehlt oder wird nicht ausgeliefert");
+            assert!(!symbol("64x64", "any"), "Gegenprobe: ein nicht vorhandenes Symbol wird nicht gefunden");
+        }
+
+        #[test]
+        fn der_dienst_empfaengt_eilmeldungen_und_oeffnet_die_seite_beim_klick() {
+            let dienst = seite_lesen("sw.js");
+            for erwartet in ["addEventListener('push'", "addEventListener('notificationclick'", "showNotification(", "clients.openWindow(", "clients.matchAll(", "skipWaiting", "clients.claim"] {
+                assert!(dienst.contains(erwartet), "sw.js: {erwartet} fehlt");
+            }
+            let ereignisse: Vec<&str> = crate::Ereignis::ALLE.iter().map(|ereignis| ereignis.kennung()).collect();
+            assert!(ereignisse.contains(&"auftrag_fertig") && dienst.contains("'auftrag_fertig'"), "ruhig ist nur der fertige Auftrag");
+            for feld in ["titel", "text", "ereignis", "projekt", "marke"] {
+                assert!(dienst.contains(feld), "sw.js liest das Feld {feld} der Nutzlast nicht");
+                assert!(
+                    crate::Eilmeldung::neu(crate::Ereignis::AuftragFertig, "p", "t").nutzlast().windows(feld.len() + 2).any(|stueck| stueck == format!("\"{feld}\"").as_bytes()),
+                    "die Nutzlast hat kein Feld {feld}"
+                );
+            }
+            assert!(!dienst.contains("title="), "kein title-Attribut");
+        }
+
+        #[test]
+        fn die_seite_spricht_jeden_befehl_der_anmeldung_und_der_eilmeldungen() {
+            let app = seite_lesen("app.js");
+            let alle: Vec<(&str, &str)> = crate::Registrierung::BEFEHLE.iter().chain(crate::Einlass::BEFEHLE).chain(crate::Push::BEFEHLE).copied().collect();
+            assert_eq!(alle.len(), 8);
+            for (pfad, befehl) in alle {
+                let kurz = pfad.strip_prefix("/api").expect("unter /api");
+                assert!(app.contains(&format!("'{kurz}'")), "app.js ruft {befehl} ({pfad}) nicht auf");
+            }
+            assert!(!app.contains("'/anmeldung/gibtsnicht'"), "Gegenprobe: ein erfundener Pfad kommt nicht vor");
+            for befehl in ["anmeldung.abmelden", "eilmeldung.umschalten"] {
+                assert!(app.contains(&format!("'{befehl}'")), "{befehl} fehlt im Befehlsregister");
+                assert!(app.contains(&format!("action: '{befehl}'")), "{befehl} hat keinen Knopf");
+            }
+            assert!(app.contains("static worker = '/sw.js'"), "der Dienst wird nicht angemeldet");
+            assert!(app.contains("this.passkey.required()"), "die Anmeldeansicht erscheint nur, wenn der Server eine Sitzung verlangt");
+            assert!(app.contains("push.state === null ? null"), "der Knopf erscheint nur, wenn der Server Eilmeldungen meldet");
         }
 
         #[tokio::test]
@@ -7026,7 +7105,7 @@ pub(crate) mod tests {
             #[tokio::test]
             async fn ohne_sitzung_kommt_nur_durch_was_zur_anmeldung_gehoert() {
                 let (aufbau, mut geraet) = mit_passkey("einlass-ohne-sitzung");
-                for offen in ["/", "/app.js", "/styles.css", "/manifest.webmanifest", "/favicon.svg", "/tower-ca.crt", "/irgendeine-seite"] {
+                for offen in ["/", "/app.js", "/styles.css", "/manifest.webmanifest", "/sw.js", "/favicon.svg", "/tower-ca.crt", "/irgendeine-seite"] {
                     assert_eq!(holen(&aufbau, offen, None).await.0, StatusCode::OK, "{offen}");
                 }
                 for geschuetzt in ["/api/status", "/api/live", "/api/bericht/abc", "//api/status", "///api/status", "/api/anmeldung/start", "/api/unbekannt"] {

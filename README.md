@@ -80,6 +80,9 @@ Eilmeldungen aufs Handy (Web Push mit VAPID, Crate `web-push`):
 - `POST /api/push/abmelden` (Befehl `push.abmelden`) nimmt `{"endpoint": "…"}`. Antwort: `{"ok": true, "entfernt": true|false}`.
 - Alle drei Routen verlangen eine gültige Sitzung und antworten sonst mit 401.
 - Gemeldet werden sieben Ereignisse: Auftrag fertig, gescheitert, angehalten, Warteschlange angehalten, Prüfung rot, Budget fast leer, Dienst ausgefallen. Die Nachricht ist verschlüsselt (aes128gcm) und trägt Ereignis, Titel, Text und Projekt. Antwortet die Push-Stelle mit 404 oder 410, wird das Abo entfernt; jeder andere Fehler lässt es stehen.
+- Die Seite (`strecke/seite`) ist als App installierbar: `manifest.webmanifest` mit Namen, Farben, Symbolen und `display: standalone`, dazu der Service Worker `sw.js` (ohne Anmeldung ausgeliefert, Typ `text/javascript`). Er zeigt jede Eilmeldung als Benachrichtigung, dringende bleiben stehen, und ein Klick holt die offene Seite nach vorn oder öffnet sie.
+- Die Anmeldeansicht (`/anmelden`) erscheint nur, wenn der Server eine Sitzung verlangt (401 `unauthorized`): ein Knopf zum Anmelden mit dem Passkey und ein Feld für den einmaligen Code, um einen Passkey einzurichten. Nach dem Einrichten folgt die Anmeldung gleich. In der Leiste links steht dann „Abmelden“ (Befehl `anmeldung.abmelden`).
+- Der Knopf „Eilmeldungen: an/aus“ (Befehl `eilmeldung.umschalten`) steht nur in der Leiste, wenn der Browser Push kann und `POST /api/push/schluessel` einen Schlüssel liefert. Die Python-Werft kennt beides nicht, deshalb zeigt die Seite dort weder Anmeldung noch Knopf.
 
 Briefe in einem Briefkasten-Ordner zeigt:
 
