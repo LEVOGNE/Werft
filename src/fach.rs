@@ -7418,6 +7418,7 @@ impl<P: Prozess + Clone, B: Besitzer> Einrichtung<P, B> {
         ("Benutzer pruef, seite, freigabe, vorschau", Self::benutzer_fehlen, Self::benutzer),
         ("Ordner und Rechte unter /srv", Self::ordner_falsch, Self::ordner),
         ("Einstellungen dieses Rechners", Self::einstellungen_fehlen, Self::einstellungen_anlegen),
+        ("VAPID-Schlüssel für Eilmeldungen", Self::vapid_fehlt, Self::vapid),
         ("Programm der Werft nach /opt/strecke", Self::code_anders, Self::code_einspielen),
         ("Rust für pruef, freigabe, vorschau", Self::rust_fehlt, Self::rust),
         ("uv für pruef und vorschau", Self::uv_fehlt, Self::uv),
@@ -7645,6 +7646,21 @@ impl<P: Prozess + Clone, B: Besitzer> Einrichtung<P, B> {
         let einstellungen = Self::erkennen(&route, &schnitt)?;
         let datei = self.ort(Ort::EINSTELLUNGEN);
         JsonSchreiber::DATEI.ablegen_mit(&datei, &einstellungen.json(), Some(Self::DATEIRECHT)).map_err(|fehler| format!("{} ließ sich nicht schreiben: {fehler}", datei.display()))
+    }
+
+    pub(crate) fn vapid_fehlt(&self) -> bool {
+        VapidSchluessel::an(&self.ort(Ort::VAPID)).privat().is_none()
+    }
+
+    pub(crate) fn vapid(&self) -> Result<(), String> {
+        let datei = self.ort(Ort::VAPID);
+        let fehler = |grund: io::Error| format!("{}: {grund}", datei.display());
+        VapidSchluessel::an(&datei).sicherstellen(Uhr::jetzt()).map_err(fehler)?;
+        let (benutzer, gruppe) = self.kennungen("seite", "seite").ok_or("seite fehlt in der Benutzerdatenbank")?;
+        for pfad in [datei.clone(), datei.with_extension("lock")].iter().filter(|pfad| pfad.exists()) {
+            self.besitzer.uebergeben(pfad, benutzer, gruppe).map_err(fehler)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn dateien(wurzel: &Path) -> BTreeMap<PathBuf, PathBuf> {
@@ -8135,6 +8151,282 @@ impl Input {
 }
 
 parts!(Domain = 3: Account, Field, Resources, Ampel);
+
+#[cfg_attr(not(test), expect(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ereignis {
+    AuftragFertig,
+    AuftragGescheitert,
+    AuftragAngehalten,
+    WarteschlangeAngehalten,
+    PruefungRot,
+    BudgetFastLeer,
+    DienstAusgefallen,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ausgang {
+    Zugestellt,
+    Abgelaufen,
+    Fehler(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Zustellbericht {
+    pub(crate) zugestellt: usize,
+    pub(crate) abgelaufen: usize,
+    pub(crate) fehlgeschlagen: usize,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) struct Eilmeldung {
+    pub(crate) ereignis: Ereignis,
+    pub(crate) projekt: String,
+    pub(crate) text: String,
+}
+
+impl Part for Eilmeldung {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Eilmeldung";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Das Projekt ist höchstens 80 Zeichen lang", holds: |meldung| meldung.projekt.chars().count() <= Eilmeldung::PROJEKT },
+        Rule { text: "Der Text ist höchstens 300 Zeichen lang", holds: |meldung| meldung.text.chars().count() <= Eilmeldung::TEXT },
+        Rule { text: "Der Text verrät keinen Schlüssel", holds: |meldung| !Log::verraet(&meldung.text) },
+        Rule { text: "Die Nutzlast passt in eine Web-Push-Nachricht", holds: |meldung| meldung.nutzlast().len() <= Eilmeldung::NUTZLAST },
+    ];
+}
+
+impl Domain for Eilmeldung {}
+
+parts!(Domain = 3: Ereignis, Ausgang, Zustellbericht);
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Ereignis {
+    pub(crate) const ALLE: [Self; 7] =
+        [Self::AuftragFertig, Self::AuftragGescheitert, Self::AuftragAngehalten, Self::WarteschlangeAngehalten, Self::PruefungRot, Self::BudgetFastLeer, Self::DienstAusgefallen];
+
+    pub(crate) fn kennung(self) -> &'static str {
+        match self {
+            Self::AuftragFertig => "auftrag_fertig",
+            Self::AuftragGescheitert => "auftrag_gescheitert",
+            Self::AuftragAngehalten => "auftrag_angehalten",
+            Self::WarteschlangeAngehalten => "warteschlange_angehalten",
+            Self::PruefungRot => "pruefung_rot",
+            Self::BudgetFastLeer => "budget_fast_leer",
+            Self::DienstAusgefallen => "dienst_ausgefallen",
+        }
+    }
+
+    pub(crate) fn aus_kennung(kennung: &str) -> Option<Self> {
+        Self::ALLE.into_iter().find(|ereignis| ereignis.kennung() == kennung)
+    }
+
+    pub(crate) fn aus_auftrag(status: &str) -> Option<Self> {
+        match status {
+            "fertig" => Some(Self::AuftragFertig),
+            "gescheitert" => Some(Self::AuftragGescheitert),
+            "angehalten" => Some(Self::AuftragAngehalten),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn titel(self) -> &'static str {
+        match self {
+            Self::AuftragFertig => "Auftrag fertig",
+            Self::AuftragGescheitert => "Auftrag gescheitert",
+            Self::AuftragAngehalten => "Auftrag angehalten",
+            Self::WarteschlangeAngehalten => "Warteschlange angehalten",
+            Self::PruefungRot => "Prüfung rot",
+            Self::BudgetFastLeer => "Budget fast leer",
+            Self::DienstAusgefallen => "Dienst ausgefallen",
+        }
+    }
+
+    pub(crate) fn marke(self) -> &'static str {
+        match self {
+            Self::AuftragFertig => "tada",
+            Self::AuftragGescheitert | Self::PruefungRot => "x",
+            Self::AuftragAngehalten | Self::WarteschlangeAngehalten => "pause_button",
+            Self::BudgetFastLeer => "moneybag",
+            Self::DienstAusgefallen => "rotating_light",
+        }
+    }
+
+    pub(crate) fn dringend(self) -> bool {
+        self != Self::AuftragFertig
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl Eilmeldung {
+    pub(crate) const PROJEKT: usize = 80;
+    pub(crate) const TEXT: usize = 300;
+    pub(crate) const NUTZLAST: usize = 3_000;
+
+    pub(crate) fn neu(ereignis: Ereignis, projekt: &str, text: &str) -> Self {
+        let bereinigt = |roh: &str, grenze: usize| -> String { Log::schwaerzen(roh).chars().map(|zeichen| if zeichen.is_control() { ' ' } else { zeichen }).take(grenze).collect() };
+        Self { ereignis, projekt: bereinigt(projekt, Self::PROJEKT), text: bereinigt(text, Self::TEXT) }
+    }
+
+    pub(crate) fn titel(&self) -> String {
+        if self.projekt.is_empty() { format!("Werft: {}", self.ereignis.titel()) } else { format!("Werft: {} {}", self.projekt, self.ereignis.titel().to_lowercase()) }
+    }
+
+    pub(crate) fn nutzlast(&self) -> Vec<u8> {
+        let text = |wert: &str| JsonWert::Text(wert.to_owned());
+        let daten = JsonWert::Tafel(vec![
+            ("ereignis".into(), text(self.ereignis.kennung())),
+            ("titel".into(), text(&self.titel())),
+            ("text".into(), text(&self.text)),
+            ("projekt".into(), text(&self.projekt)),
+            ("marke".into(), text(self.ereignis.marke())),
+        ]);
+        JsonSchreiber::ZEILE.text(&daten).into_bytes()
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) trait Versender: Domain {
+    fn senden(&self, abo: &Abo, meldung: &Eilmeldung) -> Ausgang;
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) struct Pushdienst<A: Anfrage = Https> {
+    pub(crate) privat: String,
+    pub(crate) absender: String,
+    pub(crate) anfrage: A,
+}
+
+impl<A: Anfrage> Part for Pushdienst<A> {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Pushdienst";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Der VAPID-Schlüssel ist brauchbar", holds: |dienst| Vapid::oeffentlich(&dienst.privat).is_ok() },
+        Rule { text: "Der Absender ist eine https- oder mailto-Adresse", holds: |dienst| dienst.absender.starts_with("https://") || dienst.absender.starts_with("mailto:") },
+    ];
+}
+
+impl<A: Anfrage> Domain for Pushdienst<A> {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<A: Anfrage> Pushdienst<A> {
+    pub(crate) const ZEIT: Duration = Duration::from_secs(15);
+    pub(crate) const LEBEN: u32 = 86_400;
+    pub(crate) const ABGELAUFEN: [u16; 2] = [404, 410];
+
+    pub(crate) fn mit(privat: &str, absender: &str, anfrage: A) -> Self {
+        Log::verbergen(privat);
+        Self { privat: privat.to_owned(), absender: absender.to_owned(), anfrage }
+    }
+
+    pub(crate) fn gesuch(&self, abo: &Abo, meldung: &Eilmeldung) -> Result<Gesuch, String> {
+        let fehler = |grund: web_push::WebPushError| grund.to_string();
+        let info = web_push::SubscriptionInfo::new(&abo.endpoint, &abo.p256dh, &abo.auth);
+        let mut signatur = web_push::VapidSignatureBuilder::from_base64(&self.privat, &info).map_err(fehler)?;
+        signatur.add_claim("sub", self.absender.as_str());
+        let signatur = signatur.build().map_err(fehler)?;
+        let nutzlast = meldung.nutzlast();
+        let mut bau = web_push::WebPushMessageBuilder::new(&info);
+        bau.set_payload(web_push::ContentEncoding::Aes128Gcm, &nutzlast);
+        bau.set_vapid_signature(signatur);
+        bau.set_ttl(Self::LEBEN);
+        bau.set_urgency(if meldung.ereignis.dringend() { web_push::Urgency::High } else { web_push::Urgency::Normal });
+        let nachricht = bau.build().map_err(fehler)?;
+        let anfrage = web_push::request_builder::build_request::<Vec<u8>>(nachricht);
+        let mut gesuch = Gesuch::neu("POST", anfrage.uri().to_string(), Self::ZEIT);
+        for (name, wert) in anfrage.headers() {
+            if name.as_str() != "content-length" {
+                gesuch = gesuch.mit_kopf(name.as_str(), wert.to_str().map_err(|grund| grund.to_string())?);
+            }
+        }
+        Ok(gesuch.mit_inhalt(anfrage.into_body()))
+    }
+}
+
+impl<A: Anfrage> Versender for Pushdienst<A> {
+    fn senden(&self, abo: &Abo, meldung: &Eilmeldung) -> Ausgang {
+        let beginn = Instant::now();
+        let ohne_adresse = |text: String| text.replace(&abo.endpoint, &abo.rechner());
+        let ausgang = match self.gesuch(abo, meldung) {
+            Err(grund) => Ausgang::Fehler(ohne_adresse(grund)),
+            Ok(gesuch) if !gesuch.broken().is_empty() => Ausgang::Fehler(gesuch.broken().join("; ")),
+            Ok(gesuch) => match self.anfrage.senden(&gesuch) {
+                Ok(antwort) if antwort.erfolg() => Ausgang::Zugestellt,
+                Ok(antwort) if Self::ABGELAUFEN.contains(&antwort.code) => Ausgang::Abgelaufen,
+                Ok(antwort) => Ausgang::Fehler(format!("Push-Stelle antwortete mit Code {}", antwort.code)),
+                Err(fehler) => Ausgang::Fehler(ohne_adresse(fehler.to_string())),
+            },
+        };
+        let bericht = match &ausgang {
+            Ausgang::Zugestellt => "zugestellt".to_owned(),
+            Ausgang::Abgelaufen => "Abo abgelaufen".to_owned(),
+            Ausgang::Fehler(grund) => format!("fehlgeschlagen: {grund}"),
+        };
+        Self::log(
+            "senden",
+            &[("geraet", &abo.geraet), ("rechner", &abo.rechner()), ("ereignis", meldung.ereignis.kennung()), ("dauer", &format!("{:.1} s", beginn.elapsed().as_secs_f64())), ("ergebnis", &bericht)],
+        );
+        ausgang
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) struct Eilmeldungen<V: Versender> {
+    pub(crate) abos: Abos,
+    pub(crate) versender: V,
+}
+
+impl<V: Versender> Part for Eilmeldungen<V> {
+    type Level = Tier<3>;
+    const NAME: &'static str = "Eilmeldungen";
+    const RULES: &'static [Rule<Self>] = &[Rule { text: "Die Abos sind gültig", holds: |meldungen| meldungen.abos.broken().is_empty() }];
+}
+
+impl<V: Versender> Domain for Eilmeldungen<V> {}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<V: Versender> Eilmeldungen<V> {
+    pub(crate) fn neu(abos: Abos, versender: V) -> Self {
+        Self { abos, versender }
+    }
+
+    pub(crate) fn auftrag(&self, status: &str, projekt: &str, text: &str) -> Option<Zustellbericht> {
+        Ereignis::aus_auftrag(status).map(|ereignis| self.melden(ereignis, projekt, text))
+    }
+
+    pub(crate) fn melden(&self, ereignis: Ereignis, projekt: &str, text: &str) -> Zustellbericht {
+        let meldung = Eilmeldung::neu(ereignis, projekt, text);
+        let mut bericht = Zustellbericht::default();
+        let mut tot = Vec::new();
+        for abo in self.abos.alle() {
+            match self.versender.senden(&abo, &meldung) {
+                Ausgang::Zugestellt => bericht.zugestellt += 1,
+                Ausgang::Abgelaufen => {
+                    bericht.abgelaufen += 1;
+                    tot.push(abo.geraet);
+                }
+                Ausgang::Fehler(_) => bericht.fehlgeschlagen += 1,
+            }
+        }
+        if !tot.is_empty()
+            && let Err(fehler) = self.abos.entfernen(&tot)
+        {
+            Self::log("entfernen", &[("ergebnis", &format!("abgelaufene Abos nicht entfernt: {fehler}"))]);
+        }
+        Self::log(
+            "melden",
+            &[
+                ("ereignis", ereignis.kennung()),
+                ("projekt", &meldung.projekt),
+                ("zugestellt", &bericht.zugestellt.to_string()),
+                ("abgelaufen", &bericht.abgelaufen.to_string()),
+                ("fehlgeschlagen", &bericht.fehlgeschlagen.to_string()),
+            ],
+        );
+        bericht
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -12283,7 +12575,8 @@ pub(crate) mod tests {
                     text.starts_with("- Systempakete: fehlt\n- Benutzer pruef, seite, freigabe, vorschau: fehlt\n- Ordner und Rechte unter /srv: fehlt\n- Einstellungen dieses Rechners: fertig\n"),
                     "{text}"
                 );
-                assert!(text.ends_with("- Firewall für Seite, Vorschau und SSH aus dem Heimnetz: fehlt\n11 Schritte offen\n"), "{text}");
+                assert!(text.ends_with("- Firewall für Seite, Vorschau und SSH aus dem Heimnetz: fehlt\n12 Schritte offen\n"), "{text}");
+                assert!(text.contains("- Einstellungen dieses Rechners: fertig\n- VAPID-Schlüssel für Eilmeldungen: fehlt\n"), "{text}");
             }
 
             #[test]
@@ -12295,6 +12588,37 @@ pub(crate) mod tests {
                 assert_eq!(einrichtung.ausfuehren(false, &mut aus).expect("Lauf"), 2);
                 assert_eq!(String::from_utf8(aus).expect("Text"), "Abbruch: Die Einrichtung läuft als root, Der Rechner läuft mit Ubuntu, Python ist mindestens 3.12\n");
                 assert!(Einrichtungslage { root: true, ubuntu: true, python: true }.broken().is_empty());
+            }
+
+            #[test]
+            fn der_vapid_schritt_legt_das_paar_einmal_an_und_uebergibt_es_der_seite() {
+                let (wurzel, einrichtung) = einrichtung("vapid", vec![]);
+                fs::create_dir_all(wurzel.join("srv/seite")).expect("Ordner");
+                let datei = wurzel.join("srv/seite/vapid.json");
+                assert!(einrichtung.vapid_fehlt());
+                einrichtung.vapid().expect("Schritt");
+                assert!(!einrichtung.vapid_fehlt(), "danach ist der Schritt erledigt");
+                assert_eq!(fs::metadata(&datei).expect("Datei").permissions().mode() & 0o777, 0o600, "nur der Besitzer liest");
+                assert!(einrichtung.besitzer.0.borrow().contains(&(datei.clone(), 902, 902)), "die Datei gehört dem Benutzer der Seite");
+                let vorher = fs::read(&datei).expect("Datei");
+                einrichtung.vapid().expect("zweites Mal");
+                assert_eq!(fs::read(&datei).expect("Datei"), vorher, "ein vorhandenes Paar bleibt");
+                assert!(crate::Einrichtung::<Anlage, Uebergabe>::SCHRITTE.iter().any(|(titel, _, _)| *titel == "VAPID-Schlüssel für Eilmeldungen"));
+            }
+
+            #[test]
+            fn der_vapid_schritt_ueberschreibt_nichts_und_meldet_unbrauchbares() {
+                let (wurzel, einrichtung) = einrichtung("vapid-kaputt", vec![]);
+                fs::create_dir_all(wurzel.join("srv/seite")).expect("Ordner");
+                let datei = wurzel.join("srv/seite/vapid.json");
+                fs::write(&datei, "kaputt").expect("Datei");
+                assert!(einrichtung.vapid_fehlt());
+                let fehler = einrichtung.vapid().expect_err("kaputtes Paar");
+                assert!(fehler.contains("unlesbar"), "{fehler}");
+                assert_eq!(fs::read_to_string(&datei).expect("Datei"), "kaputt", "nichts überschrieben");
+                assert!(einrichtung.besitzer.0.borrow().is_empty());
+                let (_, ohne_ordner) = self::einrichtung("vapid-ohne-ordner", vec![]);
+                assert!(ohne_ordner.vapid().is_err(), "Gegenprobe: ohne den Ordner der Seite scheitert der Schritt sichtbar");
             }
 
             #[test]
@@ -12365,6 +12689,289 @@ pub(crate) mod tests {
                 let mut aus = Vec::new();
                 assert_eq!(crate::AktualisierungBefehl::installieren(&["--nein".into()], &mut aus).err().as_deref(), Some("Aufruf: werft installieren [--pruefen]"));
                 assert_eq!(crate::AktualisierungBefehl::aktualisieren(&["x".into()], &mut aus).err().as_deref(), Some("Aufruf: werft aktualisieren"));
+            }
+        }
+
+        mod push {
+            use std::{cell::RefCell, collections::HashMap, fs};
+
+            use crate::fundament::tests::{Netzattrappe, fundament::mitschreiben, ordner};
+            use crate::{Abo, Abos, Ausgang, Domain, Eilmeldung, Eilmeldungen, Ereignis, JsonLeser, JsonWert, Netzfehler, Part, Pushdienst, Secret, Tier, Uhr, Vapid, Versender};
+
+            const SCHLUESSEL: &str = "BGa4N1PI79lboMR_YrwCiCsgp35DRvedt7opHcf0yM3iOBTSoQYqQLwWxAfRKE6tsDnReWmhsImkhDF_DBdkNSU";
+            const GEHEIMNIS: &str = "EvcWjEgzr4rbvhfi3yds0A";
+            const FCM: &str = "https://fcm.googleapis.com/fcm/send/geheimer-pfad-eins";
+            const MOZILLA: &str = "https://updates.push.services.mozilla.com/wpush/v2/geheimer-pfad-zwei";
+            const APPLE: &str = "https://web.push.apple.com/geheimer-pfad-drei";
+            const ABSENDER: &str = "https://werft.example.org";
+
+            struct Pushattrappe {
+                antworten: RefCell<HashMap<String, Ausgang>>,
+                gesehen: RefCell<Vec<(String, Ereignis, JsonWert)>>,
+            }
+
+            impl Part for Pushattrappe {
+                type Level = Tier<3>;
+                const NAME: &'static str = "Pushattrappe";
+            }
+
+            impl Domain for Pushattrappe {}
+
+            impl Versender for Pushattrappe {
+                fn senden(&self, abo: &Abo, meldung: &Eilmeldung) -> Ausgang {
+                    let nutzlast = JsonLeser::lesen(&meldung.nutzlast()).expect("Nutzlast ist JSON");
+                    self.gesehen.borrow_mut().push((abo.geraet.clone(), meldung.ereignis, nutzlast));
+                    self.antworten.borrow().get(&abo.geraet).cloned().unwrap_or(Ausgang::Zugestellt)
+                }
+            }
+
+            impl Pushattrappe {
+                fn neu(antworten: &[(&str, Ausgang)]) -> Self {
+                    Self { antworten: RefCell::new(antworten.iter().map(|(endpunkt, ausgang)| (Abo::kennung(endpunkt), ausgang.clone())).collect()), gesehen: RefCell::new(Vec::new()) }
+                }
+            }
+
+            fn abo(endpoint: &str, name: &str) -> Abo {
+                let text = |wert: &str| serde_json::to_string(wert).expect("Text");
+                let daten = format!(r#"{{"endpoint": {}, "keys": {{"p256dh": {}, "auth": {}}}, "name": {}}}"#, text(endpoint), text(SCHLUESSEL), text(GEHEIMNIS), text(name));
+                Abo::lesen(&JsonLeser::lesen(daten.as_bytes()).expect("JSON"), 1.0).expect("gültiges Abo")
+            }
+
+            fn abos(name: &str, endpunkte: &[&str]) -> Abos {
+                let abos = Abos::an(&ordner(name).join("push.json"));
+                for endpunkt in endpunkte {
+                    abos.abonnieren(&abo(endpunkt, "Gerät")).expect("Abo");
+                }
+                abos
+            }
+
+            fn feld(wert: &JsonWert, name: &str) -> String {
+                match wert.feld(name) {
+                    Some(JsonWert::Text(text)) => text.clone(),
+                    _ => String::new(),
+                }
+            }
+
+            fn dienst(antworten: Vec<Result<crate::Antwort, Netzfehler>>) -> (String, Pushdienst<Netzattrappe>) {
+                let privat = Vapid::erzeugen().expect("Schlüssel");
+                (privat.clone(), Pushdienst::mit(&privat, ABSENDER, Netzattrappe::mit(antworten)))
+            }
+
+            #[test]
+            fn die_sieben_ereignisse_haben_feste_kennungen_titel_und_dringlichkeit() {
+                let titel: Vec<&str> = Ereignis::ALLE.iter().map(|ereignis| ereignis.titel()).collect();
+                assert_eq!(titel, ["Auftrag fertig", "Auftrag gescheitert", "Auftrag angehalten", "Warteschlange angehalten", "Prüfung rot", "Budget fast leer", "Dienst ausgefallen"]);
+                let mut kennungen: Vec<&str> = Ereignis::ALLE.iter().map(|ereignis| ereignis.kennung()).collect();
+                kennungen.sort_unstable();
+                kennungen.dedup();
+                assert_eq!(kennungen.len(), 7, "jede Kennung einmalig");
+                for ereignis in Ereignis::ALLE {
+                    assert_eq!(Ereignis::aus_kennung(ereignis.kennung()), Some(ereignis));
+                    assert_eq!(ereignis.dringend(), ereignis != Ereignis::AuftragFertig, "{ereignis:?}");
+                    assert!(!ereignis.marke().is_empty());
+                }
+                for unbekannt in ["", "auftrag", "Auftrag_fertig", "auftrag_fertig ", "x"] {
+                    assert_eq!(Ereignis::aus_kennung(unbekannt), None, "{unbekannt:?}");
+                }
+            }
+
+            #[test]
+            fn der_auftragsstatus_ordnet_das_richtige_ereignis_zu_und_nur_dieses() {
+                assert_eq!(Ereignis::aus_auftrag("fertig"), Some(Ereignis::AuftragFertig));
+                assert_eq!(Ereignis::aus_auftrag("gescheitert"), Some(Ereignis::AuftragGescheitert));
+                assert_eq!(Ereignis::aus_auftrag("angehalten"), Some(Ereignis::AuftragAngehalten));
+                for ohne in ["", "baut", "pausiert", "in Arbeit", "geplant", "Fertig", "abgebrochen", "fertig "] {
+                    assert_eq!(Ereignis::aus_auftrag(ohne), None, "Gegenprobe: {ohne:?} ist keine Eilmeldung");
+                }
+                let meldungen = Eilmeldungen::neu(abos("push-zuordnung", &[FCM]), Pushattrappe::neu(&[]));
+                assert_eq!(meldungen.auftrag("pausiert", "werft", "x"), None);
+                assert!(meldungen.versender.gesehen.borrow().is_empty(), "ohne Ereignis geht nichts raus");
+                let bericht = meldungen.auftrag("gescheitert", "werft", "Teil 2 ist rot").expect("Bericht");
+                assert_eq!((bericht.zugestellt, bericht.abgelaufen, bericht.fehlgeschlagen), (1, 0, 0));
+                assert_eq!(meldungen.versender.gesehen.borrow()[0].1, Ereignis::AuftragGescheitert);
+            }
+
+            #[test]
+            fn die_eilmeldung_kuerzt_schwaerzt_und_haelt_ihre_regeln() {
+                let lang = Eilmeldung::neu(Ereignis::PruefungRot, &"p".repeat(500), &format!("{}\nzwei\u{7}", "ä".repeat(900)));
+                assert!(lang.broken().is_empty(), "{:?}", lang.broken());
+                assert_eq!((lang.projekt.chars().count(), lang.text.chars().count()), (Eilmeldung::PROJEKT, Eilmeldung::TEXT));
+                assert!(!lang.text.contains(['\n', '\u{7}']), "keine Steuerzeichen");
+                let geheim = Eilmeldung::neu(Ereignis::DienstAusgefallen, "werft", "Schlüssel sk-ant-api03-abcdefghijklmnop im Text");
+                assert!(!geheim.text.contains("sk-ant-api03") && geheim.broken().is_empty(), "{}", geheim.text);
+                let roh = Eilmeldung { ereignis: Ereignis::DienstAusgefallen, projekt: String::new(), text: "sk-ant-api03-abcdefghijklmnop".into() };
+                assert_eq!(roh.broken(), vec!["Der Text verrät keinen Schlüssel"], "Gegenprobe: ungereinigt bricht die Regel");
+                let zu_lang = Eilmeldung { ereignis: Ereignis::BudgetFastLeer, projekt: "p".repeat(81), text: "t".repeat(301) };
+                assert_eq!(zu_lang.broken(), vec!["Das Projekt ist höchstens 80 Zeichen lang", "Der Text ist höchstens 300 Zeichen lang"]);
+                let nutzlast = JsonLeser::lesen(&geheim.nutzlast()).expect("JSON");
+                assert_eq!(feld(&nutzlast, "ereignis"), "dienst_ausgefallen");
+                assert_eq!(feld(&nutzlast, "titel"), "Werft: werft dienst ausgefallen");
+                assert_eq!(feld(&nutzlast, "projekt"), "werft");
+                let ohne_projekt = JsonLeser::lesen(&Eilmeldung::neu(Ereignis::BudgetFastLeer, "", "x").nutzlast()).expect("JSON");
+                assert_eq!(feld(&ohne_projekt, "titel"), "Werft: Budget fast leer");
+            }
+
+            #[test]
+            fn der_pushdienst_baut_ein_verschluesseltes_gesuch_mit_vapid() {
+                let (privat, dienst) = dienst(vec![Netzattrappe::antwort(201, b"")]);
+                let meldung = Eilmeldung::neu(Ereignis::AuftragGescheitert, "werft", "Teil 2 ist nach 10 Versuchen rot");
+                assert!(dienst.broken().is_empty());
+                let ausgang = dienst.senden(&abo(FCM, "Handy"), &meldung);
+                assert_eq!(ausgang, Ausgang::Zugestellt);
+                let gesuche = dienst.anfrage.gesuche();
+                assert_eq!(gesuche.len(), 1);
+                let gesuch = &gesuche[0];
+                assert_eq!((gesuch.methode.as_str(), gesuch.adresse.as_str()), ("POST", FCM));
+                assert_eq!(gesuch.kopfwert("TTL"), Some("86400"));
+                assert_eq!(gesuch.kopfwert("Urgency"), Some("high"));
+                assert_eq!(gesuch.kopfwert("Content-Encoding"), Some("aes128gcm"));
+                assert!(gesuch.kopfwert("Content-Length").is_none(), "die Länge setzt die Netzschicht");
+                let inhalt = gesuch.inhalt.as_deref().expect("Inhalt");
+                assert!(inhalt.len() > 100 && inhalt.len() <= 4_096, "{}", inhalt.len());
+                assert!(!String::from_utf8_lossy(inhalt).contains("Teil 2") && !inhalt.windows(5).any(|fenster| fenster == b"werft"), "die Nutzlast ist verschlüsselt");
+                let kopf = gesuch.kopfwert("Authorization").expect("VAPID");
+                let (jwt, schluessel) = kopf.strip_prefix("vapid t=").and_then(|rest| rest.split_once(", k=")).expect(kopf);
+                assert_eq!(schluessel, Vapid::oeffentlich(&privat).expect("öffentlich"), "der Empfänger prüft gegen unseren öffentlichen Schlüssel");
+                let teile: Vec<&str> = jwt.split('.').collect();
+                assert_eq!(teile.len(), 3, "{jwt}");
+                let ansprueche = JsonLeser::lesen(&Secret::entbase64url(teile[1]).expect("Ansprüche")).expect("JSON");
+                assert_eq!((feld(&ansprueche, "aud"), feld(&ansprueche, "sub")), ("https://fcm.googleapis.com".to_owned(), ABSENDER.to_owned()));
+                let bis = match ansprueche.feld("exp") {
+                    Some(JsonWert::Ganz(zahl)) => zahl.parse::<f64>().expect("Zahl"),
+                    Some(JsonWert::Komma(zahl)) => *zahl,
+                    anders => panic!("exp fehlt: {anders:?}"),
+                };
+                assert!(bis > Uhr::jetzt() && bis < Uhr::jetzt() + 13.0 * 3_600.0, "{bis}");
+                let (_, normal) = self::dienst(vec![Netzattrappe::antwort(201, b"")]);
+                normal.senden(&abo(FCM, "Handy"), &Eilmeldung::neu(Ereignis::AuftragFertig, "werft", "fertig"));
+                assert_eq!(normal.anfrage.gesuche()[0].kopfwert("Urgency"), Some("normal"), "Gegenprobe: fertig ist nicht dringend");
+            }
+
+            #[test]
+            fn die_antworten_der_push_stelle_werden_richtig_zugeordnet() {
+                let (_, dienst) = dienst(
+                    [201_u16, 200, 202, 404, 410, 400, 401, 403, 413, 429, 500, 503]
+                        .into_iter()
+                        .map(|code| Netzattrappe::antwort(code, b"{}"))
+                        .chain([Err(Netzfehler::Verbindung { wo: format!("POST {FCM}"), grund: format!("{FCM} nicht erreichbar") })])
+                        .collect(),
+                );
+                let meldung = Eilmeldung::neu(Ereignis::PruefungRot, "werft", "rot");
+                let handy = abo(FCM, "Handy");
+                let mut ausgaenge = Vec::new();
+                for _ in 0..13 {
+                    ausgaenge.push(dienst.senden(&handy, &meldung));
+                }
+                assert_eq!(ausgaenge[..3], [Ausgang::Zugestellt, Ausgang::Zugestellt, Ausgang::Zugestellt]);
+                assert_eq!(ausgaenge[3..5], [Ausgang::Abgelaufen, Ausgang::Abgelaufen], "nur 404 und 410 heißen abgelaufen");
+                for (stelle, code) in [(5, 400), (6, 401), (7, 403), (8, 413), (9, 429), (10, 500), (11, 503)] {
+                    assert_eq!(ausgaenge[stelle], Ausgang::Fehler(format!("Push-Stelle antwortete mit Code {code}")), "Gegenprobe: {code} entfernt kein Abo");
+                }
+                match &ausgaenge[12] {
+                    Ausgang::Fehler(grund) => assert!(!grund.contains("geheimer-pfad") && grund.contains("fcm.googleapis.com"), "{grund}"),
+                    anders => panic!("{anders:?}"),
+                }
+            }
+
+            #[test]
+            fn das_protokoll_nennt_geraet_und_rechner_aber_nie_endpunkt_schluessel_oder_nutzlast() {
+                let (privat, dienst) = dienst(vec![
+                    Netzattrappe::antwort(201, b""),
+                    Netzattrappe::antwort(410, b""),
+                    Err(Netzfehler::Verbindung { wo: format!("POST {MOZILLA}"), grund: format!("{MOZILLA} Zeitüberschreitung") }),
+                ]);
+                let meldung = Eilmeldung::neu(Ereignis::AuftragFertig, "werft", "Geheimtext im Auftrag");
+                let handy = abo(FCM, "Handy");
+                let (_, protokoll) = mitschreiben(|| {
+                    dienst.senden(&handy, &meldung);
+                    dienst.senden(&abo(APPLE, "iPad"), &meldung);
+                    dienst.senden(&abo(MOZILLA, "Laptop"), &meldung);
+                });
+                assert!(
+                    protokoll.contains(&handy.geraet) && protokoll.contains("fcm.googleapis.com") && protokoll.contains("Abo abgelaufen") && protokoll.contains("Zeitüberschreitung"),
+                    "{protokoll}"
+                );
+                for geheim in ["geheimer-pfad", FCM, SCHLUESSEL, GEHEIMNIS, privat.as_str(), "Geheimtext"] {
+                    assert!(!protokoll.contains(geheim), "{geheim} steht im Protokoll: {protokoll}");
+                }
+            }
+
+            #[test]
+            fn ein_unbrauchbarer_schluessel_oder_ein_kaputtes_abo_geht_nie_ins_netz() {
+                let schlecht = Pushdienst::mit("kein-schluessel", ABSENDER, Netzattrappe::mit(vec![]));
+                assert_eq!(schlecht.broken(), vec!["Der VAPID-Schlüssel ist brauchbar"]);
+                let meldung = Eilmeldung::neu(Ereignis::AuftragFertig, "werft", "x");
+                assert!(matches!(schlecht.senden(&abo(FCM, "Handy"), &meldung), Ausgang::Fehler(_)));
+                assert!(schlecht.anfrage.gesuche().is_empty());
+                let ohne_absender = Pushdienst::mit(&Vapid::erzeugen().expect("Schlüssel"), "werft.example.org", Netzattrappe::mit(vec![]));
+                assert_eq!(ohne_absender.broken(), vec!["Der Absender ist eine https- oder mailto-Adresse"]);
+                let (_, gut) = dienst(vec![Netzattrappe::antwort(201, b"")]);
+                let mut kaputt = abo(FCM, "Handy");
+                kaputt.p256dh = "kaputt".into();
+                match gut.senden(&kaputt, &meldung) {
+                    Ausgang::Fehler(grund) => assert!(!grund.contains("geheimer-pfad"), "{grund}"),
+                    anders => panic!("{anders:?}"),
+                }
+                assert!(gut.anfrage.gesuche().is_empty(), "ein kaputtes Abo erreicht das Netz nie");
+                assert_eq!(gut.senden(&abo(FCM, "Handy"), &meldung), Ausgang::Zugestellt, "Gegenprobe: das gültige Abo geht raus");
+            }
+
+            #[test]
+            fn jedes_ereignis_erreicht_jedes_geraet_mit_passender_nutzlast() {
+                let meldungen = Eilmeldungen::neu(abos("push-alle", &[FCM, MOZILLA, APPLE]), Pushattrappe::neu(&[]));
+                for ereignis in Ereignis::ALLE {
+                    let bericht = meldungen.melden(ereignis, "werft", "Ein Satz dazu");
+                    assert_eq!((bericht.zugestellt, bericht.abgelaufen, bericht.fehlgeschlagen), (3, 0, 0), "{ereignis:?}");
+                }
+                let gesehen = meldungen.versender.gesehen.borrow();
+                assert_eq!(gesehen.len(), 21);
+                for (stelle, ereignis) in Ereignis::ALLE.into_iter().enumerate() {
+                    let geraete: Vec<&str> = gesehen[stelle * 3..stelle * 3 + 3].iter().map(|(geraet, _, _)| geraet.as_str()).collect();
+                    assert_eq!(geraete, [Abo::kennung(FCM), Abo::kennung(MOZILLA), Abo::kennung(APPLE)], "jedes Gerät genau einmal je Ereignis");
+                    let (_, gemeldet, nutzlast) = &gesehen[stelle * 3];
+                    assert_eq!(*gemeldet, ereignis);
+                    assert_eq!((feld(nutzlast, "ereignis"), feld(nutzlast, "text"), feld(nutzlast, "marke")), (ereignis.kennung().to_owned(), "Ein Satz dazu".to_owned(), ereignis.marke().to_owned()));
+                    assert!(feld(nutzlast, "titel").starts_with("Werft: werft "), "{ereignis:?}");
+                }
+            }
+
+            #[test]
+            fn abgelaufene_abos_werden_entfernt_fehlgeschlagene_und_gute_bleiben() {
+                let meldungen = Eilmeldungen::neu(
+                    abos("push-abgelaufen", &[FCM, MOZILLA, APPLE]),
+                    Pushattrappe::neu(&[(MOZILLA, Ausgang::Abgelaufen), (APPLE, Ausgang::Fehler("Push-Stelle antwortete mit Code 500".into()))]),
+                );
+                let bericht = meldungen.melden(Ereignis::PruefungRot, "werft", "rot");
+                assert_eq!((bericht.zugestellt, bericht.abgelaufen, bericht.fehlgeschlagen), (1, 1, 1));
+                let uebrig: Vec<String> = meldungen.abos.alle().into_iter().map(|abo| abo.endpoint).collect();
+                assert_eq!(uebrig, [FCM, APPLE], "nur das abgelaufene Abo ist weg, ein Fehler allein entfernt nichts");
+                let zweiter = meldungen.melden(Ereignis::BudgetFastLeer, "werft", "wenig");
+                assert_eq!((zweiter.zugestellt, zweiter.abgelaufen, zweiter.fehlgeschlagen), (1, 0, 1), "das entfernte Abo wird nicht mehr angesprochen");
+                assert_eq!(meldungen.versender.gesehen.borrow().len(), 5);
+            }
+
+            #[test]
+            fn ohne_abos_oder_mit_kaputter_datei_wird_nichts_gesendet_und_nichts_bricht() {
+                let leer = Eilmeldungen::neu(abos("push-leer", &[]), Pushattrappe::neu(&[]));
+                let bericht = leer.melden(Ereignis::DienstAusgefallen, "werft", "aus");
+                assert_eq!((bericht.zugestellt, bericht.abgelaufen, bericht.fehlgeschlagen), (0, 0, 0));
+                assert!(leer.versender.gesehen.borrow().is_empty());
+                fs::write(&leer.abos.datei, "kein json").expect("Datei");
+                assert_eq!(leer.melden(Ereignis::DienstAusgefallen, "werft", "aus").zugestellt, 0);
+                let fremd = Eilmeldungen::neu(Abos::an(&ordner("push-regel").join("fehlt/push.json")), Pushattrappe::neu(&[]));
+                assert_eq!(fremd.broken(), vec!["Die Abos sind gültig"]);
+                assert!(leer.broken().is_empty());
+            }
+
+            #[test]
+            fn mit_ersetztem_push_dienst_geht_versand_und_entfernen_durch_die_ganze_kette() {
+                let (_, dienst) = dienst(vec![Netzattrappe::antwort(201, b""), Netzattrappe::antwort(410, b""), Netzattrappe::antwort(404, b"")]);
+                let meldungen = Eilmeldungen::neu(abos("push-kette", &[FCM, MOZILLA, APPLE]), dienst);
+                let bericht = meldungen.auftrag("fertig", "werft", "Alle Teile sind gebaut").expect("Bericht");
+                assert_eq!((bericht.zugestellt, bericht.abgelaufen, bericht.fehlgeschlagen), (1, 2, 0));
+                let adressen: Vec<String> = meldungen.versender.anfrage.gesuche().into_iter().map(|gesuch| gesuch.adresse).collect();
+                assert_eq!(adressen, [FCM, MOZILLA, APPLE]);
+                assert_eq!(meldungen.abos.alle().into_iter().map(|abo| abo.endpoint).collect::<Vec<_>>(), [FCM], "410 und 404 haben ihre Abos entfernt");
             }
         }
 

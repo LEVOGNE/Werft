@@ -479,6 +479,23 @@ impl Secret {
         Some(bytes)
     }
 
+    pub(crate) fn base64url(bytes: &[u8]) -> String {
+        Self::base64(bytes).trim_end_matches('=').replace('+', "-").replace('/', "_")
+    }
+
+    pub(crate) fn entbase64url(text: &str) -> Option<Vec<u8>> {
+        if text.is_empty() || !text.bytes().all(|zeichen| zeichen.is_ascii_alphanumeric() || zeichen == b'-' || zeichen == b'_') {
+            return None;
+        }
+        let fuellung = match text.len() % 4 {
+            0 => "",
+            2 => "==",
+            3 => "=",
+            _ => return None,
+        };
+        Self::entbase64(&format!("{}{fuellung}", text.replace('-', "+").replace('_', "/")))
+    }
+
     pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
         if !text.len().is_multiple_of(2) || !text.is_ascii() {
             return None;
@@ -502,6 +519,29 @@ impl Secret {
 
     pub(crate) fn equal(left: &[u8], right: &[u8]) -> bool {
         left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    }
+}
+
+pub(crate) struct Vapid;
+
+impl Vapid {
+    const SCHLUESSEL: i32 = 32;
+
+    pub(crate) fn erzeugen() -> Result<String, String> {
+        let fehler = |grund: openssl::error::ErrorStack| format!("VAPID-Schlüssel nicht erzeugbar: {grund}");
+        let gruppe = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).map_err(fehler)?;
+        let schluessel = openssl::ec::EcKey::generate(&gruppe).map_err(fehler)?;
+        let roh = schluessel.private_key().to_vec_padded(Self::SCHLUESSEL).map_err(fehler)?;
+        let text = Secret::base64url(&roh);
+        Self::oeffentlich(&text).map(|_| text)
+    }
+
+    pub(crate) fn oeffentlich(privat: &str) -> Result<String, String> {
+        if Secret::entbase64url(privat).is_none_or(|bytes| bytes.len() != Self::SCHLUESSEL as usize) {
+            return Err("VAPID-Schlüssel unbrauchbar: erwartet sind 32 Bytes in base64url".to_owned());
+        }
+        let bauer = web_push::VapidSignatureBuilder::from_base64_no_sub(privat).map_err(|fehler| format!("VAPID-Schlüssel unbrauchbar: {fehler}"))?;
+        Ok(Secret::base64url(&bauer.get_public_key()))
     }
 }
 
@@ -826,6 +866,8 @@ impl Ort {
     pub(crate) const CONSOLE: &'static str = "/srv/auftrag/console.json";
     pub(crate) const PROJEKTLISTE: &'static str = "/srv/seite/projekte.json";
     pub(crate) const PASSKEYS: &'static str = "/srv/seite/passkeys.json";
+    pub(crate) const VAPID: &'static str = "/srv/seite/vapid.json";
+    pub(crate) const ABOS: &'static str = "/srv/seite/push.json";
     pub(crate) const STAND: &'static str = "/srv/auftrag/stand.json";
     pub(crate) const ARBEIT: &'static str = "/srv/freigabe/arbeit";
     pub(crate) const TRESOR: &'static str = "/srv/freigabe/.config/freigabe";
@@ -3610,7 +3652,7 @@ impl Dice {
 #[cfg(test)]
 parts!(Foundation = 1: Dice);
 
-parts!(Foundation = 1: Settings, Problem, SecurityLog, Secret, Cookies, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber, Netz);
+parts!(Foundation = 1: Settings, Problem, SecurityLog, Secret, Vapid, Cookies, Throttle, Passwords, Input, Number, Ort, Uhr, JsonWert, JsonLeser, JsonSchreiber, Netz);
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3641,7 +3683,7 @@ pub(crate) mod tests {
 
         use crate::{
             Ausgabe, Befehl, Command, Crates, Dice, Einstellungen, EinstellungenBefehl, Fehlschlag, Foundation, Gesuch, Git, GitHub, Https, JsonLeser, JsonSchreiber, JsonWert, Log, Netz, Netzfehler,
-            Ort, Part, Prozess, Prozesse, Secret, Settings, Sprache, Tier, Uhr, Zertifikat,
+            Ort, Part, Prozess, Prozesse, Secret, Settings, Sprache, Tier, Uhr, Vapid, Zertifikat,
         };
 
         use super::{Netzattrappe, Opensslattrappe};
@@ -4690,6 +4732,53 @@ pub(crate) mod tests {
                 let laenge = (dice.zahl() % 97) as usize;
                 let roh: Vec<u8> = (0..laenge).map(|_| dice.zahl().to_le_bytes()[0]).collect();
                 assert_eq!(Secret::entbase64(&Secret::base64(&roh)), Some(roh));
+            }
+        }
+
+        #[test]
+        fn base64url_ohne_fuellung_und_mit_eigenem_alphabet_und_beliebige_eingaben_bleiben_ruhig() {
+            assert_eq!(Secret::base64url(&[0xff, 0xfe, 0xfd]), "__79", "Alphabet - und _ statt + und /");
+            assert_eq!(Secret::base64url(&[0xfb, 0xef]), "--8", "ohne Füllung");
+            assert_eq!(Secret::base64url(b"f"), "Zg");
+            assert_eq!(Secret::base64url(b""), "");
+            for (text, erwartet) in [("Zg", b"f".to_vec()), ("Zm8", b"fo".to_vec()), ("Zm9v", b"foo".to_vec()), ("__79", vec![0xff, 0xfe, 0xfd])] {
+                assert_eq!(Secret::entbase64url(text), Some(erwartet), "{text}");
+            }
+            for kaputt in ["", "Z", "Zg==", "Zm9v YmE", "Zm+v", "Zm/v", "Zm9vY", "ä", "-", "Zm9v\n"] {
+                assert_eq!(Secret::entbase64url(kaputt), None, "Gegenprobe: {kaputt:?}");
+            }
+            let mut dice = Dice::new(0x5EED_0B65);
+            for _ in 0..Dice::rounds(500) {
+                let laenge = 1 + (dice.zahl() % 97) as usize;
+                let roh: Vec<u8> = (0..laenge).map(|_| dice.zahl().to_le_bytes()[0]).collect();
+                let text = Secret::base64url(&roh);
+                assert!(!text.contains(['+', '/', '=']));
+                assert_eq!(Secret::entbase64url(&text), Some(roh));
+                let rauschen: String = (0..laenge).map(|_| char::from(dice.zahl().to_le_bytes()[0])).collect();
+                let _ = Secret::entbase64url(&rauschen);
+            }
+        }
+
+        #[test]
+        fn vapid_schluessel_sind_zufaellig_brauchbar_und_unbrauchbares_wird_abgewiesen() {
+            let (eins, zwei) = (Vapid::erzeugen().expect("Schlüssel"), Vapid::erzeugen().expect("Schlüssel"));
+            assert_ne!(eins, zwei, "jedes Paar ist neu");
+            assert_eq!(Secret::entbase64url(&eins).map(|bytes| bytes.len()), Some(32));
+            let oeffentlich = Secret::entbase64url(&Vapid::oeffentlich(&eins).expect("öffentlich")).expect("Punkt");
+            assert_eq!((oeffentlich.len(), oeffentlich[0]), (65, 4));
+            assert_eq!(Vapid::oeffentlich(&eins), Vapid::oeffentlich(&eins), "aus demselben privaten Schlüssel folgt derselbe öffentliche");
+            assert_ne!(Vapid::oeffentlich(&eins), Vapid::oeffentlich(&zwei));
+            assert!(Vapid::oeffentlich("IQ9Ur0ykXoHS9gzfYX0aBjy9lvdrjx_PFUXmie9YRcY").is_ok(), "Gegenprobe: ein bekannter Schlüssel gilt");
+            for kaputt in ["", "kurz", "!!!", &"A".repeat(60), &Secret::base64url(&[0_u8; 32]), &Secret::base64url(&[7_u8; 31])] {
+                assert!(Vapid::oeffentlich(kaputt).is_err(), "{kaputt:?}");
+            }
+            let mut dice = Dice::new(0x5EED_0B66);
+            for _ in 0..Dice::rounds(300) {
+                let laenge = (dice.zahl() % 70) as usize;
+                let roh: Vec<u8> = (0..laenge).map(|_| dice.zahl().to_le_bytes()[0]).collect();
+                let zufall = Secret::base64url(&roh);
+                assert_eq!(Vapid::oeffentlich(&zufall).is_ok(), laenge == 32 && Vapid::oeffentlich(&zufall).is_ok(), "{laenge}");
+                let _ = Vapid::oeffentlich(&String::from_utf8_lossy(&roh));
             }
         }
 

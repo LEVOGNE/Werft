@@ -71,6 +71,16 @@ Anmeldung mit dem Passkey und Sitzung:
 - Das Protokoll (`journalctl`, Quelle `Einlass`) nennt Adresse, Befehl und Ausgang, nie ein Token, ein Ticket oder die Anmeldedaten.
 - Nur für den Vergleichstest mit Python schaltet die Umgebungsvariable `WERFT_OHNE_ANMELDUNG=nur-vergleichstest` die Sitzungspflicht ab; jeder andere Wert lässt sie an. Die Seite schreibt dann eine Warnung ins Protokoll. In keine Unit gehört diese Variable.
 
+Eilmeldungen aufs Handy (Web Push mit VAPID, Crate `web-push`):
+
+- Das VAPID-Schlüsselpaar entsteht beim Einrichten einmal (Schritt „VAPID-Schlüssel für Eilmeldungen“ von `strecke.py installieren`) und liegt in `/srv/seite/vapid.json` (Recht 0600, Besitzer `seite`). Ein vorhandenes oder unlesbares Paar wird nie überschrieben, denn damit würden alle Abos ungültig. Der private Schlüssel steht nie im Protokoll und verlässt den Server nie. Der Absender der Nachrichten (`sub`) ist die öffentliche Adresse aus den Einstellungen.
+- Die Abos liegen atomar als JSON in `/srv/seite/push.json` (Recht 0600), je Gerät eines, höchstens 32. Ein Gerät ist durch seinen Endpunkt bestimmt; ein erneutes Abonnieren ersetzt den Eintrag. Der Endpunkt muss eine https-Adresse einer öffentlichen Push-Stelle sein (kein Rechner im Heimnetz, keine IP-Adresse, kein Benutzer, kein Port). Im Protokoll stehen nur Gerätekennung und Rechnername der Push-Stelle.
+- `POST /api/push/schluessel` (Befehl `push.schluessel`) nimmt `{}`. Antwort: `{"schluessel": "…"}`, der öffentliche Schlüssel als base64url für `applicationServerKey`. Ohne eingerichtetes Paar 503.
+- `POST /api/push/abonnieren` (Befehl `push.abonnieren`) nimmt das Abo des Browsers (`{"endpoint": "…", "keys": {"p256dh": "…", "auth": "…"}}`, optional `"name"`). Antwort: `{"ok": true, "geraet": "…", "anzahl": n}`. Ungültiges Abo 422, ab dem 33. Gerät 409.
+- `POST /api/push/abmelden` (Befehl `push.abmelden`) nimmt `{"endpoint": "…"}`. Antwort: `{"ok": true, "entfernt": true|false}`.
+- Alle drei Routen verlangen eine gültige Sitzung und antworten sonst mit 401.
+- Gemeldet werden sieben Ereignisse: Auftrag fertig, gescheitert, angehalten, Warteschlange angehalten, Prüfung rot, Budget fast leer, Dienst ausgefallen. Die Nachricht ist verschlüsselt (aes128gcm) und trägt Ereignis, Titel, Text und Projekt. Antwortet die Push-Stelle mit 404 oder 410, wird das Abo entfernt; jeder andere Fehler lässt es stehen.
+
 Briefe in einem Briefkasten-Ordner zeigt:
 
 ```sh

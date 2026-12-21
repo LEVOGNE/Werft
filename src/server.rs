@@ -3597,6 +3597,102 @@ impl Einlass {
     }
 }
 
+pub(crate) struct Push {
+    schluessel: VapidSchluessel,
+    abos: Abos,
+    sitzungen: Arc<Sitzungen>,
+    jetzt: fn() -> f64,
+}
+
+impl Part for Push {
+    type Level = Tier<5>;
+    const NAME: &'static str = "Push";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Der VAPID-Schlüssel-Speicher ist gültig", holds: |push| push.schluessel.broken().is_empty() },
+        Rule { text: "Der Speicher der Abos ist gültig", holds: |push| push.abos.broken().is_empty() },
+        Rule { text: "Die Sitzungen sind gültig", holds: |push| push.sitzungen.broken().is_empty() },
+    ];
+}
+
+impl Interface for Push {}
+
+impl Push {
+    pub(crate) const BEFEHLE: &'static [(&'static str, &'static str)] =
+        &[("/api/push/schluessel", "push.schluessel"), ("/api/push/abonnieren", "push.abonnieren"), ("/api/push/abmelden", "push.abmelden")];
+    const NICHT_EINGERICHTET: &'static str = "Eilmeldungen sind nicht eingerichtet.";
+    const UNGUELTIG: &'static str = "Das Abo konnte nicht gelesen werden.";
+    const ZU_VIELE: &'static str = "Es sind schon zu viele Geräte angemeldet.";
+
+    pub(crate) fn aus(ort: &Ort, sitzungen: Arc<Sitzungen>) -> Self {
+        let unter = |fest: &str| ort.wurzel().join(fest.trim_start_matches('/'));
+        Self::mit(VapidSchluessel::an(&unter(Ort::VAPID)), Abos::an(&unter(Ort::ABOS)), sitzungen, Uhr::jetzt)
+    }
+
+    pub(crate) fn mit(schluessel: VapidSchluessel, abos: Abos, sitzungen: Arc<Sitzungen>, jetzt: fn() -> f64) -> Self {
+        Self { schluessel, abos, sitzungen, jetzt }
+    }
+
+    pub(crate) fn befehl(pfad: &str) -> Option<&'static str> {
+        Self::BEFEHLE.iter().find(|(url, _)| *url == pfad).map(|(_, befehl)| *befehl)
+    }
+
+    fn antwort(felder: Vec<(&str, JsonWert)>) -> Ergebnis {
+        Ok((StatusCode::OK, Seite::JSON, JsonSchreiber::ZEILE.text(&JsonWert::Tafel(felder.into_iter().map(|(name, wert)| (name.to_owned(), wert)).collect())).into_bytes(), Seite::API_CACHE))
+    }
+
+    pub(crate) fn ausfuehren(&self, befehl: &str, daten: &JsonWert, sitzung: Option<&str>) -> Ergebnis {
+        if !self.sitzungen.gueltig(sitzung, (self.jetzt)()) {
+            Self::log("abgelehnt", &[("befehl", befehl), ("grund", "keine gültige Sitzung")]);
+            return Ok(Seite::fehlerteile(StatusCode::UNAUTHORIZED, "unauthorized", Einlass::NICHT_ANGEMELDET));
+        }
+        match befehl {
+            "push.schluessel" => self.schluessel(),
+            "push.abonnieren" => self.abonnieren(daten),
+            "push.abmelden" => self.abmelden(daten),
+            _ => Ok(Seite::fehlerteile(StatusCode::NOT_FOUND, "not_found", Seite::UNBEKANNT)),
+        }
+    }
+
+    fn schluessel(&self) -> Ergebnis {
+        let Some(oeffentlich) = self.schluessel.oeffentlich() else {
+            Self::log("schluessel", &[("ergebnis", "kein VAPID-Schlüssel eingerichtet")]);
+            return Ok(Seite::fehlerteile(StatusCode::SERVICE_UNAVAILABLE, "unavailable", Self::NICHT_EINGERICHTET));
+        };
+        Self::antwort(vec![("schluessel", JsonWert::Text(oeffentlich))])
+    }
+
+    fn abonnieren(&self, daten: &JsonWert) -> Ergebnis {
+        const BEFEHL: &str = "push.abonnieren";
+        if self.schluessel.oeffentlich().is_none() {
+            Self::log("abgelehnt", &[("befehl", BEFEHL), ("grund", "kein VAPID-Schlüssel eingerichtet")]);
+            return Ok(Seite::fehlerteile(StatusCode::SERVICE_UNAVAILABLE, "unavailable", Self::NICHT_EINGERICHTET));
+        }
+        let abo = match Abo::lesen(daten, (self.jetzt)()) {
+            Ok(abo) => abo,
+            Err(regeln) => {
+                Self::log("abgelehnt", &[("befehl", BEFEHL), ("grund", &regeln.join("; "))]);
+                return Ok(Seite::fehlerteile(StatusCode::UNPROCESSABLE_ENTITY, "invalid", Self::UNGUELTIG));
+            }
+        };
+        if self.abos.anzahl() >= Abos::GRENZE && !self.abos.alle().iter().any(|vorhanden| vorhanden.geraet == abo.geraet) {
+            Self::log("abgelehnt", &[("befehl", BEFEHL), ("grund", "Höchstzahl der Geräte erreicht")]);
+            return Ok(Seite::fehlerteile(StatusCode::CONFLICT, "conflict", Self::ZU_VIELE));
+        }
+        let anzahl = self.abos.abonnieren(&abo).map_err(|fehler| format!("Abo nicht speicherbar: {fehler}"))?;
+        Self::antwort(vec![("ok", JsonWert::Wahrheit(true)), ("geraet", JsonWert::Text(abo.geraet)), ("anzahl", JsonWert::Ganz(anzahl.to_string()))])
+    }
+
+    fn abmelden(&self, daten: &JsonWert) -> Ergebnis {
+        let endpoint = Abo::text(daten, "endpoint");
+        if endpoint.is_empty() || endpoint.len() > Abo::ENDPUNKT {
+            Self::log("abgelehnt", &[("befehl", "push.abmelden"), ("grund", "Endpunkt fehlt oder ist zu lang")]);
+            return Ok(Seite::fehlerteile(StatusCode::UNPROCESSABLE_ENTITY, "invalid", Self::UNGUELTIG));
+        }
+        let entfernt = self.abos.abmelden(&endpoint).map_err(|fehler| format!("Abo nicht entfernbar: {fehler}"))?;
+        Self::antwort(vec![("ok", JsonWert::Wahrheit(true)), ("entfernt", JsonWert::Wahrheit(entfernt))])
+    }
+}
+
 pub(crate) struct Seite {
     wurzel: PathBuf,
     zertifikate: PathBuf,
@@ -3607,6 +3703,7 @@ pub(crate) struct Seite {
     annahme: Option<Arc<Annahme>>,
     registrierung: Option<Arc<Registrierung>>,
     einlass: Option<Arc<Einlass>>,
+    push: Option<Arc<Push>>,
     client: Client,
 }
 
@@ -3629,6 +3726,7 @@ impl Part for Seite {
                     && seite.einlass.as_ref().is_none_or(|einlass| einlass.broken().is_empty())
             },
         },
+        Rule { text: "Die Eilmeldungen sind gültig", holds: |seite| seite.push.as_ref().is_none_or(|push| push.broken().is_empty()) },
     ];
 }
 
@@ -3666,7 +3764,12 @@ impl Seite {
     const NICHT_ANGESCHLOSSEN: &'static str = "Diese Anfrage wird von der Rust-Seite noch nicht beantwortet.";
 
     fn neu(wurzel: PathBuf, zertifikate: PathBuf) -> Self {
-        Self { wurzel, zertifikate, lage: None, berichte: None, puls: None, herkunft: None, annahme: None, registrierung: None, einlass: None, client: Client::ohne() }
+        Self { wurzel, zertifikate, lage: None, berichte: None, puls: None, herkunft: None, annahme: None, registrierung: None, einlass: None, push: None, client: Client::ohne() }
+    }
+
+    fn mit_push(mut self, push: Push) -> Self {
+        self.push = Some(Arc::new(push));
+        self
     }
 
     fn mit_registrierung(mut self, registrierung: Registrierung) -> Self {
@@ -3717,6 +3820,12 @@ impl Seite {
             let Some(registrierung) = &self.registrierung else { return nicht_angeschlossen() };
             Registrierung::log(befehl, &[("adresse", adresse)]);
             let arbeit = Arc::clone(registrierung);
+            return (Self::blockieren(pfad, move || arbeit.ausfuehren(befehl, &daten, sitzung.as_deref())).await, None);
+        }
+        if let Some(befehl) = Push::befehl(pfad) {
+            let Some(push) = &self.push else { return nicht_angeschlossen() };
+            Push::log(befehl, &[("adresse", adresse)]);
+            let arbeit = Arc::clone(push);
             return (Self::blockieren(pfad, move || arbeit.ausfuehren(befehl, &daten, sitzung.as_deref())).await, None);
         }
         let Some(befehl) = Annahme::befehl(pfad) else { return (Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT), None) };
@@ -4010,9 +4119,11 @@ impl SeiteBefehl {
         let passkeys = ort.wurzel().join(Ort::PASSKEYS.trim_start_matches('/'));
         let sitzungen = Arc::new(Sitzungen::neu());
         let registrierung = Registrierung::aus(&einstellungen, Passkeys::an(&passkeys), Arc::clone(&sitzungen));
+        let push = Push::aus(&ort, Arc::clone(&sitzungen));
         let einlass = Einlass::aus(&einstellungen, Passkeys::an(&passkeys), sitzungen);
         let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf())
             .mit_client(Client::aus(&einstellungen))
+            .mit_push(push)
             .mit_lage(Arc::new(move || fuer_status.status(&ordner)))
             .mit_berichten(Arc::new(move |name| lage.bericht(name)))
             .mit_annahme(Herkunft::aus(einstellungen), Annahme::fuer(&ort).mit_diensten(Dienste::fuer(&ort, Arc::new(move || fuer_chat.lage()))));
@@ -7203,6 +7314,291 @@ pub(crate) mod tests {
                 let (_, abgemeldet) = mitschreiben(|| einlass.ausfuehren("anmeldung.abmelden", &leer, HEIMNETZ, Some(token)));
                 assert!(abgemeldet.contains("was=abgemeldet") && !abgemeldet.contains(token), "{abgemeldet}");
                 assert!(!sitzungen.gueltig(Some(token), JETZT), "abgemeldet");
+            }
+        }
+
+        mod push {
+            use std::{fs, path::PathBuf, sync::Arc};
+
+            use axum::http::StatusCode;
+            use serde_json::Value;
+
+            use super::{Postfach, aufbauen};
+            use crate::fundament::tests::fundament::mitschreiben;
+            use crate::{
+                Abo, Abos, Annahme, Bedienung, Client, Command, Einlass, Einstellungen, Herkunft, JsonLeser, JsonWert, Part, Passkeys, Push, Secret, Seite, Sitzungen, Tagebuch, Throttle,
+                VapidSchluessel,
+            };
+
+            const OEFFENTLICH: &str = "https://werft.example.org";
+            const HEIMNETZ: &str = "192.168.178.50";
+            const JETZT: f64 = 1_000_000.0;
+            const SCHLUESSEL: &str = "BGa4N1PI79lboMR_YrwCiCsgp35DRvedt7opHcf0yM3iOBTSoQYqQLwWxAfRKE6tsDnReWmhsImkhDF_DBdkNSU";
+            const GEHEIMNIS: &str = "EvcWjEgzr4rbvhfi3yds0A";
+            const FCM: &str = "https://fcm.googleapis.com/fcm/send/geheimer-pfad-eins";
+            const MOZILLA: &str = "https://updates.push.services.mozilla.com/wpush/v2/geheimer-pfad-zwei";
+            const PFADE: [&str; 3] = ["/api/push/schluessel", "/api/push/abonnieren", "/api/push/abmelden"];
+            const BITTE: &str = r#"{"error": {"code": "unauthorized", "message": "Bitte anmelden."}}"#;
+            const NICHT_EINGERICHTET: &str = r#"{"error": {"code": "unavailable", "message": "Eilmeldungen sind nicht eingerichtet."}}"#;
+            const UNGUELTIG: &str = r#"{"error": {"code": "invalid", "message": "Das Abo konnte nicht gelesen werden."}}"#;
+
+            fn fest() -> f64 {
+                JETZT
+            }
+
+            struct Aufbau {
+                post: Postfach,
+                sitzungen: Arc<Sitzungen>,
+                schluessel: VapidSchluessel,
+                abos: Abos,
+            }
+
+            fn aufbau(name: &str, mit_einlass: bool, mit_schluessel: bool) -> Aufbau {
+                let (seite, zertifikate) = aufbauen(name);
+                let wurzel: PathBuf = seite.parent().expect("Wurzel").to_path_buf();
+                fs::create_dir_all(wurzel.join("srv/seite")).expect("Ordner");
+                let text = |wert: &str| JsonWert::Text(wert.to_owned());
+                let mut einstellungen = Einstellungen::standard();
+                einstellungen.mischen(vec![("adresse".into(), text("192.168.178.38")), ("netze".into(), JsonWert::Liste(vec![text("192.168.178.0/24")])), ("oeffentlich".into(), text(OEFFENTLICH))]);
+                assert!(einstellungen.broken().is_empty(), "{:?}", einstellungen.broken());
+                let buch = wurzel.join("srv/seite/tagebuch.jsonl");
+                let annahme = Annahme::mit(wurzel.clone(), Tagebuch { ziel: Some(buch.clone()), quellen: vec![buch] }, || JETZT);
+                let sitzungen = Arc::new(Sitzungen::neu());
+                let schluessel = VapidSchluessel::an(&wurzel.join("srv/seite/vapid.json"));
+                if mit_schluessel {
+                    schluessel.sicherstellen(JETZT).expect("Schlüssel");
+                }
+                let abos = Abos::an(&wurzel.join("srv/seite/push.json"));
+                let push = Push::mit(VapidSchluessel::an(&schluessel.datei), Abos::an(&abos.datei), Arc::clone(&sitzungen), fest);
+                let mut seite = Seite::neu(seite, zertifikate).mit_client(Client::aus(&einstellungen)).mit_annahme(Herkunft::aus(einstellungen), annahme).mit_push(push);
+                if mit_einlass {
+                    seite =
+                        seite.mit_einlass(Einlass::mit(None, Passkeys::an(&wurzel.join("srv/seite/passkeys.json")), Arc::clone(&sitzungen), Throttle::new(Einlass::VERSUCHE, Einlass::FENSTER), fest));
+                }
+                Aufbau { post: Postfach { router: Bedienung::router(seite), wurzel }, sitzungen, schluessel, abos }
+            }
+
+            fn standard(name: &str) -> Aufbau {
+                aufbau(name, true, true)
+            }
+
+            async fn senden(aufbau: &Aufbau, pfad: &str, inhalt: &str, cookie: Option<&str>) -> (StatusCode, String) {
+                let laenge = inhalt.len().to_string();
+                let cookie = cookie.map(|token| format!("{}={token}", Sitzungen::COOKIE));
+                let mut kopf = vec![("origin", OEFFENTLICH), ("content-type", "application/json"), ("content-length", laenge.as_str())];
+                if let Some(cookie) = cookie.as_deref() {
+                    kopf.push(("cookie", cookie));
+                }
+                let (status, _, text) = aufbau.post.roh(pfad, Some(HEIMNETZ), &kopf, inhalt).await;
+                (status, text)
+            }
+
+            fn abo_json(endpoint: &str, name: &str) -> String {
+                let text = |wert: &str| serde_json::to_string(wert).expect("Text");
+                format!(r#"{{"endpoint": {}, "expirationTime": null, "keys": {{"p256dh": {}, "auth": {}}}, "name": {}}}"#, text(endpoint), text(SCHLUESSEL), text(GEHEIMNIS), text(name))
+            }
+
+            fn json(text: &str) -> Value {
+                serde_json::from_str(text).expect("JSON")
+            }
+
+            #[tokio::test]
+            async fn jede_push_route_verlangt_eine_sitzung_und_mit_sitzung_geht_sie() {
+                let aufbau = standard("push-sitzung");
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                let abgelaufen = aufbau.sitzungen.ausstellen(JETZT - Sitzungen::DAUER - 1.0).expect("Sitzung");
+                for pfad in PFADE {
+                    for cookie in [None, Some("erfunden"), Some(""), Some(abgelaufen.as_str())] {
+                        assert_eq!(senden(&aufbau, pfad, &abo_json(FCM, "Handy"), cookie).await, (StatusCode::UNAUTHORIZED, BITTE.to_owned()), "{pfad} {cookie:?}");
+                    }
+                    assert_eq!(senden(&aufbau, pfad, "{}", None).await.0, StatusCode::UNAUTHORIZED, "{pfad}: auch mit leerem Körper zuerst die Anmeldung");
+                }
+                assert_eq!(aufbau.abos.anzahl(), 0, "ohne Sitzung wurde nichts gespeichert");
+                assert_eq!(senden(&aufbau, PFADE[0], "{}", Some(&sitzung)).await.0, StatusCode::OK, "Gegenprobe: mit Sitzung geht der Schlüssel");
+                assert_eq!(senden(&aufbau, PFADE[1], &abo_json(FCM, "Handy"), Some(&sitzung)).await.0, StatusCode::OK, "Gegenprobe: mit Sitzung geht das Abonnieren");
+                assert_eq!(senden(&aufbau, PFADE[2], &format!(r#"{{"endpoint": "{FCM}"}}"#), Some(&sitzung)).await.0, StatusCode::OK, "Gegenprobe: mit Sitzung geht das Abmelden");
+            }
+
+            #[tokio::test]
+            async fn auch_ohne_die_schranke_der_seite_prueft_push_die_sitzung_selbst() {
+                let aufbau = aufbau("push-eigene-pruefung", false, true);
+                for pfad in PFADE {
+                    assert_eq!(senden(&aufbau, pfad, &abo_json(FCM, "Handy"), None).await, (StatusCode::UNAUTHORIZED, BITTE.to_owned()), "{pfad}");
+                    assert_eq!(senden(&aufbau, pfad, "{}", Some("erfunden")).await.0, StatusCode::UNAUTHORIZED, "{pfad}");
+                }
+                assert_eq!(aufbau.abos.anzahl(), 0);
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                assert_eq!(senden(&aufbau, PFADE[0], "{}", Some(&sitzung)).await.0, StatusCode::OK, "Gegenprobe");
+            }
+
+            #[tokio::test]
+            async fn der_schluessel_ist_der_oeffentliche_teil_des_vapid_paars() {
+                let aufbau = standard("push-schluessel");
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                let (status, text) = senden(&aufbau, PFADE[0], "{}", Some(&sitzung)).await;
+                assert_eq!(status, StatusCode::OK);
+                let antwort = json(&text);
+                let oeffentlich = aufbau.schluessel.oeffentlich().expect("öffentlich");
+                assert_eq!(antwort["schluessel"].as_str(), Some(oeffentlich.as_str()));
+                assert_eq!(Secret::entbase64url(&oeffentlich).map(|bytes| bytes.len()), Some(65));
+                assert!(!text.contains(&aufbau.schluessel.privat().expect("privat")), "der private Schlüssel verlässt den Server nie");
+                let ohne = aufbau_ohne_schluessel("push-schluessel-fehlt");
+                let sitzung = ohne.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                assert_eq!(senden(&ohne, PFADE[0], "{}", Some(&sitzung)).await, (StatusCode::SERVICE_UNAVAILABLE, NICHT_EINGERICHTET.to_owned()));
+            }
+
+            fn aufbau_ohne_schluessel(name: &str) -> Aufbau {
+                aufbau(name, true, false)
+            }
+
+            #[tokio::test]
+            async fn abonnieren_speichert_je_geraet_und_antwortet_mit_kennung_und_anzahl() {
+                let aufbau = standard("push-abonnieren");
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                let (status, text) = senden(&aufbau, PFADE[1], &abo_json(FCM, "Handy"), Some(&sitzung)).await;
+                assert_eq!((status, text), (StatusCode::OK, format!(r#"{{"ok": true, "geraet": "{}", "anzahl": 1}}"#, Abo::kennung(FCM))));
+                let (_, text) = senden(&aufbau, PFADE[1], &abo_json(MOZILLA, "Laptop"), Some(&sitzung)).await;
+                assert_eq!(json(&text)["anzahl"], 2);
+                let (_, text) = senden(&aufbau, PFADE[1], &abo_json(FCM, "Neues Handy"), Some(&sitzung)).await;
+                assert_eq!(json(&text)["anzahl"], 2, "dasselbe Gerät ersetzt seinen Eintrag");
+                let alle = aufbau.abos.alle();
+                assert_eq!(alle.iter().map(|abo| (abo.name.as_str(), abo.endpoint.as_str())).collect::<Vec<_>>(), [("Neues Handy", FCM), ("Laptop", MOZILLA)]);
+            }
+
+            #[tokio::test]
+            async fn ungueltige_abos_werden_abgewiesen_und_nichts_wird_gespeichert() {
+                let aufbau = standard("push-ungueltig");
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                let kaputte = [
+                    "{}".to_owned(),
+                    r#"{"endpoint": 5, "keys": {}}"#.to_owned(),
+                    abo_json("http://fcm.googleapis.com/x", "Handy"),
+                    abo_json("https://127.0.0.1/x", "Handy"),
+                    abo_json("https://tower.local/x", "Handy"),
+                    format!(r#"{{"endpoint": "{FCM}", "keys": {{"p256dh": "kaputt", "auth": "{GEHEIMNIS}"}}}}"#),
+                    format!(r#"{{"endpoint": "{FCM}", "keys": {{"p256dh": "{SCHLUESSEL}"}}}}"#),
+                    format!(r#"{{"endpoint": "{FCM}", "keys": "nein"}}"#),
+                ];
+                for inhalt in &kaputte {
+                    assert_eq!(senden(&aufbau, PFADE[1], inhalt, Some(&sitzung)).await, (StatusCode::UNPROCESSABLE_ENTITY, UNGUELTIG.to_owned()), "{inhalt}");
+                }
+                assert_eq!(senden(&aufbau, PFADE[1], "[1]", Some(&sitzung)).await.0, StatusCode::BAD_REQUEST, "ein Array ist kein Abo");
+                assert!(!aufbau.abos.datei.exists() || aufbau.abos.anzahl() == 0);
+                assert_eq!(senden(&aufbau, PFADE[1], &abo_json(FCM, "Handy"), Some(&sitzung)).await.0, StatusCode::OK, "Gegenprobe: das gültige Abo geht");
+            }
+
+            #[tokio::test]
+            async fn ohne_eingerichteten_schluessel_gibt_es_kein_abo() {
+                let aufbau = aufbau_ohne_schluessel("push-ohne-schluessel");
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                assert_eq!(senden(&aufbau, PFADE[1], &abo_json(FCM, "Handy"), Some(&sitzung)).await, (StatusCode::SERVICE_UNAVAILABLE, NICHT_EINGERICHTET.to_owned()));
+                assert!(!aufbau.abos.datei.exists());
+            }
+
+            #[tokio::test]
+            async fn mehr_als_32_geraete_werden_abgewiesen_ein_vorhandenes_darf_erneuern() {
+                let aufbau = standard("push-grenze");
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                for nummer in 0..Abos::GRENZE {
+                    let endpunkt = format!("https://fcm.googleapis.com/fcm/send/g{nummer}");
+                    assert_eq!(senden(&aufbau, PFADE[1], &abo_json(&endpunkt, "Gerät"), Some(&sitzung)).await.0, StatusCode::OK, "{nummer}");
+                }
+                let (status, text) = senden(&aufbau, PFADE[1], &abo_json("https://fcm.googleapis.com/fcm/send/zuviel", "Gerät"), Some(&sitzung)).await;
+                assert_eq!((status, text.contains("zu viele Geräte")), (StatusCode::CONFLICT, true), "{text}");
+                assert_eq!(aufbau.abos.anzahl(), Abos::GRENZE);
+                assert_eq!(senden(&aufbau, PFADE[1], &abo_json("https://fcm.googleapis.com/fcm/send/g5", "Erneuert"), Some(&sitzung)).await.0, StatusCode::OK);
+            }
+
+            #[tokio::test]
+            async fn abmelden_entfernt_nur_das_genannte_geraet() {
+                let aufbau = standard("push-abmelden");
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                for (endpunkt, name) in [(FCM, "Handy"), (MOZILLA, "Laptop")] {
+                    senden(&aufbau, PFADE[1], &abo_json(endpunkt, name), Some(&sitzung)).await;
+                }
+                let weg = |endpunkt: &str| format!(r#"{{"endpoint": "{endpunkt}"}}"#);
+                assert_eq!(senden(&aufbau, PFADE[2], &weg(FCM), Some(&sitzung)).await, (StatusCode::OK, r#"{"ok": true, "entfernt": true}"#.to_owned()));
+                assert_eq!(aufbau.abos.alle().iter().map(|abo| abo.name.as_str()).collect::<Vec<_>>(), ["Laptop"]);
+                assert_eq!(senden(&aufbau, PFADE[2], &weg(FCM), Some(&sitzung)).await, (StatusCode::OK, r#"{"ok": true, "entfernt": false}"#.to_owned()), "ein zweites Mal ist harmlos");
+                for ohne in ["{}", r#"{"endpoint": ""}"#, r#"{"endpoint": 5}"#] {
+                    assert_eq!(senden(&aufbau, PFADE[2], ohne, Some(&sitzung)).await, (StatusCode::UNPROCESSABLE_ENTITY, UNGUELTIG.to_owned()), "{ohne}");
+                }
+                assert_eq!(aufbau.abos.anzahl(), 1, "Gegenprobe: das andere Gerät bleibt");
+            }
+
+            #[tokio::test]
+            async fn fremde_herkunft_kommt_nicht_bis_zu_den_abos_und_ohne_push_antwortet_die_seite_mit_501() {
+                let aufbau = standard("push-herkunft");
+                let sitzung = aufbau.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                let inhalt = abo_json(FCM, "Handy");
+                let laenge = inhalt.len().to_string();
+                let cookie = format!("{}={sitzung}", Sitzungen::COOKIE);
+                let boese = [("origin", "https://boese.example"), ("content-type", "application/json"), ("content-length", laenge.as_str()), ("cookie", cookie.as_str())];
+                assert_eq!(aufbau.post.roh(PFADE[1], Some(HEIMNETZ), &boese, &inhalt).await.0, StatusCode::FORBIDDEN);
+                assert_eq!(aufbau.abos.anzahl(), 0);
+                let gut = [("origin", OEFFENTLICH), ("content-type", "application/json"), ("content-length", laenge.as_str()), ("cookie", cookie.as_str())];
+                assert_eq!(aufbau.post.roh(PFADE[1], Some("8.8.8.8"), &gut, &inhalt).await.0, StatusCode::FORBIDDEN, "fremdes Netz");
+                assert_eq!(aufbau.post.roh(PFADE[1], Some(HEIMNETZ), &gut, &inhalt).await.0, StatusCode::OK, "Gegenprobe");
+                let ohne = super::annahme("push-ohne");
+                for pfad in PFADE {
+                    assert_eq!(ohne.senden(pfad, "{}").await.0, StatusCode::NOT_IMPLEMENTED, "{pfad}");
+                }
+            }
+
+            #[test]
+            fn das_protokoll_nennt_geraet_und_rechner_aber_nie_endpunkt_schluessel_oder_sitzung() {
+                let aufbau_ordner = crate::fundament::tests::ordner("push-protokoll");
+                let sitzungen = Arc::new(Sitzungen::neu());
+                let schluessel = VapidSchluessel::an(&aufbau_ordner.join("vapid.json"));
+                schluessel.sicherstellen(JETZT).expect("Schlüssel");
+                let push = Push::mit(VapidSchluessel::an(&schluessel.datei), Abos::an(&aufbau_ordner.join("push.json")), Arc::clone(&sitzungen), fest);
+                let token = sitzungen.ausstellen(JETZT).expect("Sitzung");
+                let daten = JsonLeser::lesen(abo_json(FCM, "Handy").as_bytes()).expect("JSON");
+                let (antwort, protokoll) = mitschreiben(|| {
+                    push.ausfuehren("push.abonnieren", &daten, Some(&token)).expect("Antwort");
+                    push.ausfuehren("push.abonnieren", &daten, Some("erfunden")).expect("Antwort");
+                    push.ausfuehren("push.abmelden", &daten, Some(&token)).expect("Antwort")
+                });
+                assert_eq!(antwort.0, StatusCode::OK);
+                assert!(protokoll.contains("was=abonniert") && protokoll.contains("fcm.googleapis.com") && protokoll.contains("was=abgelehnt") && protokoll.contains("was=entfernt"), "{protokoll}");
+                for geheim in ["geheimer-pfad", FCM, SCHLUESSEL, GEHEIMNIS, token.as_str(), schluessel.privat().expect("privat").as_str()] {
+                    assert!(!protokoll.contains(geheim), "{geheim} steht im Protokoll: {protokoll}");
+                }
+            }
+
+            #[test]
+            fn die_befehle_folgen_dem_schema_und_kollidieren_nicht() {
+                assert_eq!(Push::BEFEHLE.len(), 3);
+                for (pfad, befehl) in Push::BEFEHLE {
+                    assert!(Command::named(befehl) && pfad.starts_with("/api/push/"), "{pfad} {befehl}");
+                    assert_eq!(Push::befehl(pfad), Some(*befehl));
+                    assert!(Annahme::befehl(pfad).is_none() && crate::Registrierung::befehl(pfad).is_none() && Einlass::befehl(pfad).is_none(), "{pfad} gehört einem anderen");
+                }
+                for (soll, ist) in ["push.schluessel", "push.abonnieren", "push.abmelden"].into_iter().zip(Push::BEFEHLE) {
+                    assert_eq!(soll, ist.1);
+                }
+                assert_eq!(Push::befehl("/api/push"), None);
+                let aufbau = crate::fundament::tests::ordner("push-unbekannt");
+                let push = Push::mit(VapidSchluessel::an(&aufbau.join("v.json")), Abos::an(&aufbau.join("p.json")), Arc::new(Sitzungen::neu()), fest);
+                let sitzung = push.sitzungen.ausstellen(JETZT).expect("Sitzung");
+                assert_eq!(push.ausfuehren("push.gibtsnicht", &JsonWert::Tafel(Vec::new()), Some(&sitzung)).expect("Antwort").0, StatusCode::NOT_FOUND);
+            }
+
+            #[test]
+            fn die_regeln_von_push_und_seite_melden_kaputte_speicher() {
+                let gut = standard_ohne_pruefung("push-regeln");
+                assert!(gut.broken().is_empty());
+                let fremd = |datei: &str| crate::fundament::tests::ordner("push-regeln-fremd").join(datei);
+                let kaputt = Push::mit(VapidSchluessel::an(&fremd("fehlt/v.json")), Abos::an(&fremd("fehlt/p.json")), Arc::new(Sitzungen::neu()), fest);
+                assert_eq!(kaputt.broken(), vec!["Der VAPID-Schlüssel-Speicher ist gültig", "Der Speicher der Abos ist gültig"]);
+                let (seite, zertifikate) = aufbauen("push-regeln-seite");
+                let seite = Seite::neu(seite, zertifikate).mit_push(kaputt);
+                assert_eq!(seite.broken(), vec!["Die Eilmeldungen sind gültig"]);
+            }
+
+            fn standard_ohne_pruefung(name: &str) -> Push {
+                let ordner = crate::fundament::tests::ordner(name);
+                Push::mit(VapidSchluessel::an(&ordner.join("v.json")), Abos::an(&ordner.join("p.json")), Arc::new(Sitzungen::neu()), fest)
             }
         }
 
