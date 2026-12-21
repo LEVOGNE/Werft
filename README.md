@@ -38,6 +38,17 @@ werft einstellungen <Datei>    # liest eine andere Datei
 
 Ausgegeben wird JSON. Fehlt die Datei, ist sie kaputt oder verletzt sie eine Regel (Adresse ist keine IP, Netze fehlen oder sind ungültig), gelten vollständig die Standardwerte.
 
+Hinter einem Reverse Proxy kennt die Werft zwei weitere, freiwillige Einstellungen:
+
+```json
+{"oeffentlich": "https://werft.example", "proxy": "10.8.0.1"}
+```
+
+- `oeffentlich` ist die Adresse, unter der die Seite von außen erreichbar ist (`https://` ohne Pfad). Neben der eigenen Adresse gilt sie als erlaubte Herkunft (`Origin`) für schreibende Anfragen.
+- `proxy` ist die IP-Adresse des vertrauten Proxys. Nur wenn die Verbindung von genau dieser Adresse kommt, zählt der letzte Eintrag von `X-Forwarded-For` als Adresse des Kunden. Von jeder anderen Gegenstelle wird der Kopf ignoriert. Ist der Kopf leer oder keine IP-Adresse, gilt die Gegenstelle.
+- Ist ein Wert ungültig, gelten wie sonst vollständig die Standardwerte. Jede Entscheidung steht im Protokoll (`journalctl`, Quellen `Client` und `Herkunft`).
+- Für den allgemeinen Server in `main.rs` nimmt `APP_PROXY` jetzt dieselbe IP-Adresse statt `1`, `true` oder `ja`.
+
 Briefe in einem Briefkasten-Ordner zeigt:
 
 ```sh

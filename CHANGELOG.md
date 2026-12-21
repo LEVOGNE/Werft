@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.44 (2026-12-21)
+
+- Neu: Hinter einem Reverse Proxy erkennt der Server die echte Kundenadresse aus `X-Forwarded-For`. Der Kopf wird nur gewertet, wenn die Anfrage vom eingestellten Proxy kommt, sonst wird er ignoriert.
+- Neu: Die Einstellungen `oeffentlich` (öffentliche Adresse, z. B. `https://werft.example`) und `proxy` (IP-Adresse des Proxys) sind freiwillig. Die öffentliche Adresse ist zusätzlich als erlaubte Herkunft zugelassen.
+- Geändert: `APP_PROXY` erwartet jetzt die IP-Adresse des Proxys statt `1`, `true` oder `ja`. Bisher vertraute diese Einstellung jeder Gegenstelle.
+- Geändert: Netzprüfung, Anmeldung und Protokoll nutzen die Kundenadresse. Das Protokoll nennt bei jeder Adress- und Herkunftsentscheidung Quelle und Grund.
+
 ## 0.1.43 (2026-12-21)
 
 - Änderungen an Zustand und Stand werden jetzt gesperrt und frisch gelesen, sodass gleichzeitige Schreibvorgänge nichts mehr verlieren und gestrichene Einträge nicht zurückkehren.

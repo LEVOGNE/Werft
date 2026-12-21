@@ -39,7 +39,7 @@ impl Server {
         database.migrate()?;
         let assets = if settings.production { Some(Arc::new(Assets::load(&settings.static_dir)?)) } else { None };
         let state = AppState { database, auth: Arc::new(Auth::new(&settings)?), files: ServeDir::new(&settings.static_dir), index: ServeFile::new(settings.static_dir.join("index.html")), assets };
-        let limit = RateLimit { throttle: Throttle::new(settings.rate, 60), proxy: settings.proxy };
+        let limit = RateLimit { throttle: Throttle::new(settings.rate, 60), client: Client::mit(settings.proxy) };
         let app = Routes::build(state)?
             .layer(DefaultBodyLimit::max(Settings::BODY_LIMIT))
             .layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(SizeAbove::new(1024))))
