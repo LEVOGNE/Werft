@@ -157,8 +157,13 @@ impl Tagebuch {
     }
 
     pub(crate) fn zeile(zeit: f64, art: &str, text: &str, projekt: &str) -> JsonWert {
-        let paare =
-            [("zeit", JsonWert::Komma(zeit)), ("art", JsonWert::Text(art.to_owned())), ("projekt", JsonWert::Text(projekt.to_owned())), ("text", JsonWert::Text(Self::kuerzen(text).to_owned()))];
+        let geschwaerzt = Log::schwaerzen(text);
+        let paare = [
+            ("zeit", JsonWert::Komma(zeit)),
+            ("art", JsonWert::Text(art.to_owned())),
+            ("projekt", JsonWert::Text(projekt.to_owned())),
+            ("text", JsonWert::Text(Self::kuerzen(&geschwaerzt).to_owned())),
+        ];
         JsonWert::Tafel(paare.into_iter().map(|(name, wert)| (name.to_owned(), wert)).collect())
     }
 
@@ -2027,6 +2032,28 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn tagebuch_schwaerzt_schluessel_vor_dem_schreiben_und_vor_dem_kuerzen() {
+            let ordner = ordner("tagebuch-schwaerzen");
+            let datei = ordner.join("tagebuch.jsonl");
+            let tagebuch = Tagebuch { ziel: Some(datei.clone()), quellen: vec![datei.clone()] };
+            let roh = "Schlüssel sk-ant-api03-abcdefghijklmnop und ghp_abcdefghijklmnopqrstuvwxyz12 und cio0123456789abcdefghijklmnop";
+            tagebuch.schreiben("test", roh, "demo").expect("schreiben");
+            let inhalt = fs::read_to_string(&datei).expect("lesen");
+            for geheim in ["abcdefghijklmnop", "ghp_", "sk-ant", "cio0123"] {
+                assert!(!inhalt.contains(geheim), "{geheim} im Tagebuch: {inhalt}");
+            }
+            assert!(inhalt.contains("Schlüssel [geschwärzt] und [geschwärzt] und [geschwärzt]"), "{inhalt}");
+            assert!(roh.contains("sk-ant-api03-abcdefghijklmnop"), "Gegenprobe: ohne Schwärzen stünde der Schlüssel im Text");
+            let am_rand = format!("{}sk-ant-api03-abcdefghijklmnop", "a".repeat(Tagebuch::KUERZE - 5));
+            tagebuch.schreiben("test", &am_rand, "demo").expect("schreiben");
+            let letzte = tagebuch.lesen(1, None);
+            let Some(JsonWert::Text(text)) = Tagebuch::feld(&letzte[0], "text") else { panic!("Text fehlt") };
+            assert!(!text.contains("sk-ant") && !text.contains("api03"), "kein Schlüsselrest am Kürzungsrand: {text}");
+            assert_eq!(text.chars().count(), Tagebuch::KUERZE);
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
         fn tagebuch_kuerzt_auf_4000_zeichen_utf8_sicher() {
             assert_eq!(Tagebuch::kuerzen(""), "");
             let genau = "ö".repeat(4_000);
@@ -2243,6 +2270,25 @@ pub(crate) mod tests {
             let gelesen = kasten.briefe().expect("lesen");
             assert_eq!(briefnamen(&gelesen), [&namen[1], &namen[2], &namen[0]].map(String::clone), "sortiert nach Namen");
             assert_eq!(eintraege(&ordner).iter().filter(|name| name.starts_with('.')).count(), 1, "nur die fremde Zwischendatei bleibt");
+            fs::remove_dir_all(&ordner).expect("aufräumen");
+        }
+
+        #[test]
+        fn briefkasten_liest_keine_halbe_zwischendatei_mit_punkt_am_anfang() {
+            let ordner = ordner("briefe-punkt");
+            fs::write(ordner.join(".halb.json"), "{").expect("halb");
+            fs::write(ordner.join("ganz.json"), "{}").expect("ganz");
+            assert!(Brief::lesen(ordner.join(".halb.json")).inhalt.is_err(), "Gegenprobe: gelesen wäre die halbe Datei ein Lesefehler");
+            let briefe = Briefkasten::neu(&ordner).briefe().expect("lesen");
+            assert_eq!(briefnamen(&briefe), ["ganz.json"]);
+            assert!(briefe.iter().all(|brief| brief.inhalt.is_ok()));
+            let gerade = Briefkasten::neu(&ordner).einwerfen(&JsonWert::Tafel(Vec::new())).expect("einwerfen");
+            assert_eq!(briefnamen(&Briefkasten::neu(&ordner).briefe().expect("lesen")).len(), 2);
+            assert!(gerade.exists());
+            assert!(
+                fs::read_dir(&ordner).expect("Ordner").flatten().filter(|eintrag| eintrag.file_name().to_string_lossy().starts_with('.')).count() == 1,
+                "nur die gelegte halbe Datei bleibt, die Zwischendatei verschwindet"
+            );
             fs::remove_dir_all(&ordner).expect("aufräumen");
         }
 

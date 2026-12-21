@@ -170,21 +170,29 @@ impl Projekt {
             return Ok((true, false));
         }
         let quelle = self.ordner.join(Self::REGELDATEI);
-        if !quelle.is_file() || !Self::gefuellt(&Self::text(&quelle)?) {
+        if !fs::symlink_metadata(&quelle).is_ok_and(|art| art.is_file()) {
+            return Ok((false, false));
+        }
+        let text = self.regeln_im_repo()?;
+        if !Self::gefuellt(&text) {
             return Ok((false, false));
         }
         if let Some(eltern) = regelwerk.parent() {
             fs::create_dir_all(eltern)?;
         }
         let zwischen = regelwerk.with_extension("tmp");
-        fs::copy(&quelle, &zwischen)?;
+        fs::write(&zwischen, text.as_bytes())?;
         fs::set_permissions(&zwischen, fs::Permissions::from_mode(Self::RECHT))?;
         fs::rename(&zwischen, regelwerk)?;
         Ok((true, true))
     }
 
+    pub(crate) fn regeln_im_repo(&self) -> io::Result<String> {
+        Ort::lesen_unter(&self.ordner.join(Self::REGELDATEI), self.ordner.parent().unwrap_or(&self.ordner))
+    }
+
     pub(crate) fn regeln_lesen(&self) -> String {
-        [self.regelwerk(), self.ordner.join(Self::REGELDATEI)].iter().find_map(|pfad| Self::text(pfad).ok()).unwrap_or_default()
+        Self::text(&self.regelwerk()).or_else(|_| self.regeln_im_repo()).unwrap_or_default()
     }
 
     pub(crate) fn regeln_einspielen(&self) -> io::Result<()> {
@@ -2088,8 +2096,8 @@ impl<K: Ki, P: Prozess + Clone> KiHilfe<K, P> {
                 .join("\n");
             let vorher = stand
                 .feld("bericht")
-                .and_then(|bericht| fs::read(self.orte.berichte.join(Strom::wort(Some(bericht))).join("bericht.md")).ok())
-                .map_or_else(|| "nicht mehr vorhanden".to_owned(), |inhalt| Vorlage::ende(&String::from_utf8_lossy(&inhalt), Self::VORHER_BERICHT));
+                .and_then(|bericht| Ort::lesen_unter(&self.orte.berichte.join(Strom::wort(Some(bericht))).join("bericht.md"), &self.orte.berichte).ok())
+                .map_or_else(|| "nicht mehr vorhanden".to_owned(), |inhalt| Vorlage::ende(&inhalt, Self::VORHER_BERICHT));
             let kopie = self.kopieren(projekt, &stempel, Some(&zweig))?;
             let text = Vorlage::fuellen(Self::NACHARBEIT, &[("version", &version), ("gruende", &gruende), ("vorher", &vorher), ("anweisungen", &self.mitgeben(&projekt.kennung))]);
             let frage = Self::frage("nacharbeit", Self::RUNDEN_REPARATUR, text, &kopie).map(|frage| frage.mit_werkzeugen(Self::WERKZEUGE, "").mit_verlauf(ziel.join("verlauf.jsonl")));
@@ -2437,7 +2445,7 @@ impl Gespraech {
         let ordner = fs::read_dir(berichte).ok().and_then(|eintraege| {
             eintraege.filter_map(Result::ok).map(|eintrag| eintrag.path()).filter(|pfad| pfad.is_dir()).max_by_key(|pfad| pfad.file_name().map(|name| name.to_string_lossy().into_owned()))
         });
-        let gelesen = ordner.as_ref().and_then(|ordner| fs::read(ordner.join("bericht.md")).ok().map(|roh| (ordner, String::from_utf8_lossy(&roh).into_owned())));
+        let gelesen = ordner.as_ref().and_then(|ordner| Ort::lesen_unter(&ordner.join("bericht.md"), berichte).ok().map(|text| (ordner, text)));
         match gelesen {
             Some((ordner, text)) => (ordner.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), Auswertung::ki_teil(&text, Self::BERICHT)),
             None => ("keiner".to_owned(), "Noch kein KI-Bericht.".to_owned()),
@@ -2762,8 +2770,8 @@ impl Meldung {
             return Ok(None);
         }
         let ki_text = ki_name
-            .and_then(|name| fs::read(ki.orte.berichte.join(name).join("bericht.md")).ok())
-            .map_or_else(|| "keiner".to_owned(), |roh| Auswertung::ki_teil(&String::from_utf8_lossy(&roh), Self::KI));
+            .and_then(|name| Ort::lesen_unter(&ki.orte.berichte.join(name).join("bericht.md"), &ki.orte.berichte).ok())
+            .map_or_else(|| "keiner".to_owned(), |text| Auswertung::ki_teil(&text, Self::KI));
         let stand = Vorlage::anfang(&JsonSchreiber::ZEILE.text(&Stand::oeffnen(&ki.orte.stand).projekt(&projekt.kennung)), Self::STAND);
         let kurz = Vorlage::ende(bericht, Self::BERICHT);
         let titel = projekt.titel();
@@ -3453,7 +3461,7 @@ impl<K: Ki, P: Prozess + Clone, A: Anfrage> Lauf<K, P, A> {
         let regelwerk = projekt.regelwerk();
         let eigene = projekt.ordner.join(Projekt::REGELDATEI);
         if !regelwerk.is_file() && eigene.is_file() {
-            fs::copy(&eigene, &regelwerk).map_err(fehler)?;
+            fs::write(&regelwerk, projekt.regeln_im_repo().map_err(fehler)?.as_bytes()).map_err(fehler)?;
             fs::set_permissions(&regelwerk, fs::Permissions::from_mode(Self::RECHT)).map_err(fehler)?;
         }
         let alle = git.aufruf(&["ls-files"], None).map_err(git_fehler)?;
@@ -6466,8 +6474,10 @@ impl<P: Prozess + Clone, A: Anfrage + Clone> Freigabe<P, A> {
         if !pfad.is_file() {
             return Ok(());
         }
-        let punkte: Vec<String> =
-            Fassung::datei(&bericht.join("chronik.md")).map(|text| Tagebuch::zeilen(&text).into_iter().filter(|zeile| zeile.starts_with("- ")).map(str::to_string).collect()).unwrap_or_default();
+        let punkte: Vec<String> = Ort::lesen_unter(&bericht.join("chronik.md"), &self.ort(Ort::BERICHTE))
+            .map(|text| Fassung::zeilenenden(&text))
+            .map(|text| Tagebuch::zeilen(&text).into_iter().filter(|zeile| zeile.starts_with("- ")).map(str::to_string).collect())
+            .unwrap_or_default();
         let liste = if punkte.is_empty() { format!("- {titel}") } else { punkte.join("\n") };
         let tag = Uhr::tagtext(Uhr::ortstag(self.jetzt()));
         Self::umschreiben(&pfad, |text| {
@@ -6499,6 +6509,7 @@ impl<P: Prozess + Clone, A: Anfrage + Clone> Freigabe<P, A> {
     }
 
     pub(crate) fn beschreibung(projekt: &Projekt, zweig: &str, bericht: &str) -> String {
+        let bericht = Log::schwaerzen(bericht);
         let zahl = bericht.chars().count();
         let ende: String = bericht.chars().skip(zahl.saturating_sub(Self::BERICHT)).collect();
         format!(
@@ -6531,7 +6542,7 @@ impl<P: Prozess + Clone, A: Anfrage + Clone> Freigabe<P, A> {
         if bericht.is_empty() || !bericht.bytes().all(|zeichen| zeichen.is_ascii_lowercase() || zeichen.is_ascii_digit() || zeichen == b'-') || !patch.is_file() {
             return Err("Reparatur des Berichts fehlt".into());
         }
-        let aenderung = Fassung::datei(&patch).map_err(|fehler| format!("{} nicht lesbar: {fehler}", patch.display()))?;
+        let aenderung = Ort::lesen_unter(&patch, &self.ort(Ort::BERICHTE)).map(|text| Fassung::zeilenenden(&text)).map_err(|fehler| format!("{} nicht lesbar: {fehler}", patch.display()))?;
         if Aenderung::verboten(&aenderung) {
             return Err("die Änderung berührt .github, das darf der Tower nicht".into());
         }
@@ -6569,7 +6580,7 @@ impl<P: Prozess + Clone, A: Anfrage + Clone> Freigabe<P, A> {
         Self::git(&git, &["push", "--quiet", if neu { "--force" } else { "--force-with-lease" }, "origin", &format!("HEAD:refs/heads/{zweig}")])?;
         let sha = Self::git(&git, &["rev-parse", "HEAD"])?;
         let berichtdatei = ordner.join("bericht.md");
-        let text = fs::read(&berichtdatei).map(|roh| Fassung::zeilenenden(&String::from_utf8_lossy(&roh))).map_err(|fehler| format!("{} nicht lesbar: {fehler}", berichtdatei.display()))?;
+        let text = Ort::lesen_unter(&berichtdatei, &self.ort(Ort::BERICHTE)).map(|text| Fassung::zeilenenden(&text)).map_err(|fehler| format!("{} nicht lesbar: {fehler}", berichtdatei.display()))?;
         let eintrag = if neu {
             let daten = Self::tafel(vec![
                 ("title", Self::text(&format!("{} {}: {titel}", projekt.titel(), Self::etikett(&version, paket)))),
@@ -8368,6 +8379,34 @@ pub(crate) mod tests {
             fs::remove_file(demo.regelwerk()).expect("weg");
             demo.regeln_einspielen().expect("ohne Regelwerk");
             assert_eq!(demo.regeln_lesen(), "# Tower\n\u{fffd}");
+        }
+
+        #[test]
+        fn projekt_liest_claude_md_nur_ohne_verweis_und_unterhalb_des_projekts() {
+            let wurzel = super::ordner("fach-regeln-verweis");
+            let geheim = wurzel.join("geheim");
+            schreiben(&geheim, "sk-ant-api03-GEHEIMGEHEIMGEHEIM");
+            let demo = projekt(&wurzel, "demo", r#"{"projekte": {"demo": {}}}"#);
+            fs::create_dir_all(&demo.ordner).expect("Projekt");
+            std::os::unix::fs::symlink(&geheim, demo.ordner.join("CLAUDE.md")).expect("Verweis");
+            assert!(fs::read_to_string(demo.ordner.join("CLAUDE.md")).expect("Gegenprobe").contains("GEHEIM"), "gewöhnliches Lesen folgt dem Verweis");
+            assert!(!demo.regeln_lesen().contains("GEHEIM"));
+            assert_eq!(demo.regeln_lesen(), "");
+            assert!(!demo.regeln_sichern(), "ein Verweis wird nie als Regelwerk gesichert");
+            assert!(!demo.regelwerk().exists());
+            fs::remove_file(demo.ordner.join("CLAUDE.md")).expect("weg");
+            fs::remove_dir(&demo.ordner).expect("weg");
+            schreiben(&wurzel.join("aussen/CLAUDE.md"), "AUSSEN");
+            std::os::unix::fs::symlink(wurzel.join("aussen"), &demo.ordner).expect("Ordnerverweis");
+            assert_eq!(fs::read_to_string(demo.ordner.join("CLAUDE.md")).expect("Gegenprobe"), "AUSSEN");
+            assert_eq!(demo.regeln_im_repo().expect_err("außerhalb").kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(demo.regeln_lesen(), "");
+            fs::remove_file(&demo.ordner).expect("weg");
+            schreiben(&demo.ordner.join("CLAUDE.md"), "# Eigene\n");
+            assert_eq!(demo.regeln_lesen(), "# Eigene\n", "Gegenprobe: eine gewöhnliche Datei wird gelesen");
+            assert!(demo.regeln_sichern());
+            assert_eq!(fs::read_to_string(demo.regelwerk()).expect("gesichert"), "# Eigene\n");
+            fs::remove_dir_all(&wurzel).expect("aufräumen");
         }
 
         #[test]
@@ -10401,6 +10440,27 @@ pub(crate) mod tests {
             }
 
             #[test]
+            fn letzter_bericht_liest_keinen_verweis_und_nichts_ausserhalb_der_berichte() {
+                let wurzel = crate::fundament::tests::ordner("ki-bericht-verweis");
+                let berichte = wurzel.join("berichte");
+                fs::create_dir_all(berichte.join("aaa-1")).expect("Ordner");
+                fs::write(berichte.join("aaa-1/bericht.md"), "## KI\nalt").expect("Bericht");
+                fs::write(wurzel.join("geheim"), "sk-ant-api03-GEHEIMGEHEIMGEHEIM").expect("Geheimnis");
+                assert_eq!(crate::Gespraech::letzter_bericht(&berichte), ("aaa-1".to_owned(), "## KI\nalt".to_owned()), "Gegenprobe: ohne Verweis wird gelesen");
+                fs::create_dir_all(berichte.join("zzz-1")).expect("Ordner");
+                std::os::unix::fs::symlink(wurzel.join("geheim"), berichte.join("zzz-1/bericht.md")).expect("Verweis");
+                assert!(fs::read_to_string(berichte.join("zzz-1/bericht.md")).expect("Gegenprobe").contains("GEHEIM"), "gewöhnliches Lesen folgt dem Verweis");
+                assert_eq!(crate::Gespraech::letzter_bericht(&berichte), ("keiner".to_owned(), "Noch kein KI-Bericht.".to_owned()));
+                fs::remove_dir_all(berichte.join("zzz-1")).expect("weg");
+                fs::create_dir_all(wurzel.join("aussen")).expect("Ordner");
+                fs::write(wurzel.join("aussen/bericht.md"), "## KI\nAUSSEN").expect("Außen");
+                std::os::unix::fs::symlink(wurzel.join("aussen"), berichte.join("zzz-1")).expect("Ordnerverweis");
+                assert!(fs::read_to_string(berichte.join("zzz-1/bericht.md")).expect("Gegenprobe").contains("AUSSEN"), "gewöhnliches Lesen folgt dem Ordnerverweis");
+                assert_eq!(crate::Gespraech::letzter_bericht(&berichte), ("keiner".to_owned(), "Noch kein KI-Bericht.".to_owned()));
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
             fn gespraech_schreibt_verlauf_und_antwort_byte_fuer_byte_wie_python() {
                 let mut a = rede("ki-gespraech", &[(G_ANTWORT, 0.12344)]);
                 fs::write(&a.tagebuch, TAGEBUCH_VORHER).expect("Tagebuch");
@@ -11664,6 +11724,41 @@ pub(crate) mod tests {
                 assert!(Entscheidung::aus(&tafel(r#"{"art": "verwerfen"}"#), &tafel(r#"{"status": "frage"}"#)).broken().is_empty(), "fehlt beides, gleich wie in Python");
                 assert!(Freigabebrief { repo: true }.broken().is_empty());
                 assert_eq!(Freigabebrief { repo: false }.broken(), vec!["Projekt hat ein GitHub-Repository"]);
+            }
+
+            #[test]
+            fn beschreibung_schwaerzt_schluessel_im_bericht() {
+                let (wurzel, freigabe) = werft("beschreibung-schwaerzen");
+                let projekt = demo(&freigabe);
+                let roh = "Bericht\nsk-ant-api03-abcdefghijklmnop und ghp_abcdefghijklmnopqrstuvwxyz12 und cio0123456789abcdefghijklmnop";
+                let text = Freigabe::<Werkstatt, Postamt>::beschreibung(&projekt, "tower/0.4.10", roh);
+                for geheim in ["abcdefghijklmnop", "ghp_", "sk-ant", "cio0123"] {
+                    assert!(!text.contains(geheim), "{geheim} im PR-Text: {text}");
+                }
+                assert!(text.contains("Bericht\n[geschwärzt] und [geschwärzt] und [geschwärzt]"), "{text}");
+                let ohne = Freigabe::<Werkstatt, Postamt>::beschreibung(&projekt, "tower/0.4.10", "Bericht\nmit `Code` und Ä");
+                assert!(ohne.contains("Bericht\nmit `Code` und Ä") && !ohne.contains("[geschwärzt]"), "Gegenprobe: ohne Schlüssel bleibt der Text");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
+            }
+
+            #[test]
+            fn chronik_liest_keinen_verweis_als_punkteliste() {
+                let (wurzel, freigabe) = werft("chronik-verweis");
+                let repo = wurzel.join("srv/freigabe/arbeit/demo");
+                fs::create_dir_all(&repo).expect("Repo");
+                let bericht = wurzel.join("srv/pruef/berichte").join(BERICHT);
+                fs::write(repo.join("CHANGELOG.md"), CHRONIK).expect("Changelog");
+                freigabe.chronik(&repo, "0.4.10", "Titel", &bericht).expect("Chronik");
+                let gewoehnlich = fs::read_to_string(repo.join("CHANGELOG.md")).expect("lesen");
+                assert!(gewoehnlich.contains("- Erster Punkt\n- Zweiter Punkt mit Ümlaut\n"), "Gegenprobe: gewöhnliche Datei: {gewoehnlich}");
+                fs::write(repo.join("CHANGELOG.md"), CHRONIK).expect("Changelog");
+                fs::remove_file(bericht.join("chronik.md")).expect("weg");
+                fs::write(wurzel.join("geheim"), "- sk-ant-api03-GEHEIMGEHEIMGEHEIM\n").expect("Geheimnis");
+                std::os::unix::fs::symlink(wurzel.join("geheim"), bericht.join("chronik.md")).expect("Verweis");
+                freigabe.chronik(&repo, "0.4.10", "Titel", &bericht).expect("Chronik");
+                let verweis = fs::read_to_string(repo.join("CHANGELOG.md")).expect("lesen");
+                assert!(!verweis.contains("GEHEIM") && verweis.contains("- Titel"), "{verweis}");
+                fs::remove_dir_all(&wurzel).expect("aufräumen");
             }
 
             #[test]
