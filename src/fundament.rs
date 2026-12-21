@@ -968,11 +968,6 @@ impl Uhr {
         Self::tage(jahr, monat, 1)
     }
 
-    pub(crate) fn naechster_monat(tage: i64) -> i64 {
-        let (jahr, monat, _) = Self::datum(tage);
-        Self::tage(jahr, monat + 1, 1)
-    }
-
     pub(crate) fn mitternacht(tage: i64) -> i64 {
         let lokal = tage.clamp(Self::ERSTE.div_euclid(Self::TAG), Self::LETZTE.div_euclid(Self::TAG)) * Self::TAG;
         [Self::WINTERZEIT, Self::SOMMERZEIT].into_iter().map(|versatz| lokal - versatz).find(|utc| lokal - Self::versatz(*utc) == *utc).unwrap_or(lokal - Self::WINTERZEIT)
