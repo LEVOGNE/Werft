@@ -33,7 +33,7 @@ use tower_http::{
     catch_panic::CatchPanicLayer,
     services::{ServeDir, ServeFile},
 };
-use webauthn_rs::prelude::{PasskeyRegistration, RegisterPublicKeyCredential, Url, Uuid, Webauthn, WebauthnBuilder};
+use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Url, Uuid, Webauthn, WebauthnBuilder};
 
 use crate::fach::*;
 use crate::fundament::*;
@@ -3221,7 +3221,6 @@ impl Sitzungen {
         self.offen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn ausstellen(&self, jetzt: f64) -> Option<String> {
         let token = Secret::token()?;
         let mut offen = self.sperre();
@@ -3237,6 +3236,14 @@ impl Sitzungen {
         let Some(token) = token else { return false };
         let hash = Secret::digest(token);
         self.sperre().iter().any(|(vorhanden, bis)| *bis > jetzt && Secret::equal(vorhanden.as_bytes(), hash.as_bytes()))
+    }
+
+    pub(crate) fn beenden(&self, token: &str) -> bool {
+        let hash = Secret::digest(token);
+        let mut offen = self.sperre();
+        let vorher = offen.len();
+        offen.retain(|(vorhanden, _)| !Secret::equal(vorhanden.as_bytes(), hash.as_bytes()));
+        offen.len() < vorher
     }
 }
 
@@ -3285,13 +3292,15 @@ impl Registrierung {
     const NICHT_GEPRUEFT: &'static str = "Der Passkey wurde nicht akzeptiert.";
     const NICHT_GELESEN: &'static str = "Der Passkey konnte nicht gelesen werden.";
 
-    pub(crate) fn aus(einstellungen: &Einstellungen, passkeys: Passkeys, sitzungen: Arc<Sitzungen>) -> Result<Self, String> {
+    pub(crate) fn bauen(einstellungen: &Einstellungen) -> Result<Webauthn, String> {
         let herkunft = einstellungen.oeffentlich().ok_or("Passkeys brauchen eine öffentliche Adresse in den Einstellungen.")?;
         let adresse = Url::parse(&herkunft).map_err(|fehler| format!("Öffentliche Adresse unlesbar: {fehler}"))?;
         let rp_id = einstellungen.rp_id().or_else(|| adresse.host_str().map(str::to_owned)).ok_or("Die Relying-Party-ID fehlt.")?;
-        let webauthn =
-            WebauthnBuilder::new(&rp_id, &adresse).and_then(|bauer| bauer.rp_name(Self::ANZEIGE).build()).map_err(|fehler| format!("Passkeys nicht möglich ({rp_id}, {herkunft}): {fehler}"))?;
-        Ok(Self::mit(webauthn, passkeys, sitzungen, Uhr::jetzt))
+        WebauthnBuilder::new(&rp_id, &adresse).and_then(|bauer| bauer.rp_name(Self::ANZEIGE).build()).map_err(|fehler| format!("Passkeys nicht möglich ({rp_id}, {herkunft}): {fehler}"))
+    }
+
+    pub(crate) fn aus(einstellungen: &Einstellungen, passkeys: Passkeys, sitzungen: Arc<Sitzungen>) -> Result<Self, String> {
+        Ok(Self::mit(Self::bauen(einstellungen)?, passkeys, sitzungen, Uhr::jetzt))
     }
 
     pub(crate) fn mit(webauthn: Webauthn, passkeys: Passkeys, sitzungen: Arc<Sitzungen>, jetzt: fn() -> f64) -> Self {
@@ -3398,6 +3407,196 @@ impl Registrierung {
     }
 }
 
+struct Laufend {
+    ticket: String,
+    bis: f64,
+    zustand: PasskeyAuthentication,
+    adresse: String,
+}
+
+parts!(Interface = 5: Laufend);
+
+pub(crate) type Zustellung = (Teile, Option<String>);
+
+pub(crate) struct Einlass {
+    webauthn: Option<Webauthn>,
+    passkeys: Passkeys,
+    sitzungen: Arc<Sitzungen>,
+    laufend: Mutex<Vec<Laufend>>,
+    sperre: Throttle,
+    jetzt: fn() -> f64,
+}
+
+impl Part for Einlass {
+    type Level = Tier<5>;
+    const NAME: &'static str = "Einlass";
+    const RULES: &'static [Rule<Self>] = &[
+        Rule { text: "Der Passkey-Speicher ist gültig", holds: |einlass| einlass.passkeys.broken().is_empty() },
+        Rule { text: "Die Sitzungen sind gültig", holds: |einlass| einlass.sitzungen.broken().is_empty() },
+        Rule { text: "Es laufen höchstens 16 Anmeldungen", holds: |einlass| einlass.angemeldet().len() <= Einlass::OFFEN },
+        Rule { text: "Die Sperre erlaubt mindestens einen Versuch", holds: |einlass| einlass.sperre.limit >= 1 },
+    ];
+}
+
+impl Interface for Einlass {}
+
+impl Einlass {
+    pub(crate) const BEFEHLE: &'static [(&'static str, &'static str)] =
+        &[("/api/anmeldung/start", "anmeldung.start"), ("/api/anmeldung/ende", "anmeldung.ende"), ("/api/anmeldung/abmelden", "anmeldung.abmelden")];
+    pub(crate) const FRIST: f64 = 300.0;
+    pub(crate) const VERSUCHE: u32 = 8;
+    pub(crate) const FENSTER: u64 = 900;
+    const OFFEN: usize = 16;
+    const ATTRIBUTE: &'static str = "; Path=/; HttpOnly; Secure; SameSite=Strict";
+    const API: &'static str = "/api/";
+    const NICHT_ANGEMELDET: &'static str = "Bitte anmelden.";
+    const ABGELEHNT: &'static str = "Die Anmeldung wurde nicht akzeptiert.";
+    const NICHT_GELESEN: &'static str = "Der Passkey konnte nicht gelesen werden.";
+    const KEIN_PASSKEY: &'static str = "Es ist noch kein Passkey eingerichtet.";
+    const NICHT_EINGERICHTET: &'static str = "Die Anmeldung ist nicht eingerichtet.";
+
+    pub(crate) fn aus(einstellungen: &Einstellungen, passkeys: Passkeys, sitzungen: Arc<Sitzungen>) -> Self {
+        let webauthn = Registrierung::bauen(einstellungen).inspect_err(|grund| Self::log("passkeys_aus", &[("grund", grund)])).ok();
+        Self::mit(webauthn, passkeys, sitzungen, Throttle::new(Self::VERSUCHE, Self::FENSTER), Uhr::jetzt)
+    }
+
+    pub(crate) fn mit(webauthn: Option<Webauthn>, passkeys: Passkeys, sitzungen: Arc<Sitzungen>, sperre: Throttle, jetzt: fn() -> f64) -> Self {
+        Self { webauthn, passkeys, sitzungen, laufend: Mutex::new(Vec::new()), sperre, jetzt }
+    }
+
+    fn angemeldet(&self) -> MutexGuard<'_, Vec<Laufend>> {
+        self.laufend.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn befehl(pfad: &str) -> Option<&'static str> {
+        Self::BEFEHLE.iter().find(|(url, _)| *url == pfad).map(|(_, befehl)| *befehl)
+    }
+
+    fn offen(methode: &Method, pfad: &str) -> bool {
+        match *methode {
+            Method::POST => Self::befehl(pfad).is_some() || Registrierung::befehl(pfad).is_some(),
+            Method::GET | Method::HEAD => !Seite::bereinigt(pfad).starts_with(Self::API),
+            _ => false,
+        }
+    }
+
+    pub(crate) async fn verlangen(State(einlass): State<Arc<Einlass>>, request: Request, next: Next) -> Response {
+        let (methode, pfad) = (request.method().clone(), request.uri().path().to_owned());
+        if Self::offen(&methode, &pfad) {
+            return next.run(request).await;
+        }
+        let token = Cookies::get(request.headers(), Sitzungen::COOKIE);
+        if einlass.sitzungen.gueltig(token.as_deref(), (einlass.jetzt)()) {
+            return next.run(request).await;
+        }
+        let adresse = Seitenanfrage::adresse(&request);
+        Self::log("ohne_sitzung", &[("methode", methode.as_str()), ("wo", &pfad), ("adresse", &adresse), ("cookie", if token.is_some() { "ungültig oder abgelaufen" } else { "fehlt" })]);
+        Seitenanfrage::senden(&methode, Seite::fehlerteile(StatusCode::UNAUTHORIZED, "unauthorized", Self::NICHT_ANGEMELDET))
+    }
+
+    pub(crate) fn ausfuehren(&self, befehl: &str, daten: &JsonWert, adresse: &str, sitzung: Option<&str>) -> Result<Zustellung, String> {
+        match befehl {
+            "anmeldung.start" => self.starten(adresse),
+            "anmeldung.ende" => self.beenden(daten, adresse),
+            "anmeldung.abmelden" => Ok(self.abmelden(adresse, sitzung)),
+            _ => Self::ohne(Seite::fehlerteile(StatusCode::NOT_FOUND, "not_found", Seite::UNBEKANNT)),
+        }
+    }
+
+    fn cookie(token: &str, alter: f64) -> String {
+        format!("{}={token}{}; Max-Age={alter:.0}", Sitzungen::COOKIE, Self::ATTRIBUTE)
+    }
+
+    fn ohne(teile: Teile) -> Result<Zustellung, String> {
+        Ok((teile, None))
+    }
+
+    fn abgelehnt(befehl: &str, grund: &str, adresse: &str) -> Result<Zustellung, String> {
+        Self::log("abgelehnt", &[("befehl", befehl), ("grund", grund), ("adresse", adresse)]);
+        Self::ohne(Seite::fehlerteile(StatusCode::UNAUTHORIZED, "unauthorized", Self::ABGELEHNT))
+    }
+
+    fn gesperrt(befehl: &str, adresse: &str, wartezeit: u64) -> Result<Zustellung, String> {
+        Self::log("gesperrt", &[("befehl", befehl), ("adresse", adresse), ("wartezeit_sekunden", &wartezeit.to_string())]);
+        Self::ohne(Seite::fehlerteile(StatusCode::TOO_MANY_REQUESTS, "too_many", &format!("Zu viele Versuche. Bitte in {wartezeit} Sekunden erneut versuchen.")))
+    }
+
+    fn starten(&self, adresse: &str) -> Result<Zustellung, String> {
+        const BEFEHL: &str = "anmeldung.start";
+        let Some(webauthn) = &self.webauthn else {
+            Self::log("abgelehnt", &[("befehl", BEFEHL), ("grund", "Passkeys sind nicht eingerichtet"), ("adresse", adresse)]);
+            return Self::ohne(Seite::fehlerteile(StatusCode::SERVICE_UNAVAILABLE, "unavailable", Self::NICHT_EINGERICHTET));
+        };
+        let wartezeit = self.sperre.take(adresse);
+        if wartezeit > 0 {
+            return Self::gesperrt(BEFEHL, adresse, wartezeit);
+        }
+        let passkeys = self.passkeys.alle();
+        if passkeys.is_empty() {
+            self.sperre.give(adresse);
+            Self::log("abgelehnt", &[("befehl", BEFEHL), ("grund", "kein Passkey gespeichert"), ("adresse", adresse)]);
+            return Self::ohne(Seite::fehlerteile(StatusCode::CONFLICT, "conflict", Self::KEIN_PASSKEY));
+        }
+        let (optionen, zustand) = webauthn.start_passkey_authentication(&passkeys).map_err(|fehler| format!("Anmeldung nicht startbar: {fehler}"))?;
+        let optionen = serde_json::to_string(&optionen).map_err(|fehler| format!("Optionen nicht schreibbar: {fehler}"))?;
+        let ticket = Secret::token().ok_or("Kein Zufall verfügbar")?;
+        let jetzt = (self.jetzt)();
+        {
+            let mut laufend = self.angemeldet();
+            laufend.retain(|vorhanden| vorhanden.bis > jetzt);
+            if laufend.len() >= Self::OFFEN {
+                laufend.remove(0);
+            }
+            laufend.push(Laufend { ticket: ticket.clone(), bis: jetzt + Self::FRIST, zustand, adresse: adresse.to_owned() });
+        }
+        Self::log("gestartet", &[("adresse", adresse), ("passkeys", &passkeys.len().to_string())]);
+        Self::ohne((StatusCode::OK, Seite::JSON, format!("{{\"ticket\": \"{ticket}\", \"optionen\": {optionen}}}").into_bytes(), Seite::API_CACHE))
+    }
+
+    fn beenden(&self, daten: &JsonWert, adresse: &str) -> Result<Zustellung, String> {
+        const BEFEHL: &str = "anmeldung.ende";
+        let jetzt = (self.jetzt)();
+        let ticket = Registrierung::text(daten, "ticket");
+        let gefunden = {
+            let mut laufend = self.angemeldet();
+            laufend.retain(|vorhanden| vorhanden.bis > jetzt);
+            laufend.iter().position(|vorhanden| Secret::equal(vorhanden.ticket.as_bytes(), ticket.as_bytes()) && vorhanden.adresse == adresse).map(|stelle| laufend.remove(stelle))
+        };
+        let Some(laufend) = gefunden else {
+            let wartezeit = self.sperre.take(adresse);
+            return if wartezeit > 0 { Self::gesperrt(BEFEHL, adresse, wartezeit) } else { Self::abgelehnt(BEFEHL, "Ticket unbekannt, abgelaufen oder von einer anderen Adresse", adresse) };
+        };
+        let Some(webauthn) = &self.webauthn else { return Self::ohne(Seite::fehlerteile(StatusCode::SERVICE_UNAVAILABLE, "unavailable", Self::NICHT_EINGERICHTET)) };
+        let ungueltig = |grund: &str| {
+            Self::log("abgelehnt", &[("befehl", BEFEHL), ("grund", grund), ("adresse", adresse)]);
+            Self::ohne(Seite::fehlerteile(StatusCode::BAD_REQUEST, "invalid", Self::NICHT_GELESEN))
+        };
+        let Some(anmeldedaten) = daten.feld("credential") else { return ungueltig("credential fehlt") };
+        let anmeldedaten: PublicKeyCredential = match serde_json::from_str(&JsonSchreiber::ZEILE.text(anmeldedaten)) {
+            Ok(anmeldedaten) => anmeldedaten,
+            Err(fehler) => return ungueltig(&format!("credential unlesbar: {fehler}")),
+        };
+        let ergebnis = match webauthn.finish_passkey_authentication(&anmeldedaten, &laufend.zustand) {
+            Ok(ergebnis) => ergebnis,
+            Err(fehler) => return Self::abgelehnt(BEFEHL, &format!("Prüfung gescheitert: {fehler}"), adresse),
+        };
+        match self.passkeys.erneuern(&ergebnis) {
+            Ok(geaendert) => Self::log("zaehler", &[("adresse", adresse), ("erneuert", if geaendert { "ja" } else { "nein" })]),
+            Err(fehler) => Self::log("zaehler", &[("adresse", adresse), ("ergebnis", &format!("nicht gespeichert: {fehler}"))]),
+        }
+        let token = self.sitzungen.ausstellen(jetzt).ok_or("Kein Zufall verfügbar")?;
+        self.sperre.give(adresse);
+        Self::log("angemeldet", &[("adresse", adresse), ("sitzung_sekunden", &format!("{:.0}", Sitzungen::DAUER))]);
+        Ok(((StatusCode::OK, Seite::JSON, b"{\"ok\": true}".to_vec(), Seite::API_CACHE), Some(Self::cookie(&token, Sitzungen::DAUER))))
+    }
+
+    fn abmelden(&self, adresse: &str, sitzung: Option<&str>) -> Zustellung {
+        let beendet = sitzung.is_some_and(|token| self.sitzungen.beenden(token));
+        Self::log("abgemeldet", &[("adresse", adresse), ("sitzung", if beendet { "beendet" } else { "keine gültige Sitzung" })]);
+        ((StatusCode::OK, Seite::JSON, b"{\"ok\": true}".to_vec(), Seite::API_CACHE), Some(Self::cookie("", 0.0)))
+    }
+}
+
 pub(crate) struct Seite {
     wurzel: PathBuf,
     zertifikate: PathBuf,
@@ -3407,6 +3606,7 @@ pub(crate) struct Seite {
     herkunft: Option<Herkunft>,
     annahme: Option<Arc<Annahme>>,
     registrierung: Option<Arc<Registrierung>>,
+    einlass: Option<Arc<Einlass>>,
     client: Client,
 }
 
@@ -3426,6 +3626,7 @@ impl Part for Seite {
                 seite.herkunft.as_ref().is_none_or(|herkunft| herkunft.broken().is_empty())
                     && seite.annahme.as_ref().is_none_or(|annahme| annahme.broken().is_empty())
                     && seite.registrierung.as_ref().is_none_or(|registrierung| registrierung.broken().is_empty())
+                    && seite.einlass.as_ref().is_none_or(|einlass| einlass.broken().is_empty())
             },
         },
     ];
@@ -3465,11 +3666,16 @@ impl Seite {
     const NICHT_ANGESCHLOSSEN: &'static str = "Diese Anfrage wird von der Rust-Seite noch nicht beantwortet.";
 
     fn neu(wurzel: PathBuf, zertifikate: PathBuf) -> Self {
-        Self { wurzel, zertifikate, lage: None, berichte: None, puls: None, herkunft: None, annahme: None, registrierung: None, client: Client::ohne() }
+        Self { wurzel, zertifikate, lage: None, berichte: None, puls: None, herkunft: None, annahme: None, registrierung: None, einlass: None, client: Client::ohne() }
     }
 
     fn mit_registrierung(mut self, registrierung: Registrierung) -> Self {
         self.registrierung = Some(Arc::new(registrierung));
+        self
+    }
+
+    fn mit_einlass(mut self, einlass: Einlass) -> Self {
+        self.einlass = Some(Arc::new(einlass));
         self
     }
 
@@ -3488,37 +3694,49 @@ impl Seite {
         self.herkunft.is_some() && self.annahme.is_some()
     }
 
-    async fn annehmen(&self, request: Request, adresse: &str) -> Teile {
-        let (Some(herkunft), Some(annahme)) = (&self.herkunft, &self.annahme) else { return Self::fehlerteile(StatusCode::NOT_IMPLEMENTED, "not_implemented", Self::NICHT_ANGESCHLOSSEN) };
+    async fn annehmen(&self, request: Request, adresse: &str) -> Zustellung {
+        let nicht_angeschlossen = || (Self::fehlerteile(StatusCode::NOT_IMPLEMENTED, "not_implemented", Self::NICHT_ANGESCHLOSSEN), None);
+        let (Some(herkunft), Some(annahme)) = (&self.herkunft, &self.annahme) else { return nicht_angeschlossen() };
         let (kopf, koerper) = request.into_parts();
         if let Some(abgelehnt) = herkunft.pruefen(adresse, &kopf.headers) {
-            return abgelehnt;
+            return (abgelehnt, None);
         }
         let daten = match herkunft.inhalt(&kopf.headers, koerper).await {
             Ok(daten) => daten,
-            Err(abgelehnt) => return abgelehnt,
+            Err(abgelehnt) => return (abgelehnt, None),
         };
         let pfad = kopf.uri.path();
-        if let Some(befehl) = Registrierung::befehl(pfad) {
-            let Some(registrierung) = &self.registrierung else { return Self::fehlerteile(StatusCode::NOT_IMPLEMENTED, "not_implemented", Self::NICHT_ANGESCHLOSSEN) };
-            Registrierung::log(befehl, &[("adresse", adresse)]);
-            let (arbeit, sitzung) = (Arc::clone(registrierung), Cookies::get(&kopf.headers, Sitzungen::COOKIE));
-            return Self::blockieren(pfad, move || arbeit.ausfuehren(befehl, &daten, sitzung.as_deref())).await;
+        let sitzung = Cookies::get(&kopf.headers, Sitzungen::COOKIE);
+        if let Some(befehl) = Einlass::befehl(pfad) {
+            let Some(einlass) = &self.einlass else { return nicht_angeschlossen() };
+            Einlass::log(befehl, &[("adresse", adresse)]);
+            let (arbeit, adresse) = (Arc::clone(einlass), adresse.to_owned());
+            return Self::zustellen(pfad, move || arbeit.ausfuehren(befehl, &daten, &adresse, sitzung.as_deref())).await;
         }
-        let Some(befehl) = Annahme::befehl(pfad) else { return Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT) };
+        if let Some(befehl) = Registrierung::befehl(pfad) {
+            let Some(registrierung) = &self.registrierung else { return nicht_angeschlossen() };
+            Registrierung::log(befehl, &[("adresse", adresse)]);
+            let arbeit = Arc::clone(registrierung);
+            return (Self::blockieren(pfad, move || arbeit.ausfuehren(befehl, &daten, sitzung.as_deref())).await, None);
+        }
+        let Some(befehl) = Annahme::befehl(pfad) else { return (Self::fehlerteile(StatusCode::NOT_FOUND, "not_found", Self::UNBEKANNT), None) };
         Annahme::log(befehl, &[("adresse", adresse)]);
         let arbeit = Arc::clone(annahme);
-        Self::blockieren(pfad, move || arbeit.ausfuehren(befehl, &daten)).await
+        (Self::blockieren(pfad, move || arbeit.ausfuehren(befehl, &daten)).await, None)
     }
 
     async fn blockieren(pfad: &str, arbeit: impl FnOnce() -> Ergebnis + Send + 'static) -> Teile {
+        Self::zustellen(pfad, move || arbeit().map(|teile| (teile, None))).await.0
+    }
+
+    async fn zustellen(pfad: &str, arbeit: impl FnOnce() -> Result<Zustellung, String> + Send + 'static) -> Zustellung {
         let fehler = match tokio::task::spawn_blocking(arbeit).await {
-            Ok(Ok(teile)) => return teile,
+            Ok(Ok(zustellung)) => return zustellung,
             Ok(Err(fehler)) => fehler,
             Err(fehler) => fehler.to_string(),
         };
         Self::log("fehler", &[("wo", pfad), ("ergebnis", &fehler)]);
-        Self::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Annahme::UNGEKLAPPT)
+        (Self::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Annahme::UNGEKLAPPT), None)
     }
 
     fn mit_lage(mut self, lage: Lieferant) -> Self {
@@ -3584,7 +3802,7 @@ impl Seite {
         }
     }
 
-    fn bereinigt(pfad: &str) -> &str {
+    pub(crate) fn bereinigt(pfad: &str) -> &str {
         if pfad.starts_with("//") { &pfad[pfad.len() - pfad.trim_start_matches('/').len() - 1..] } else { pfad }
     }
 
@@ -3642,6 +3860,21 @@ impl Seitenanfrage {
         antwort
     }
 
+    fn zustellen(methode: &Method, (teile, cookie): Zustellung) -> Response {
+        let mut antwort = Self::senden(methode, teile);
+        let Some(cookie) = cookie else { return antwort };
+        match HeaderValue::from_str(&cookie) {
+            Ok(wert) => {
+                antwort.headers_mut().insert(header::SET_COOKIE, wert);
+                antwort
+            }
+            Err(fehler) => {
+                Self::log("fehler", &[("wo", "Set-Cookie"), ("ergebnis", &fehler.to_string())]);
+                Self::senden(methode, Seite::fehlerteile(StatusCode::INTERNAL_SERVER_ERROR, "server", Seite::NICHT_LESBAR))
+            }
+        }
+    }
+
     fn strom(puls: &Arc<Puls>) -> Response {
         let Some(koerper) = puls.lauschen() else {
             return Self::senden(&Method::GET, Seite::fehlerteile(StatusCode::SERVICE_UNAVAILABLE, "busy", Puls::BESETZT));
@@ -3682,8 +3915,13 @@ pub(crate) struct Bedienung;
 
 impl Bedienung {
     fn router(seite: Seite) -> Router {
-        let client = seite.client.clone();
-        Self::umhuellen(Router::new().fallback(Self::bedienen).with_state(Arc::new(seite)), client)
+        let (client, einlass) = (seite.client.clone(), seite.einlass.clone());
+        let router = Router::new().fallback(Self::bedienen).with_state(Arc::new(seite));
+        let router = match einlass {
+            Some(einlass) => router.layer(middleware::from_fn_with_state(einlass, Einlass::verlangen)),
+            None => router,
+        };
+        Self::umhuellen(router, client)
     }
 
     fn umhuellen(router: Router, client: Client) -> Router {
@@ -3699,7 +3937,7 @@ impl Bedienung {
         }
         if *request.method() == Method::POST && seite.angenommen() {
             let adresse = Seitenanfrage::adresse(&request);
-            return Seitenanfrage::senden(&Method::POST, seite.annehmen(request, &adresse).await);
+            return Seitenanfrage::zustellen(&Method::POST, seite.annehmen(request, &adresse).await);
         }
         let teile = seite.ausliefern(request.method(), request.uri().path()).await;
         Seitenanfrage::senden(request.method(), teile)
@@ -3750,6 +3988,12 @@ pub(crate) struct SeiteBefehl;
 impl SeiteBefehl {
     const USAGE: &'static str = "Aufruf: werft seite";
     const ADRESSE: &'static str = "0.0.0.0";
+    pub(crate) const OHNE_ANMELDUNG: &'static str = "WERFT_OHNE_ANMELDUNG";
+    pub(crate) const OHNE_WERT: &'static str = "nur-vergleichstest";
+
+    pub(crate) fn anmeldung_gilt(umgebung: Option<&str>) -> bool {
+        umgebung != Some(Self::OHNE_WERT)
+    }
 
     pub(crate) fn run(args: &[String], _: &mut dyn io::Write) -> Result<i32, String> {
         if !args.is_empty() {
@@ -3763,12 +4007,21 @@ impl SeiteBefehl {
         let lage = Arc::new(Lage::fuer(&ort));
         let (ordner, fuer_status, fuer_chat) = (ort.seite(), lage.clone(), lage.clone());
         let einstellungen = Einstellungen::laden();
-        let registrierung = Registrierung::aus(&einstellungen, Passkeys::an(&ort.wurzel().join(Ort::PASSKEYS.trim_start_matches('/'))), Arc::new(Sitzungen::neu()));
+        let passkeys = ort.wurzel().join(Ort::PASSKEYS.trim_start_matches('/'));
+        let sitzungen = Arc::new(Sitzungen::neu());
+        let registrierung = Registrierung::aus(&einstellungen, Passkeys::an(&passkeys), Arc::clone(&sitzungen));
+        let einlass = Einlass::aus(&einstellungen, Passkeys::an(&passkeys), sitzungen);
         let seite = Seite::neu(ort.seite(), ort.tls().to_path_buf())
             .mit_client(Client::aus(&einstellungen))
             .mit_lage(Arc::new(move || fuer_status.status(&ordner)))
             .mit_berichten(Arc::new(move |name| lage.bericht(name)))
             .mit_annahme(Herkunft::aus(einstellungen), Annahme::fuer(&ort).mit_diensten(Dienste::fuer(&ort, Arc::new(move || fuer_chat.lage()))));
+        let seite = if Self::anmeldung_gilt(env::var(Self::OHNE_ANMELDUNG).ok().as_deref()) {
+            seite.mit_einlass(einlass)
+        } else {
+            Self::log("ohne_anmeldung", &[("ergebnis", "ACHTUNG: Die Seite verlangt keine Sitzung, nur für den Vergleichstest")]);
+            seite
+        };
         let seite = match registrierung {
             Ok(registrierung) => seite.mit_registrierung(registrierung),
             Err(grund) => {
@@ -6469,6 +6722,488 @@ pub(crate) mod tests {
             assert!(protokoll.contains("loadavg"), "{protokoll}");
             let (status, _, _) = laufzeit.block_on(holen(&router, Method::GET, "/app.js"));
             assert_eq!(status, StatusCode::OK, "die Seite lebt nach dem Fehler weiter");
+        }
+
+        mod einlass {
+            use std::{
+                fs,
+                path::PathBuf,
+                sync::{
+                    Arc,
+                    atomic::{AtomicU64, Ordering},
+                },
+                time::Duration,
+            };
+
+            use axum::{
+                Router,
+                body::Body,
+                extract::ConnectInfo,
+                http::{HeaderMap, Method, Request, StatusCode},
+            };
+            use http_body_util::BodyExt;
+            use serde_json::Value;
+            use tower::ServiceExt;
+            use webauthn_rs::prelude::{RequestChallengeResponse, Uuid};
+
+            use super::aufbauen;
+            use crate::fundament::tests::{Geraet, fundament::mitschreiben};
+            use crate::{Annahme, Bedienung, Client, Einlass, Einstellungen, Herkunft, JsonLeser, JsonWert, Part, Passkeys, Secret, Seite, SeiteBefehl, Sitzungen, Tagebuch, Throttle};
+
+            const OEFFENTLICH: &str = "https://werft.example.org";
+            const HEIMNETZ: &str = "192.168.178.50";
+            const ANDERE: &str = "192.168.178.51";
+            const START: &str = "/api/anmeldung/start";
+            const ENDE: &str = "/api/anmeldung/ende";
+            const ABMELDEN: &str = "/api/anmeldung/abmelden";
+            const JETZT: f64 = 1_000_000.0;
+            const BITTE: &str = r#"{"error": {"code": "unauthorized", "message": "Bitte anmelden."}}"#;
+            const ABGELEHNT: &str = r#"{"error": {"code": "unauthorized", "message": "Die Anmeldung wurde nicht akzeptiert."}}"#;
+            const ATTRIBUTE: &str = "; Path=/; HttpOnly; Secure; SameSite=Strict";
+
+            static ZEIT_SITZUNG: AtomicU64 = AtomicU64::new(0);
+            static ZEIT_TICKET: AtomicU64 = AtomicU64::new(0);
+
+            fn zeit_sitzung() -> f64 {
+                f64::from_bits(ZEIT_SITZUNG.load(Ordering::SeqCst))
+            }
+
+            fn zeit_ticket() -> f64 {
+                f64::from_bits(ZEIT_TICKET.load(Ordering::SeqCst))
+            }
+
+            fn fest() -> f64 {
+                JETZT
+            }
+
+            struct Aufbau {
+                router: Router,
+                passkeys: Passkeys,
+                sitzungen: Arc<Sitzungen>,
+            }
+
+            fn einstellungen() -> Einstellungen {
+                let text = |wert: &str| JsonWert::Text(wert.to_owned());
+                let mut einstellungen = Einstellungen::standard();
+                einstellungen.mischen(vec![("adresse".into(), text("192.168.178.38")), ("netze".into(), JsonWert::Liste(vec![text("192.168.178.0/24")])), ("oeffentlich".into(), text(OEFFENTLICH))]);
+                assert!(einstellungen.broken().is_empty(), "{:?}", einstellungen.broken());
+                einstellungen
+            }
+
+            fn aufbau(name: &str, mit_webauthn: bool, sperre: Throttle, jetzt: fn() -> f64) -> Aufbau {
+                let (seite, zertifikate) = aufbauen(name);
+                let wurzel: PathBuf = seite.parent().expect("Wurzel").to_path_buf();
+                fs::create_dir_all(wurzel.join("srv/seite")).expect("Ordner");
+                let einstellungen = einstellungen();
+                let buch = wurzel.join("srv/seite/tagebuch.jsonl");
+                let annahme = Annahme::mit(wurzel.clone(), Tagebuch { ziel: Some(buch.clone()), quellen: vec![buch] }, || JETZT);
+                let passkeys = Passkeys::an(&wurzel.join("srv/seite/passkeys.json"));
+                let sitzungen = Arc::new(Sitzungen::neu());
+                let einlass = Einlass::mit(mit_webauthn.then(|| Geraet::webauthn(OEFFENTLICH)), Passkeys::an(&passkeys.datei), Arc::clone(&sitzungen), sperre, jetzt);
+                let lage = Arc::new(|| Ok(JsonWert::Tafel(vec![("ok".into(), JsonWert::Text("ja".into()))])));
+                let seite = Seite::neu(seite, zertifikate).mit_client(Client::aus(&einstellungen)).mit_annahme(Herkunft::aus(einstellungen), annahme).mit_einlass(einlass).mit_lage(lage);
+                Aufbau { router: Bedienung::router(seite), passkeys, sitzungen }
+            }
+
+            fn standard(name: &str) -> Aufbau {
+                aufbau(name, true, Throttle::new(Einlass::VERSUCHE, Einlass::FENSTER), fest)
+            }
+
+            fn mit_passkey(name: &str) -> (Aufbau, Geraet) {
+                let aufbau = standard(name);
+                let geraet = anlegen(&aufbau);
+                (aufbau, geraet)
+            }
+
+            fn anlegen(aufbau: &Aufbau) -> Geraet {
+                let mut geraet = Geraet::neu();
+                aufbau.passkeys.hinzufuegen(Uuid::new_v4(), "Handy", &geraet.passkey(OEFFENTLICH), JETZT).expect("Passkey");
+                geraet
+            }
+
+            async fn anfrage(aufbau: &Aufbau, methode: Method, pfad: &str, adresse: &str, kopf: &[(&str, &str)], inhalt: &str) -> (StatusCode, HeaderMap, String) {
+                let mut anfrage = Request::builder().method(methode).uri(pfad);
+                for (name, wert) in kopf {
+                    anfrage = anfrage.header(*name, *wert);
+                }
+                let mut anfrage = anfrage.body(Body::from(inhalt.to_owned())).expect("Anfrage");
+                anfrage.extensions_mut().insert(ConnectInfo(std::net::SocketAddr::new(adresse.parse().expect("Adresse"), 50_000)));
+                let antwort = aufbau.router.clone().oneshot(anfrage).await.expect("Antwort");
+                let (kopf, koerper) = antwort.into_parts();
+                (kopf.status, kopf.headers, String::from_utf8(koerper.collect().await.expect("Körper").to_bytes().to_vec()).expect("UTF-8"))
+            }
+
+            async fn holen(aufbau: &Aufbau, pfad: &str, cookie: Option<&str>) -> (StatusCode, String) {
+                let cookie = cookie.map(|wert| format!("{}={wert}", Sitzungen::COOKIE));
+                let kopf: Vec<(&str, &str)> = cookie.as_deref().map(|wert| ("cookie", wert)).into_iter().collect();
+                let (status, _, text) = anfrage(aufbau, Method::GET, pfad, HEIMNETZ, &kopf, "").await;
+                (status, text)
+            }
+
+            async fn senden(aufbau: &Aufbau, pfad: &str, adresse: &str, inhalt: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, String) {
+                let laenge = inhalt.len().to_string();
+                let cookie = cookie.map(|wert| format!("{}={wert}", Sitzungen::COOKIE));
+                let mut kopf = vec![("origin", OEFFENTLICH), ("content-type", "application/json"), ("content-length", laenge.as_str())];
+                if let Some(cookie) = cookie.as_deref() {
+                    kopf.push(("cookie", cookie));
+                }
+                anfrage(aufbau, Method::POST, pfad, adresse, &kopf, inhalt).await
+            }
+
+            async fn beginnen(aufbau: &Aufbau, adresse: &str) -> (StatusCode, String) {
+                let (status, _, text) = senden(aufbau, START, adresse, "{}", None).await;
+                (status, text)
+            }
+
+            fn aufgabe(antwort: &str) -> (String, RequestChallengeResponse) {
+                let wert: Value = serde_json::from_str(antwort).expect("JSON");
+                (wert["ticket"].as_str().expect("Ticket").to_owned(), serde_json::from_value(wert["optionen"].clone()).expect("Optionen"))
+            }
+
+            fn beglaubigen(geraet: &mut Geraet, optionen: RequestChallengeResponse) -> String {
+                serde_json::to_string(&geraet.bestaetigen(OEFFENTLICH, optionen)).expect("Anmeldedaten")
+            }
+
+            async fn beenden(aufbau: &Aufbau, adresse: &str, ticket: &str, anmeldedaten: &str) -> (StatusCode, HeaderMap, String) {
+                senden(aufbau, ENDE, adresse, &format!(r#"{{"ticket": "{ticket}", "credential": {anmeldedaten}}}"#), None).await
+            }
+
+            async fn anmelden(aufbau: &Aufbau, geraet: &mut Geraet, adresse: &str) -> (StatusCode, HeaderMap, String) {
+                let (status, antwort) = beginnen(aufbau, adresse).await;
+                assert_eq!(status, StatusCode::OK, "{antwort}");
+                let (ticket, optionen) = aufgabe(&antwort);
+                let anmeldedaten = beglaubigen(geraet, optionen);
+                beenden(aufbau, adresse, &ticket, &anmeldedaten).await
+            }
+
+            fn cookie(kopf: &HeaderMap) -> String {
+                let alle: Vec<_> = kopf.get_all("set-cookie").iter().collect();
+                assert_eq!(alle.len(), 1, "genau ein Cookie: {alle:?}");
+                alle[0].to_str().expect("Cookie").to_owned()
+            }
+
+            fn token(kopf: &HeaderMap) -> String {
+                let text = cookie(kopf);
+                let wert = text.strip_prefix(&format!("{}=", Sitzungen::COOKIE)).expect("Name").split(';').next().expect("Wert").to_owned();
+                assert!(!wert.is_empty());
+                wert
+            }
+
+            async fn eingeloggt(aufbau: &Aufbau, geraet: &mut Geraet, adresse: &str) -> String {
+                let (status, kopf, text) = anmelden(aufbau, geraet, adresse).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                token(&kopf)
+            }
+
+            #[tokio::test]
+            async fn die_anmeldung_mit_dem_passkey_setzt_ein_gehaertetes_cookie_und_oeffnet_die_geschuetzten_routen() {
+                let (aufbau, mut geraet) = mit_passkey("einlass-erfolg");
+                assert_eq!(holen(&aufbau, "/api/status", None).await, (StatusCode::UNAUTHORIZED, BITTE.to_owned()), "Gegenprobe: vorher gesperrt");
+                let (status, kopf, text) = anmelden(&aufbau, &mut geraet, HEIMNETZ).await;
+                assert_eq!((status, text.as_str()), (StatusCode::OK, r#"{"ok": true}"#));
+                let token = token(&kopf);
+                assert_eq!(cookie(&kopf), format!("{}={token}{ATTRIBUTE}; Max-Age=43200", Sitzungen::COOKIE));
+                assert!(!text.contains(&token), "das Token steht nur im Cookie");
+                assert!(aufbau.sitzungen.gueltig(Some(&token), JETZT), "serverseitig gespeichert");
+                assert!(aufbau.sitzungen.gueltig(Some(&token), JETZT + Sitzungen::DAUER - 1.0));
+                assert!(!aufbau.sitzungen.gueltig(Some(&token), JETZT + Sitzungen::DAUER), "serverseitiger Ablauf");
+                assert_eq!(holen(&aufbau, "/api/status", Some(&token)).await, (StatusCode::OK, r#"{"ok": "ja"}"#.to_owned()));
+                let (zweite, _, _) = anmelden(&aufbau, &mut geraet, HEIMNETZ).await;
+                assert_eq!(zweite, StatusCode::OK, "ein zweiter Durchgang geht, der Zähler des Geräts wird mitgeführt");
+            }
+
+            #[tokio::test]
+            async fn ohne_sitzung_kommt_nur_durch_was_zur_anmeldung_gehoert() {
+                let (aufbau, mut geraet) = mit_passkey("einlass-ohne-sitzung");
+                for offen in ["/", "/app.js", "/styles.css", "/manifest.webmanifest", "/favicon.svg", "/tower-ca.crt", "/irgendeine-seite"] {
+                    assert_eq!(holen(&aufbau, offen, None).await.0, StatusCode::OK, "{offen}");
+                }
+                for geschuetzt in ["/api/status", "/api/live", "/api/bericht/abc", "//api/status", "///api/status", "/api/anmeldung/start", "/api/unbekannt"] {
+                    assert_eq!(holen(&aufbau, geschuetzt, None).await, (StatusCode::UNAUTHORIZED, BITTE.to_owned()), "{geschuetzt}");
+                }
+                for (methode, pfad) in [(Method::HEAD, "/api/status"), (Method::PUT, "/api/status"), (Method::DELETE, "/"), (Method::PATCH, "/app.js")] {
+                    let (status, _, _) = anfrage(&aufbau, methode.clone(), pfad, HEIMNETZ, &[], "").await;
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{methode} {pfad}");
+                }
+                for pfad in ["/api/aktion", "/api/auftrag", "/api/anmeldung/start/", "/api/anmeldung", "/", "/api/anmeldung/../aktion"] {
+                    let (status, _, text) = senden(&aufbau, pfad, HEIMNETZ, "{}", None).await;
+                    assert_eq!((status, text.as_str()), (StatusCode::UNAUTHORIZED, BITTE), "POST {pfad}");
+                }
+                let token = eingeloggt(&aufbau, &mut geraet, HEIMNETZ).await;
+                for pfad in ["/api/status", "//api/status", "///api/status"] {
+                    assert_eq!(holen(&aufbau, pfad, Some(&token)).await.0, StatusCode::OK, "Gegenprobe mit Sitzung: {pfad}");
+                }
+                assert_ne!(senden(&aufbau, "/api/aktion", HEIMNETZ, "{}", Some(&token)).await.0, StatusCode::UNAUTHORIZED, "POST mit Sitzung kommt bis zur Annahme");
+                let (status, _, _) = anfrage(&aufbau, Method::PUT, "/api/status", HEIMNETZ, &[("cookie", &format!("{}={token}", Sitzungen::COOKIE))], "").await;
+                assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "mit Sitzung entscheidet wieder die Seite");
+            }
+
+            #[tokio::test]
+            async fn eine_gefaelschte_sitzung_hilft_nicht() {
+                let (aufbau, mut geraet) = mit_passkey("einlass-gefaelscht");
+                let echt = eingeloggt(&aufbau, &mut geraet, HEIMNETZ).await;
+                let (fremd, mut fremdes_geraet) = mit_passkey("einlass-gefaelscht-fremd");
+                let fremdes_token = eingeloggt(&fremd, &mut fremdes_geraet, HEIMNETZ).await;
+                let lang = "a".repeat(10_000);
+                for falsch in ["erfunden", "", " ", lang.as_str(), fremdes_token.as_str(), &Secret::digest(&echt), &echt.to_uppercase(), &format!("{echt}x"), &echt[1..]] {
+                    assert_eq!(holen(&aufbau, "/api/status", Some(falsch)).await, (StatusCode::UNAUTHORIZED, BITTE.to_owned()), "{:?}", &falsch[..falsch.len().min(12)]);
+                }
+                let gemischt = format!("a=b; {}=erfunden", Sitzungen::COOKIE);
+                let (status, _, _) = anfrage(&aufbau, Method::GET, "/api/status", HEIMNETZ, &[("cookie", &gemischt)], "").await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
+                assert_eq!(holen(&aufbau, "/api/status", Some(&echt)).await.0, StatusCode::OK, "Gegenprobe mit dem echten Token");
+                let gemischt = format!("a=b; {}={echt}; c=d", Sitzungen::COOKIE);
+                let (status, _, _) = anfrage(&aufbau, Method::GET, "/api/status", HEIMNETZ, &[("cookie", &gemischt)], "").await;
+                assert_eq!(status, StatusCode::OK, "Gegenprobe zwischen anderen Cookies");
+            }
+
+            #[tokio::test]
+            async fn eine_abgelaufene_sitzung_und_ein_abgelaufenes_ticket_werden_abgelehnt() {
+                ZEIT_SITZUNG.store(JETZT.to_bits(), Ordering::SeqCst);
+                let aufbau = aufbau("einlass-ablauf", true, Throttle::new(Einlass::VERSUCHE, Einlass::FENSTER), zeit_sitzung);
+                let mut geraet = anlegen(&aufbau);
+                let token = eingeloggt(&aufbau, &mut geraet, HEIMNETZ).await;
+                ZEIT_SITZUNG.store((JETZT + Sitzungen::DAUER - 1.0).to_bits(), Ordering::SeqCst);
+                assert_eq!(holen(&aufbau, "/api/status", Some(&token)).await.0, StatusCode::OK, "eine Sekunde vor dem Ablauf");
+                ZEIT_SITZUNG.store((JETZT + Sitzungen::DAUER).to_bits(), Ordering::SeqCst);
+                assert_eq!(holen(&aufbau, "/api/status", Some(&token)).await, (StatusCode::UNAUTHORIZED, BITTE.to_owned()), "zum Ablauf");
+                ZEIT_SITZUNG.store(JETZT.to_bits(), Ordering::SeqCst);
+                assert_eq!(holen(&aufbau, "/api/status", Some(&token)).await.0, StatusCode::OK, "Gegenprobe: zurück in der Frist gilt sie wieder");
+
+                ZEIT_TICKET.store(JETZT.to_bits(), Ordering::SeqCst);
+                let aufbau = aufbau_mit_zeit_ticket();
+                let mut geraet = anlegen(&aufbau);
+                let (_, antwort) = beginnen(&aufbau, HEIMNETZ).await;
+                let (ticket, optionen) = aufgabe(&antwort);
+                let anmeldedaten = beglaubigen(&mut geraet, optionen);
+                ZEIT_TICKET.store((JETZT + Einlass::FRIST).to_bits(), Ordering::SeqCst);
+                let (status, kopf, text) = beenden(&aufbau, HEIMNETZ, &ticket, &anmeldedaten).await;
+                assert_eq!((status, text.as_str()), (StatusCode::UNAUTHORIZED, ABGELEHNT));
+                assert!(kopf.get("set-cookie").is_none());
+                ZEIT_TICKET.store((JETZT + Einlass::FRIST - 1.0).to_bits(), Ordering::SeqCst);
+                let (_, antwort) = beginnen(&aufbau, HEIMNETZ).await;
+                let (ticket, optionen) = aufgabe(&antwort);
+                let anmeldedaten = beglaubigen(&mut geraet, optionen);
+                ZEIT_TICKET.store((JETZT + Einlass::FRIST - 1.0 + Einlass::FRIST - 1.0).to_bits(), Ordering::SeqCst);
+                assert_eq!(beenden(&aufbau, HEIMNETZ, &ticket, &anmeldedaten).await.0, StatusCode::OK, "Gegenprobe: kurz vor dem Ablauf des Tickets");
+            }
+
+            fn aufbau_mit_zeit_ticket() -> Aufbau {
+                aufbau("einlass-ticket-ablauf", true, Throttle::new(Einlass::VERSUCHE, Einlass::FENSTER), zeit_ticket)
+            }
+
+            #[tokio::test]
+            async fn nach_mehreren_fehlversuchen_wird_die_adresse_gesperrt_und_andere_bleiben_frei() {
+                let (aufbau, mut geraet) = mit_passkey("einlass-sperre");
+                for nummer in 0..Einlass::VERSUCHE {
+                    let (status, _, text) = beenden(&aufbau, HEIMNETZ, "erfunden", "{}").await;
+                    assert_eq!((status, text.as_str()), (StatusCode::UNAUTHORIZED, ABGELEHNT), "Fehlversuch {nummer}");
+                }
+                let (status, kopf, text) = beenden(&aufbau, HEIMNETZ, "erfunden", "{}").await;
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+                assert!(text.contains(r#""code": "too_many""#) && text.contains("Sekunden"), "{text}");
+                assert!(kopf.get("set-cookie").is_none());
+                assert_eq!(beginnen(&aufbau, HEIMNETZ).await.0, StatusCode::TOO_MANY_REQUESTS, "auch der Start ist gesperrt");
+                let (status, kopf, _) = anmelden_gesperrt(&aufbau, &mut geraet).await;
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "selbst mit dem richtigen Passkey");
+                assert!(kopf.get("set-cookie").is_none());
+                let (status, _, text) = anmelden(&aufbau, &mut geraet, ANDERE).await;
+                assert_eq!(status, StatusCode::OK, "Gegenprobe: eine andere Adresse ist frei, {text}");
+            }
+
+            async fn anmelden_gesperrt(aufbau: &Aufbau, geraet: &mut Geraet) -> (StatusCode, HeaderMap, String) {
+                let (status, _, text) = senden(aufbau, START, ANDERE, "{}", None).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let (ticket, optionen) = aufgabe(&text);
+                let anmeldedaten = beglaubigen(geraet, optionen);
+                beenden(aufbau, HEIMNETZ, &ticket, &anmeldedaten).await
+            }
+
+            #[tokio::test]
+            async fn weniger_fehlversuche_als_die_grenze_sperren_nicht_und_ein_erfolg_gibt_den_platz_zurueck() {
+                let (aufbau, mut geraet) = mit_passkey("einlass-grenze");
+                for _ in 0..Einlass::VERSUCHE - 1 {
+                    assert_eq!(beenden(&aufbau, HEIMNETZ, "erfunden", "{}").await.0, StatusCode::UNAUTHORIZED);
+                }
+                assert_eq!(anmelden(&aufbau, &mut geraet, HEIMNETZ).await.0, StatusCode::OK, "der letzte freie Versuch gelingt");
+                assert_eq!(anmelden(&aufbau, &mut geraet, HEIMNETZ).await.0, StatusCode::OK, "der Erfolg hat seinen Platz zurückgegeben");
+                assert_eq!(beenden(&aufbau, HEIMNETZ, "erfunden", "{}").await.0, StatusCode::UNAUTHORIZED, "der achte Fehlversuch zählt noch");
+                assert_eq!(beenden(&aufbau, HEIMNETZ, "erfunden", "{}").await.0, StatusCode::TOO_MANY_REQUESTS, "danach ist die Grenze erreicht");
+
+                let eng = aufbau_eng("einlass-zurueck", 2);
+                let mut geraet = anlegen(&eng);
+                for nummer in 0..6 {
+                    assert_eq!(anmelden(&eng, &mut geraet, HEIMNETZ).await.0, StatusCode::OK, "Anmeldung {nummer}: Erfolge zählen nicht");
+                }
+                assert_eq!(beginnen(&eng, HEIMNETZ).await.0, StatusCode::OK);
+                assert_eq!(beginnen(&eng, HEIMNETZ).await.0, StatusCode::OK);
+                assert_eq!(beginnen(&eng, HEIMNETZ).await.0, StatusCode::TOO_MANY_REQUESTS, "Gegenprobe: abgebrochene Anmeldungen zählen");
+            }
+
+            fn aufbau_eng(name: &str, grenze: u32) -> Aufbau {
+                aufbau(name, true, Throttle::new(grenze, Einlass::FENSTER), fest)
+            }
+
+            #[tokio::test]
+            async fn die_sperre_endet_nach_dem_fenster() {
+                let aufbau = aufbau("einlass-fenster", true, Throttle::new(2, 1), fest);
+                for _ in 0..2 {
+                    assert_eq!(beenden(&aufbau, HEIMNETZ, "erfunden", "{}").await.0, StatusCode::UNAUTHORIZED);
+                }
+                assert_eq!(beenden(&aufbau, HEIMNETZ, "erfunden", "{}").await.0, StatusCode::TOO_MANY_REQUESTS, "innerhalb des Fensters gesperrt");
+                tokio::time::sleep(Duration::from_millis(1_200)).await;
+                assert_eq!(beenden(&aufbau, HEIMNETZ, "erfunden", "{}").await.0, StatusCode::UNAUTHORIZED, "nach dem Fenster wieder normal");
+            }
+
+            #[tokio::test]
+            async fn falsche_anmeldedaten_ergeben_kein_cookie() {
+                let (aufbau, mut geraet) = mit_passkey("einlass-falsch");
+                let (_, erste) = beginnen(&aufbau, HEIMNETZ).await;
+                let (_, zweite) = beginnen(&aufbau, HEIMNETZ).await;
+                let ((erstes_ticket, erste_optionen), (zweites_ticket, _)) = (aufgabe(&erste), aufgabe(&zweite));
+                let fuer_das_erste = beglaubigen(&mut geraet, erste_optionen);
+                let (status, kopf, text) = beenden(&aufbau, HEIMNETZ, &zweites_ticket, &fuer_das_erste).await;
+                assert_eq!((status, text.as_str()), (StatusCode::UNAUTHORIZED, ABGELEHNT), "Antwort auf eine fremde Aufgabe");
+                assert!(kopf.get("set-cookie").is_none());
+                let (status, kopf, text) = beenden(&aufbau, HEIMNETZ, &erstes_ticket, &fuer_das_erste).await;
+                assert_eq!((status, text.as_str()), (StatusCode::OK, r#"{"ok": true}"#), "Gegenprobe: zur richtigen Aufgabe");
+                assert!(kopf.get("set-cookie").is_some());
+
+                let (_, antwort) = beginnen(&aufbau, HEIMNETZ).await;
+                let (ticket, optionen) = aufgabe(&antwort);
+                let mut wert: Value = serde_json::from_str(&beglaubigen(&mut geraet, optionen)).expect("JSON");
+                wert["response"]["signature"] = Value::String("AAAA".into());
+                let (status, kopf, _) = beenden(&aufbau, HEIMNETZ, &ticket, &wert.to_string()).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "verfälschte Signatur");
+                assert!(kopf.get("set-cookie").is_none());
+
+                for (name, inhalt) in [("leer", r#", "credential": {}"#), ("ohne", "")] {
+                    let (_, antwort) = beginnen(&aufbau, HEIMNETZ).await;
+                    let (ticket, _) = aufgabe(&antwort);
+                    let inhalt = format!(r#"{{"ticket": "{ticket}"{inhalt}}}"#);
+                    let (status, kopf, text) = senden(&aufbau, ENDE, HEIMNETZ, &inhalt, None).await;
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {text}");
+                    assert!(kopf.get("set-cookie").is_none());
+                }
+            }
+
+            #[tokio::test]
+            async fn ein_ticket_gilt_einmal_und_nur_fuer_die_adresse_die_es_geholt_hat() {
+                let (aufbau, mut geraet) = mit_passkey("einlass-ticket");
+                let (_, antwort) = beginnen(&aufbau, HEIMNETZ).await;
+                let (ticket, optionen) = aufgabe(&antwort);
+                let anmeldedaten = beglaubigen(&mut geraet, optionen);
+                let (status, kopf, _) = beenden(&aufbau, ANDERE, &ticket, &anmeldedaten).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "fremde Adresse");
+                assert!(kopf.get("set-cookie").is_none());
+                let (status, _, _) = beenden(&aufbau, HEIMNETZ, &ticket, &anmeldedaten).await;
+                assert_eq!(status, StatusCode::OK, "Gegenprobe: die eigene Adresse darf noch, das Ticket wurde nicht verbraucht");
+                let (status, kopf, text) = beenden(&aufbau, HEIMNETZ, &ticket, &anmeldedaten).await;
+                assert_eq!((status, text.as_str()), (StatusCode::UNAUTHORIZED, ABGELEHNT), "zweite Benutzung");
+                assert!(kopf.get("set-cookie").is_none());
+                for falsch in ["", "erfunden", &"0".repeat(64)] {
+                    assert_eq!(beenden(&aufbau, HEIMNETZ, falsch, &anmeldedaten).await.0, StatusCode::UNAUTHORIZED, "{falsch:?}");
+                }
+            }
+
+            #[tokio::test]
+            async fn abmelden_beendet_die_sitzung_serverseitig_und_loescht_das_cookie() {
+                let (aufbau, mut geraet) = mit_passkey("einlass-abmelden");
+                let erste = eingeloggt(&aufbau, &mut geraet, HEIMNETZ).await;
+                let zweite = eingeloggt(&aufbau, &mut geraet, HEIMNETZ).await;
+                assert_eq!(holen(&aufbau, "/api/status", Some(&erste)).await.0, StatusCode::OK);
+                let (status, kopf, text) = senden(&aufbau, ABMELDEN, HEIMNETZ, "{}", Some(&erste)).await;
+                assert_eq!((status, text.as_str()), (StatusCode::OK, r#"{"ok": true}"#));
+                assert_eq!(cookie(&kopf), format!("{}={ATTRIBUTE}; Max-Age=0", Sitzungen::COOKIE));
+                assert_eq!(holen(&aufbau, "/api/status", Some(&erste)).await, (StatusCode::UNAUTHORIZED, BITTE.to_owned()), "das alte Token ist tot");
+                assert!(!aufbau.sitzungen.gueltig(Some(&erste), JETZT));
+                assert_eq!(holen(&aufbau, "/api/status", Some(&zweite)).await.0, StatusCode::OK, "Gegenprobe: die andere Sitzung bleibt");
+                let (status, kopf, _) = senden(&aufbau, ABMELDEN, HEIMNETZ, "{}", None).await;
+                assert_eq!(status, StatusCode::OK, "ohne Sitzung ist Abmelden harmlos");
+                assert!(cookie(&kopf).ends_with("Max-Age=0"));
+                let (status, _, _) = senden(&aufbau, ABMELDEN, HEIMNETZ, "{}", Some("erfunden")).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(holen(&aufbau, "/api/status", Some(&zweite)).await.0, StatusCode::OK, "ein erfundenes Token beendet nichts");
+            }
+
+            #[tokio::test]
+            async fn ohne_passkey_oder_ohne_einrichtung_gibt_es_keine_anmeldung_und_die_sperre_bleibt() {
+                let aufbau = standard("einlass-leer");
+                for _ in 0..Einlass::VERSUCHE + 3 {
+                    let (status, text) = beginnen(&aufbau, HEIMNETZ).await;
+                    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+                }
+                assert_eq!(holen(&aufbau, "/api/status", None).await.0, StatusCode::UNAUTHORIZED);
+                let verschlossen = aufbau_ohne_webauthn("einlass-verschlossen");
+                let (status, text) = beginnen(&verschlossen, HEIMNETZ).await;
+                assert_eq!((status, text.as_str()), (StatusCode::SERVICE_UNAVAILABLE, r#"{"error": {"code": "unavailable", "message": "Die Anmeldung ist nicht eingerichtet."}}"#));
+                assert_eq!(holen(&verschlossen, "/api/status", None).await, (StatusCode::UNAUTHORIZED, BITTE.to_owned()), "ohne Passkeys bleibt alles zu");
+                assert_eq!(holen(&verschlossen, "/app.js", None).await.0, StatusCode::OK);
+            }
+
+            fn aufbau_ohne_webauthn(name: &str) -> Aufbau {
+                aufbau(name, false, Throttle::new(Einlass::VERSUCHE, Einlass::FENSTER), fest)
+            }
+
+            #[test]
+            fn der_betrieb_ohne_oeffentliche_adresse_schliesst_die_anmeldung_statt_sie_offen_zu_lassen() {
+                let (seite, _) = aufbauen("einlass-betrieb");
+                let wurzel = seite.parent().expect("Wurzel").to_path_buf();
+                fs::create_dir_all(wurzel.join("srv/seite")).expect("Ordner");
+                let ohne = Einstellungen::standard();
+                assert!(ohne.oeffentlich().is_none());
+                let (einlass, protokoll) = mitschreiben(|| Einlass::aus(&ohne, Passkeys::an(&wurzel.join("srv/seite/passkeys.json")), Arc::new(Sitzungen::neu())));
+                assert!(protokoll.contains("was=passkeys_aus"), "{protokoll}");
+                assert!(einlass.broken().is_empty());
+                let (antwort, _) = mitschreiben(|| einlass.ausfuehren("anmeldung.start", &JsonWert::Tafel(Vec::new()), HEIMNETZ, None));
+                assert_eq!(antwort.expect("Antwort").0.0, StatusCode::SERVICE_UNAVAILABLE);
+                let mit = Einlass::aus(&einstellungen(), Passkeys::an(&wurzel.join("srv/seite/passkeys.json")), Arc::new(Sitzungen::neu()));
+                let (antwort, _) = mitschreiben(|| mit.ausfuehren("anmeldung.start", &JsonWert::Tafel(Vec::new()), HEIMNETZ, None));
+                assert_eq!(antwort.expect("Antwort").0.0, StatusCode::CONFLICT, "Gegenprobe: mit Adresse ist die Anmeldung da, nur ohne Passkey");
+                assert_eq!(mit.ausfuehren("anmeldung.gibtsnicht", &JsonWert::Tafel(Vec::new()), HEIMNETZ, None).expect("Antwort").0.0, StatusCode::NOT_FOUND);
+            }
+
+            #[test]
+            fn die_anmeldung_wird_nur_mit_dem_ausdruecklichen_vergleichswert_abgeschaltet() {
+                assert!(SeiteBefehl::anmeldung_gilt(None), "ohne Angabe gilt die Anmeldung");
+                for nicht_genau in ["", "1", "ja", "true", "aus", "NUR-VERGLEICHSTEST", " nur-vergleichstest", "nur-vergleichstest "] {
+                    assert!(SeiteBefehl::anmeldung_gilt(Some(nicht_genau)), "{nicht_genau:?}");
+                }
+                assert!(!SeiteBefehl::anmeldung_gilt(Some(SeiteBefehl::OHNE_WERT)), "Gegenprobe: nur der genaue Wert schaltet ab");
+            }
+
+            #[test]
+            fn das_protokoll_der_anmeldung_enthaelt_weder_token_noch_ticket_noch_anmeldedaten() {
+                let (seite, _) = aufbauen("einlass-protokoll");
+                let wurzel = seite.parent().expect("Wurzel").to_path_buf();
+                fs::create_dir_all(wurzel.join("srv/seite")).expect("Ordner");
+                let passkeys = Passkeys::an(&wurzel.join("srv/seite/passkeys.json"));
+                let mut geraet = Geraet::neu();
+                passkeys.hinzufuegen(Uuid::new_v4(), "Handy", &geraet.passkey(OEFFENTLICH), JETZT).expect("Passkey");
+                let sitzungen = Arc::new(Sitzungen::neu());
+                let einlass = Einlass::mit(Some(Geraet::webauthn(OEFFENTLICH)), passkeys, Arc::clone(&sitzungen), Throttle::new(Einlass::VERSUCHE, Einlass::FENSTER), fest);
+                let leer = JsonWert::Tafel(Vec::new());
+                let (start, davor) = mitschreiben(|| einlass.ausfuehren("anmeldung.start", &leer, HEIMNETZ, None));
+                let ((_, _, antwort, _), _) = start.expect("Start");
+                let (ticket, optionen) = aufgabe(&String::from_utf8(antwort).expect("UTF-8"));
+                assert!(davor.contains("was=gestartet") && davor.contains(HEIMNETZ), "{davor}");
+                assert!(!davor.contains(&ticket));
+                let anmeldedaten = beglaubigen(&mut geraet, optionen);
+                let inhalt = JsonLeser::lesen(format!(r#"{{"ticket": "{ticket}", "credential": {anmeldedaten}}}"#).as_bytes()).expect("JSON");
+                let (ende, protokoll) = mitschreiben(|| einlass.ausfuehren("anmeldung.ende", &inhalt, HEIMNETZ, None));
+                let (_, cookie) = ende.expect("Ende");
+                let cookie = cookie.expect("Cookie");
+                let token = cookie.strip_prefix("werft_sitzung=").and_then(|rest| rest.split(';').next()).expect("Token");
+                assert!(protokoll.contains("was=angemeldet"), "{protokoll}");
+                for geheim in [token, ticket.as_str(), anmeldedaten.as_str(), &Secret::digest(token)] {
+                    assert!(!protokoll.contains(geheim), "Geheimnis im Protokoll: {protokoll}");
+                }
+                let (_, abgelehnt) = mitschreiben(|| einlass.ausfuehren("anmeldung.ende", &inhalt, HEIMNETZ, None));
+                assert!(abgelehnt.contains("was=abgelehnt") && !abgelehnt.contains(&ticket), "{abgelehnt}");
+                let (_, abgemeldet) = mitschreiben(|| einlass.ausfuehren("anmeldung.abmelden", &leer, HEIMNETZ, Some(token)));
+                assert!(abgemeldet.contains("was=abgemeldet") && !abgemeldet.contains(token), "{abgemeldet}");
+                assert!(!sitzungen.gueltig(Some(token), JETZT), "abgemeldet");
+            }
         }
 
         mod passkeys {

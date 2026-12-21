@@ -12,7 +12,7 @@ use std::{
 
 use axum::http::StatusCode;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use webauthn_rs::prelude::{Passkey, Uuid};
+use webauthn_rs::prelude::{AuthenticationResult, Passkey, Uuid};
 
 use crate::fundament::*;
 use crate::leser::*;
@@ -301,6 +301,26 @@ impl Passkeys {
             return Err(io::Error::other(format!("Höchstens {} Passkeys", Self::GRENZE)));
         }
         Ok(anzahl)
+    }
+
+    pub(crate) fn erneuern(&self, ergebnis: &AuthenticationResult) -> io::Result<bool> {
+        let mut geaendert = false;
+        let mut tafel = Vec::new();
+        Tafelspeicher::aendern(&self.datei, &mut tafel, Some(Self::RECHT), |frisch| {
+            let mut liste = Self::liste(frisch, "passkeys").to_vec();
+            for eintrag in &mut liste {
+                let Some(JsonWert::Text(text)) = eintrag.feld("daten") else { continue };
+                let Ok(mut passkey) = serde_json::from_str::<Passkey>(text) else { continue };
+                if passkey.update_credential(ergebnis) != Some(true) {
+                    continue;
+                }
+                let Ok(daten) = serde_json::to_string(&passkey) else { continue };
+                eintrag.setzen("daten", JsonWert::Text(daten));
+                geaendert = true;
+            }
+            geaendert && Tafelspeicher::setzen(frisch, "passkeys", JsonWert::Liste(liste))
+        })?;
+        Ok(geaendert)
     }
 }
 
@@ -3368,6 +3388,37 @@ pub(crate) mod tests {
                 assert_eq!(fs::metadata(&passkeys.datei).expect("Rechte").permissions().mode() & 0o777, 0o600);
                 let namen: Vec<String> = fs::read_dir(&ordner).expect("Ordner").map(|eintrag| eintrag.expect("Eintrag").file_name().to_string_lossy().into_owned()).collect();
                 assert!(namen.iter().all(|name| !name.ends_with(".tmp")), "keine Zwischendatei: {namen:?}");
+            }
+
+            fn ergebnis(geraet: &mut Geraet, passkeys: &[webauthn_rs::prelude::Passkey]) -> webauthn_rs::prelude::AuthenticationResult {
+                let webauthn = Geraet::webauthn(HERKUNFT);
+                let (optionen, zustand) = webauthn.start_passkey_authentication(passkeys).expect("Start");
+                let anmeldedaten = geraet.bestaetigen(HERKUNFT, optionen);
+                webauthn.finish_passkey_authentication(&anmeldedaten, &zustand).expect("Ende")
+            }
+
+            #[test]
+            fn erneuern_schreibt_den_neuen_zaehler_und_laesst_fremde_ergebnisse_in_ruhe() {
+                let (_, passkeys) = speicher("passkeys-erneuern");
+                let mut geraet = Geraet::neu();
+                let passkey = geraet.passkey(HERKUNFT);
+                passkeys.hinzufuegen(webauthn_rs::prelude::Uuid::new_v4(), "Handy", &passkey, 200.0).expect("Speichern");
+                let vorher = fs::read(&passkeys.datei).expect("Datei");
+                let mut fremdes_geraet = Geraet::neu();
+                let fremder = fremdes_geraet.passkey(HERKUNFT);
+                let fremdes_ergebnis = ergebnis(&mut fremdes_geraet, &[fremder]);
+                assert!(!passkeys.erneuern(&fremdes_ergebnis).expect("Erneuern"), "ein fremdes Ergebnis ändert nichts");
+                assert_eq!(fs::read(&passkeys.datei).expect("Datei"), vorher, "Gegenprobe: die Datei bleibt, wie sie war");
+                let eigenes = ergebnis(&mut geraet, &passkeys.alle());
+                assert!(passkeys.erneuern(&eigenes).expect("Erneuern"), "der Zähler des Geräts ist gestiegen");
+                assert_ne!(fs::read(&passkeys.datei).expect("Datei"), vorher, "der neue Stand steht in der Datei");
+                assert_eq!(passkeys.alle().len(), 1);
+                assert_eq!(passkeys.alle()[0].cred_id(), passkey.cred_id());
+                assert_eq!(passkeys.anzahl(), 1);
+                let nach_erneuern = fs::read(&passkeys.datei).expect("Datei");
+                assert!(!passkeys.erneuern(&eigenes).expect("Erneuern"), "dasselbe Ergebnis noch einmal ändert nichts");
+                assert_eq!(fs::read(&passkeys.datei).expect("Datei"), nach_erneuern);
+                assert_eq!(fs::metadata(&passkeys.datei).expect("Rechte").permissions().mode() & 0o777, 0o600);
             }
 
             #[test]

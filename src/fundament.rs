@@ -5274,6 +5274,11 @@ pub(crate) mod tests {
             webauthn_authenticator_rs::WebauthnAuthenticator::do_registration(&mut self.soft, adresse, optionen).expect("Registrierung im Gerät")
         }
 
+        pub(crate) fn bestaetigen(&mut self, herkunft: &str, optionen: webauthn_rs::prelude::RequestChallengeResponse) -> webauthn_rs::prelude::PublicKeyCredential {
+            let adresse = webauthn_rs::prelude::Url::parse(herkunft).expect("Herkunft");
+            webauthn_authenticator_rs::WebauthnAuthenticator::do_authentication(&mut self.soft, adresse, optionen).expect("Anmeldung im Gerät")
+        }
+
         pub(crate) fn passkey(&mut self, herkunft: &str) -> webauthn_rs::prelude::Passkey {
             let webauthn = Self::webauthn(herkunft);
             let (optionen, zustand) = webauthn.start_passkey_registration(webauthn_rs::prelude::Uuid::new_v4(), "werft", "Werft", None).expect("Start");
