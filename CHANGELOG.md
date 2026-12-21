@@ -1,5 +1,10 @@
 # Changelog
 
+## Korrektur ohne neue Fassung (2026-12-21)
+
+- Veröffentlichen scheiterte mit „corrupt patch“, sobald ein Vorschlag auf eine leere Kontextzeile endete: Die Werft kürzte die Ausgabe von `git diff` mit `strip()`. Die Patches werden jetzt unverkürzt geschrieben (`Git.flicken`), ein Test mit Gegenprobe hält das fest.
+- Folge des Fehlers war, dass fertige grüne Teile immer wieder neu gebaut wurden, bis hinauf zu teuren Modellen.
+
 ## 0.1.37 (2026-12-20)
 
 - Der Speicher-Bereich (Datenbank bis Kostenbuch) liegt jetzt in einer eigenen Datei `src/speicher.rs`.

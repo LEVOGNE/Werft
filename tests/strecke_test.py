@@ -225,7 +225,28 @@ class Pruefung:
         os.utime(datei, (alt, alt))
         return self.m.Einrichtung.claude_alt(datei)
 
+    def patch_mit_leerzeile(self):
+        quelle, ziel = self.wurzel / "quelle", self.wurzel / "ziel"
+        quelle.mkdir()
+        git = self.m.Git(quelle)
+        git("init", "--quiet")
+        zeilen = [f"zeile {i}" for i in range(1, 11)]
+        zeilen[6] = ""
+        (quelle / "a.txt").write_text("\n".join(zeilen) + "\n")
+        git("add", "-A")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "a")
+        subprocess.run(["git", "clone", "--quiet", str(quelle), str(ziel)], check=True)
+        zeilen[3] = "geändert"
+        (quelle / "a.txt").write_text("\n".join(zeilen) + "\n")
+        git("add", "-A")
+        flicken = git.flicken("--cached", "HEAD")
+        if not flicken.endswith("\n \n"):
+            return False
+        self.m.Git(ziel)("apply", "--check", "--whitespace=nowarn", eingabe=flicken)
+        return True
+
     def lauf(self):
+        self.fall("Patch, der auf eine Leerzeile endet, bleibt anwendbar", self.patch_mit_leerzeile)
         self.fall("Claude Code gilt als alt, wenn es fehlt oder älter als 7 Tage ist", self.claude_frisch)
         self.fall("Hängende Prüfung wird samt Kindprozess mit eigener Sitzung beendet und behält ihre Ausgabe",
                   self.haengende_pruefung)

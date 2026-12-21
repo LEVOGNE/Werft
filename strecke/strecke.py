@@ -252,7 +252,7 @@ class Melder(Foundation):
 class Befehl(Foundation):
     name = "befehl"
 
-    def ausfuehren(self, befehl, ordner=None, umgebung=None, zeit=600, eingabe=None):
+    def ausfuehren(self, befehl, ordner=None, umgebung=None, zeit=600, eingabe=None, roh=False):
         beginn = time.monotonic()
         try:
             fertig = subprocess.run(befehl, cwd=ordner, env=umgebung, input=eingabe, capture_output=True, text=True,
@@ -264,7 +264,7 @@ class Befehl(Foundation):
                        f"{time.monotonic() - beginn:.1f} s")
         if fertig.returncode != 0:
             raise RuntimeError(f"{' '.join(befehl[:3])} scheiterte: {(fertig.stderr or fertig.stdout).strip()[-1500:]}")
-        return fertig.stdout.strip()
+        return fertig.stdout if roh else fertig.stdout.strip()
 
     def begrenzt(self, befehl, ordner, zeit):
         beginn = time.monotonic()
@@ -402,6 +402,10 @@ class Git(Befehl):
     def __call__(self, *argumente, eingabe=None):
         return self.ausfuehren(["git", "-C", str(self.ordner), *argumente], umgebung=self.umgebung,
                                eingabe=eingabe)
+
+    def flicken(self, *argumente):
+        return self.ausfuehren(["git", "-C", str(self.ordner), "diff", "--binary", *argumente], umgebung=self.umgebung,
+                               roh=True)
 
     def holen(self, repo, zweig="main"):
         if not (self.ordner / ".git").is_dir():
@@ -2339,12 +2343,12 @@ class KiHilfe(Domain):
         try:
             git = Git(kopie)
             git("add", "-A")
-            unterschied = git("diff", "--cached", "--binary", "HEAD")
+            unterschied = git.flicken("--cached", "HEAD")
         except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
             unterschied = ""
             stufen.append(f"### Änderung nicht lesbar\n\n{fehler}")
         if unterschied:
-            (ziel / "reparatur.patch").write_text(unterschied + "\n")
+            (ziel / "reparatur.patch").write_text(unterschied)
         if unterschied and gruen:
             try:
                 punkte = Chronist(self).punkte(projekt, titel, unterschied, antwort)
@@ -3384,7 +3388,7 @@ class Lauf(Domain):
                 return
             (projekt.ordner / "CHANGELOG.md").write_text(text)
             git("add", "CHANGELOG.md")
-            aenderung = git("diff", "--cached", "--binary")
+            aenderung = git.flicken("--cached")
             git("reset", "--quiet", "--hard", "HEAD")
             (projekt.ordner / "CHANGELOG.md").unlink(missing_ok=True)
             projekt.regeln_einspielen()
@@ -3394,7 +3398,7 @@ class Lauf(Domain):
         name = f"{kennung}-{time.strftime('%Y%m%d-%H%M%S')}-chronik"
         ordner = Ort.BERICHTE / name
         ordner.mkdir(mode=0o755, parents=True)
-        (ordner / "reparatur.patch").write_text(aenderung + "\n")
+        (ordner / "reparatur.patch").write_text(aenderung)
         (ordner / "bericht.md").write_text("# CHANGELOG.md auf GitHub\n\nDer Tower legt den CHANGELOG aus der "
                                            "Git-Geschichte an. Ab jetzt bekommt jede Version dort ihren Eintrag.\n")
         for datei in ordner.iterdir():
@@ -3445,7 +3449,7 @@ class Lauf(Domain):
                 git("add", ".gitignore")
             if dateien:
                 git("rm", "--cached", "--quiet", "--", *dateien)
-            aenderung = git("diff", "--cached", "--binary")
+            aenderung = git.flicken("--cached")
             git("reset", "--quiet", "--hard", "HEAD")
             projekt.regeln_einspielen()
         except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
@@ -3454,7 +3458,7 @@ class Lauf(Domain):
         name = f"{kennung}-{time.strftime('%Y%m%d-%H%M%S')}-regeln"
         ordner = Ort.BERICHTE / name
         ordner.mkdir(mode=0o755, parents=True)
-        (ordner / "reparatur.patch").write_text(aenderung + "\n")
+        (ordner / "reparatur.patch").write_text(aenderung)
         (ordner / "bericht.md").write_text(
             "# CLAUDE.md nur noch auf dem Tower\n\nDie CLAUDE.md steht jetzt in der .gitignore und ist nicht mehr im "
             "Repository und nicht mehr in den Paketen. Der Tower bewahrt sie auf und legt sie nach jedem Holen "
