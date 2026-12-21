@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.40 (2026-12-21)
+
+- Der Server-Bereich (von `Admin` bis `TlsListener`) liegt jetzt in der eigenen Datei `src/server.rs`. `src/main.rs` enthält nur noch Schaltzentrale und Start.
+- Das Verhalten der Anwendung bleibt unverändert.
+- Die Aufteilung macht künftige Änderungen am Server übersichtlicher.
+
 ## 0.1.39 (2026-12-21)
 
 - Die Fach-Tests sind von `src/main.rs` nach `src/fach.rs` umgezogen und heißen jetzt `fach::tests::fach`.

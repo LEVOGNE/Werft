@@ -1741,8 +1741,7 @@ parts!(Storage = 2: Database, Zustand, Tagebuch, Briefkasten, Brief, Projektlist
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::fundament::tests::{Netzattrappe, ordner};
-    use crate::tests::{BEISPIELE, TAGEBUCH};
+    use crate::fundament::tests::{BEISPIELE, Netzattrappe, TAGEBUCH, ordner};
 
     pub(crate) mod speicher {
         use std::{
