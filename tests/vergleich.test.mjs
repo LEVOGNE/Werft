@@ -59,6 +59,7 @@ class Vergleich {
     const status = join(wurzel, 'srv', 'pruef', 'projekte', 'beispiel', 'target', 'strecke');
     mkdirSync(status, { recursive: true });
     copyFileSync(join(Vergleich.root, 'tests', 'beispiele', 'lage', 'projekt-status.json'), join(status, 'status.json'));
+    for (const briefkasten of ['wunsch', 'entscheidung']) mkdirSync(join(wurzel, 'srv', 'auftrag', briefkasten), { recursive: true });
     return wurzel;
   }
 
@@ -479,10 +480,99 @@ class Vergleich {
     const known = this.known();
     const result = {};
     for (const [path, text] of [...after.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
-      if (before.get(path) !== text) result[path] = this.unifyText(text, known, wurzel);
+      if (before.get(path) !== text) result[path.replace(Vergleich.letterPattern, '/<brief>.json')] = this.unifyText(text, known, wurzel);
     }
-    for (const path of [...before.keys()].sort()) if (!after.has(path)) result[path] = null;
+    for (const path of [...before.keys()].sort()) if (!after.has(path)) result[path.replace(Vergleich.letterPattern, '/<brief>.json')] = null;
     return result;
+  }
+
+  static letterPattern = /\/[0-9]{8}-[0-9]{6}-[0-9]+-[0-9]+\.json$/;
+
+  patch(file, change) {
+    for (const side of ['python', 'rust']) {
+      const path = join(this.wurzel[side], file);
+      const data = JSON.parse(readFileSync(path, 'utf8'));
+      change(data);
+      writeFileSync(path, JSON.stringify(data, null, 1));
+    }
+  }
+
+  jobStatus(status, time) {
+    this.patch('srv/pruef/strecke/zustand.json', (data) => {
+      data.beispiel.auftrag.status = status;
+      data.beispiel.auftrag.zeit = time ?? data.beispiel.auftrag.zeit;
+    });
+  }
+
+  releaseStatus(status) {
+    this.patch('srv/auftrag/stand.json', (data) => { data.beispiel.status = status; });
+  }
+
+  async jobs(good) {
+    const now = Date.now() / 1000;
+    const job = (art, extra = {}) => JSON.stringify({ projekt: 'beispiel', art, ...extra });
+    const order = (text) => JSON.stringify({ projekt: 'beispiel', text });
+    const letters = async (label, path, body, expected) => {
+      const result = await this.write(label, path, good, body);
+      const rust = Object.keys(result.files?.rust ?? {});
+      this.check(`Schreibweg ${path} (${label}): Brief eingeworfen = ${expected}`, rust.some((file) => file.includes('/<brief>.json')) === expected, rust.join(', '));
+      return result;
+    };
+    await letters('auftrag geben, nichts läuft', '/api/auftrag', order('  Baue den Kern der Seite  '), true);
+    await letters('auftrag geben, Text mit Umlauten und Zeilenumbruch', '/api/auftrag', order('Bäue\nden Kërn der Seite 🚢'), true);
+    await letters('auftrag geben, Text auf 160 Zeichen gekürzt im Tagebuch', '/api/auftrag', order('Baue Teil A. '.repeat(20)), true);
+    await letters('auftrag abbrechen', '/api/auftrag/abbrechen', '{"projekt": "beispiel"}', true);
+    await letters('auftrag bauen, ohne Einschätzung', '/api/auftrag/bauen', job('auftrag-bauen'), false);
+    await letters('auftrag verwerfen, ohne Einschätzung', '/api/auftrag/verwerfen', job('auftrag-verwerfen'), false);
+    for (const status of ['neu', 'baut', 'veröffentlicht gerade', 'pausiert']) {
+      this.jobStatus(status);
+      await letters(`auftrag geben, Status ${status} läuft schon`, '/api/auftrag', order('Baue den Kern der Seite'), false);
+      await letters(`auftrag bauen, Status ${status}`, '/api/auftrag/bauen', job('auftrag-bauen'), false);
+    }
+    this.jobStatus('prüft', now);
+    await letters('auftrag geben, Einschätzung läuft noch', '/api/auftrag', order('Baue den Kern der Seite'), false);
+    this.jobStatus('prüft', now - 60 * 60);
+    await letters('auftrag geben, Einschätzung hängt seit einer Stunde', '/api/auftrag', order('Baue den Kern der Seite'), true);
+    this.jobStatus('prüft', now - 49 * 60);
+    await letters('auftrag geben, Einschätzung nach 49 Minuten', '/api/auftrag', order('Baue den Kern der Seite'), false);
+    this.jobStatus('prüft', now - 51 * 60);
+    await letters('auftrag geben, Einschätzung nach 51 Minuten', '/api/auftrag', order('Baue den Kern der Seite'), true);
+    await letters('auftrag bauen, Einschätzung läuft noch', '/api/auftrag/bauen', job('auftrag-bauen'), false);
+    this.jobStatus('eingeschätzt');
+    await letters('auftrag geben, Einschätzung wartet', '/api/auftrag', order('Baue den Kern der Seite'), true);
+    await letters('auftrag bauen', '/api/auftrag/bauen', job('auftrag-bauen'), true);
+    await letters('auftrag bauen mit Regeländerung', '/api/auftrag/bauen', job('auftrag-bauen', { regeln: true }), true);
+    await letters('auftrag bauen, Regeln leerer Text', '/api/auftrag/bauen', job('auftrag-bauen', { regeln: '' }), true);
+    await letters('auftrag bauen, Regeln Text', '/api/auftrag/bauen', job('auftrag-bauen', { regeln: 'ja' }), true);
+    await letters('auftrag verwerfen', '/api/auftrag/verwerfen', job('auftrag-verwerfen'), true);
+    await letters('auftrag verwerfen mit Regeln', '/api/auftrag/verwerfen', job('auftrag-verwerfen', { regeln: true }), true);
+    await letters('auftrag abbrechen, Einschätzung wartet', '/api/auftrag/abbrechen', '{"projekt": "beispiel"}', true);
+    await letters('auftrag bauen, Art verwerfen am falschen Pfad', '/api/auftrag/bauen', job('auftrag-verwerfen'), true);
+    await letters('auftrag bauen, Projekt kein Text', '/api/auftrag/bauen', JSON.stringify({ projekt: 5, art: 'auftrag-bauen' }), false);
+    this.jobStatus('veröffentlicht');
+    const sha = 'abc1234';
+    const decide = (art, extra = {}) => JSON.stringify({ art, projekt: 'beispiel', sha, ...extra });
+    await letters('freigabe freigeben', '/api/entscheidung', decide('freigeben'), true);
+    await letters('freigabe ablehnen mit Grund', '/api/entscheidung', decide('ablehnen', { grund: '  zu groß  ' }), true);
+    await letters('freigabe ablehnen, Grund auf 2000 Zeichen gekürzt', '/api/entscheidung', decide('ablehnen', { grund: 'h'.repeat(2500) }), true);
+    await letters('freigabe verwerfen, wartet', '/api/entscheidung', decide('verwerfen'), true);
+    await letters('freigabe nochmal, es wartet nur', '/api/entscheidung', decide('nochmal'), false);
+    await letters('freigabe freigeben, falscher Stand', '/api/entscheidung', decide('freigeben', { sha: 'anders' }), false);
+    await letters('freigabe freigeben, Stand fehlt', '/api/entscheidung', JSON.stringify({ art: 'freigeben', projekt: 'beispiel' }), false);
+    await letters('freigabe, Projekt ohne Eintrag', '/api/entscheidung', decide('freigeben', { projekt: 'oelmuehle' }), false);
+    await letters('freigabe, Art keine Zeichenkette', '/api/entscheidung', JSON.stringify({ art: 5, projekt: 'beispiel', sha }), false);
+    await letters('freigabe, Grund keine Zeichenkette', '/api/entscheidung', decide('freigeben', { grund: 5 }), true);
+    this.releaseStatus('frage');
+    await letters('freigabe nochmal, Frage', '/api/entscheidung', decide('nochmal', { grund: 'bitte' }), true);
+    await letters('freigabe verwerfen, Frage', '/api/entscheidung', decide('verwerfen'), true);
+    await letters('freigabe freigeben, Frage', '/api/entscheidung', decide('freigeben'), false);
+    await letters('freigabe ablehnen, Frage', '/api/entscheidung', decide('ablehnen'), false);
+    for (const status of ['läuft', 'nacharbeit', 'veröffentlicht', 'gescheitert']) {
+      this.releaseStatus(status);
+      await letters(`freigabe freigeben, Status ${status}`, '/api/entscheidung', decide('freigeben'), false);
+      await letters(`freigabe nochmal, Status ${status}`, '/api/entscheidung', decide('nochmal'), false);
+      await letters(`freigabe verwerfen, Status ${status}`, '/api/entscheidung', decide('verwerfen'), false);
+    }
   }
 
   async write(label, path, headers, body) {
@@ -521,6 +611,7 @@ class Vergleich {
       this.check(`Schreibweg anweisung.loeschen (eben gemerkte Kennung, ${side})`, answer.status === 200 && after['srv/seite/anweisungen.json'] !== undefined && !after['srv/seite/anweisungen.json'].includes(id), `${answer.status}`);
     }
     await this.write('neues Gespräch', '/api/chat/neu', good, '{}');
+    await this.jobs(good);
   }
 
   contract() {
