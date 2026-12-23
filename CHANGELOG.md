@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.50 (2026-12-23)
+
+- Die Einstellungen liegen jetzt im Wurzelverzeichnis unter `etc/werft/einstellungen.json`, und `WERFT_WURZEL` bestimmt auch ihren Ort.
+- `werft seite` liest die Einstellungen aus dieser Datei, mit Adresse 127.0.0.1 und Netz 127.0.0.0/8, sodass sie auf jedem Rechner gleich ausfallen.
+- Repariert: Anfragen wie `POST //api/auftrag` mit doppeltem Schrägstrich werden jetzt wie bei Schrägstrich-Pfaden behandelt und nicht mehr mit 404 abgewiesen.
+- Die Dokumentation erklärt, dass `WERFT_WURZEL` auch die Einstellungen betrifft.
+
 ## 0.1.49 (2026-12-21)
 
 - Behoben: Patches aus `git diff` behalten jetzt ihre letzte Leerzeile und lassen sich mit `git apply` sauber anwenden.

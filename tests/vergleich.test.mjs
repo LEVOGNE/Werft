@@ -34,6 +34,10 @@ class Vergleich {
     'modul.Server.GEPLANT = verschieben(modul.Server.GEPLANT)',
     'modul.Server.NOETIG = verschieben(modul.Server.NOETIG)',
     'ordner = pathlib.Path(sys.argv[2])',
+    'modul.Einstellungen.DATEI = verschieben(modul.Einstellungen.DATEI)',
+    'modul.Einstellungen._daten = None',
+    'modul.Anfrage.TOWER = ("127.0.0.1", "::1", modul.Einstellungen.wert("adresse"))',
+    'modul.Anfrage.HERKUNFT = f"https://{modul.Einstellungen.wert(\'adresse\')}"',
     'modul.Ort.TLS = ordner',
     'modul.Zertifikat.ORDNER = ordner',
     'modul.Seite.DATEIEN["/tower-ca.crt"] = (str(ordner / "ca.crt"), "application/x-x509-ca-cert")',
@@ -46,11 +50,16 @@ class Vergleich {
     this.count = 0;
     this.children = [];
     this.temp = mkdtempSync(join(tmpdir(), 'werft-vergleich-'));
-    this.wurzel = join(this.temp, 'wurzel');
-    cpSync(join(Vergleich.root, 'tests', 'beispiele', 'lage', 'wurzel'), this.wurzel, { recursive: true });
-    const status = join(this.wurzel, 'srv', 'pruef', 'projekte', 'beispiel', 'target', 'strecke');
+    this.wurzel = { python: this.tree('wurzel-python'), rust: this.tree('wurzel-rust') };
+  }
+
+  tree(name) {
+    const wurzel = join(this.temp, name);
+    cpSync(join(Vergleich.root, 'tests', 'beispiele', 'lage', 'wurzel'), wurzel, { recursive: true });
+    const status = join(wurzel, 'srv', 'pruef', 'projekte', 'beispiel', 'target', 'strecke');
     mkdirSync(status, { recursive: true });
     copyFileSync(join(Vergleich.root, 'tests', 'beispiele', 'lage', 'projekt-status.json'), join(status, 'status.json'));
+    return wurzel;
   }
 
   check(name, ok, detail = '') {
@@ -95,7 +104,7 @@ class Vergleich {
     const wrapper = join(this.temp, 'python-start.py');
     writeFileSync(wrapper, Vergleich.wrapper);
     mkdirSync(join(this.temp, 'python-tls'));
-    return this.start('python3', ['-B', wrapper, join(Vergleich.root, 'strecke', 'strecke.py'), join(this.temp, 'python-tls'), this.wurzel], { WERFT_PORT: String(Vergleich.pythonPort) }, 'Python-Seite');
+    return this.start('python3', ['-B', wrapper, join(Vergleich.root, 'strecke', 'strecke.py'), join(this.temp, 'python-tls'), this.wurzel.python], { WERFT_PORT: String(Vergleich.pythonPort) }, 'Python-Seite');
   }
 
   startRust(program) {
@@ -105,7 +114,7 @@ class Vergleich {
     try { linkSync(program, copy); } catch { copyFileSync(program, copy); }
     symlinkSync(join(Vergleich.root, 'strecke', 'seite'), join(folder, 'seite'));
     mkdirSync(join(this.temp, 'rust-tls'));
-    return this.start(copy, ['seite'], { WERFT_PORT: String(Vergleich.rustPort), WERFT_TLS: join(this.temp, 'rust-tls'), WERFT_WURZEL: this.wurzel, WERFT_OHNE_ANMELDUNG: 'nur-vergleichstest' }, 'Rust-Seite');
+    return this.start(copy, ['seite'], { WERFT_PORT: String(Vergleich.rustPort), WERFT_TLS: join(this.temp, 'rust-tls'), WERFT_WURZEL: this.wurzel.rust, WERFT_OHNE_ANMELDUNG: 'nur-vergleichstest' }, 'Rust-Seite');
   }
 
   paths() {
@@ -201,8 +210,8 @@ class Vergleich {
     return JSON.parse(body.toString(), (key, value, context) => (typeof value === 'number' ? `Zahl:${context.source}` : value));
   }
 
-  unify(status) {
-    const copy = structuredClone(status);
+  unify(status, wurzel) {
+    const copy = JSON.parse(JSON.stringify(status).replaceAll(wurzel, '<wurzel>'));
     copy.stand = '~';
     for (const name of Vergleich.volatileTower) copy.tower[name] = '~';
     copy.tower.messung = '~';
@@ -224,8 +233,8 @@ class Vergleich {
     this.check('/api/status: Rust liefert alle Schlüssel in der Reihenfolge von Python', JSON.stringify(keys) === JSON.stringify(Object.keys(links)) && keys.length === 11, `Python ${Object.keys(links)}, Rust ${keys}`);
     this.check('/api/status: ki endet mit dem Verlauf wie in Python', JSON.stringify(Object.keys(links.ki)) === JSON.stringify(Object.keys(rechts.ki)) && Object.keys(rechts.ki).at(-1) === 'verlauf', `Python ${Object.keys(links.ki)}, Rust ${Object.keys(rechts.ki)}`);
     this.check('/api/status: Beispiel trägt Tagebuch, Gespräch, Verlauf, Tresor und Anweisungen', rechts.tagebuch.length > 0 && rechts.gespraech.length > 0 && rechts.ki.verlauf.schritte.length > 0 && rechts.tresor.console.schluessel.length > 0 && rechts.anweisungen.length > 0);
-    const left = this.unify(links);
-    const right = this.unify(rechts);
+    const left = this.unify(links, this.wurzel.python);
+    const right = this.unify(rechts, this.wurzel.rust);
     for (const name of new Set([...Object.keys(links), ...keys])) {
       const eins = JSON.stringify(left[name]);
       const zwei = JSON.stringify(right[name]);
@@ -292,10 +301,10 @@ class Vergleich {
 
   origin() {
     try {
-      const settings = JSON.parse(readFileSync('/etc/werft/einstellungen.json', 'utf8'));
-      return `https://${settings.adresse ?? '127.0.0.1'}`;
-    } catch {
-      return 'https://127.0.0.1';
+      const settings = JSON.parse(readFileSync(join(this.wurzel.rust, 'etc', 'werft', 'einstellungen.json'), 'utf8'));
+      return `https://${settings.adresse}`;
+    } catch (error) {
+      throw new Error(`Einstellungen des Beispielbaums nicht lesbar: ${error.message}`);
     }
   }
 
@@ -435,8 +444,7 @@ class Vergleich {
     const oversize = [await this.post(Vergleich.pythonPort, '/api/auftrag', good, big, '127.0.0.2'), await this.post(Vergleich.rustPort, '/api/auftrag', good, big, '127.0.0.2')];
     this.check('POST über 131072 Bytes: 413 oder abgebrochene Verbindung auf beiden Seiten', oversize.every((answer) => answer.status === 413 || answer.status === 403 || answer.error), oversize.map((answer) => answer.status ?? answer.error).join(', '));
     const tief = await this.post(Vergleich.pythonPort, '/api/gibtsnicht', good, '{}', '127.0.0.2');
-    if (spoof && tief.status !== 404) console.log('Hinweis: 127.0.0.2 liegt in den Einstellungen dieses Rechners nicht im Heimnetz, alle Ablehnungen waren Adressprüfungen; die tieferen Regeln prüfen die Rust-Tests in tests::server.');
-    if (!spoof) console.log('Hinweis: 127.0.0.2 ist auf diesem Rechner nicht verfügbar, die Ablehnungen kamen von 127.0.0.1.');
+    this.check('Ablehnungen erreichen die tieferen Regeln (127.0.0.2 liegt im Heimnetz des Beispielbaums)', spoof && tief.status === 404, `Absender 127.0.0.2 ${spoof ? '' : 'nicht verfügbar, '}Status ${tief.status}`);
   }
 
   contract() {

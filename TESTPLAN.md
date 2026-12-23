@@ -89,6 +89,16 @@ Ein Bereich ohne Test (Ergebnis `leer`) gilt nie als grün, bleibt fällig und w
 
 Das Skript trennt: `grün` (neu ausgeführt), `übernommen` (mit Zeitpunkt und Stand), `leer` (keine Tests, bleibt fällig), `verdrängt` (Budget, bleibt fällig), `geplant` (Trockenlauf), `budget` (Überschreitung), `rot`, `abgebrochen`, `unsicher`, `nicht möglich` (Werkzeug fehlt), `beschädigt` (Status). Begrenztes Fuzzing heißt „im Budget nichts gefunden“, nicht „korrekt“.
 
+## Abweichungen zwischen Python und Rust
+
+Der Vergleichstest (`tests/vergleich.test.mjs`) legt Python und Rust je eine eigene Kopie des Beispielbaums `tests/beispiele/lage/wurzel` hin. Dessen `etc/werft/einstellungen.json` (Adresse 127.0.0.1, Netz 127.0.0.0/8) liest `werft seite` unter `WERFT_WURZEL`; der Python-Starter verschiebt `Einstellungen.DATEI` dorthin und berechnet `Anfrage.TOWER` und `HERKUNFT` neu. Der Absender 127.0.0.2 liegt dadurch im Heimnetz, jede Ablehnung erreicht die tieferen Regeln. Liegt er nicht darin oder fehlt die Adresse, scheitert der Test.
+
+| Fund | Python | Rust vorher | Behoben | Regressionstest |
+| --- | --- | --- | --- | --- |
+| POST mit führendem `//` im Pfad (`//api/auftrag`) | `BaseHTTPRequestHandler` macht daraus `/api/auftrag` | 404 `not_found` | `Seite::annehmen` bereinigt den Pfad wie das Lesen (`src/server.rs`) | `tests::server::post_auf_unbekannten_und_noch_nicht_angeschlossenen_pfaden` (mit Gegenprobe, vorher erwartete der Test fälschlich 404) |
+
+Weitere Abweichungen: keine; alle Ablehnungsfälle des Vergleichstests sind in Status, Inhalt und Köpfen gleich.
+
 ## Offen
 
 - Der Vertragstest `tests/vertrag.test.mjs` braucht einen laufenden Rust-Server mit eigener Datenbank und ist noch kein Bereich. Er kommt in `server`, sobald die Steuerung den Server in `pruefstand/` starten kann.
