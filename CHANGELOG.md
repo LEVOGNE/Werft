@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.56 (2026-12-23)
+
+- Übergroße Anfragen über 131072 Bytes werden in Python und Rust jetzt gleich beantwortet: Status 413 mit identischem Inhalt und identischen Kopfzeilen.
+- Nicht unterstützte HTTP-Methoden wie PUT, DELETE und PATCH bekommen in beiden Fassungen dieselbe Fehlerseite mit Status 501, ohne Sicherheitskopfzeilen.
+- JSON-Anfragen mit Byte-Order-Mark sowie in UTF-16 oder UTF-32 werden in der Rust-Fassung jetzt wie in der Python-Fassung gelesen.
+- Fehlerantworten der KI-Funktionen (fehlender Schlüssel, gesperrte Kasse mit 503) sind in beiden Fassungen gleich; verbleibende Abweichungen in Randfällen stehen in TESTPLAN.md.
+
 ## 0.1.55 (2026-12-23)
 
 - Projekte anlegen und entfernen: Ablauf, Fehlermeldungen und Grenzen (Projektanzahl, Bestätigung, laufende Aufträge) sind jetzt festgelegt.
@@ -10,6 +17,9 @@
 
 - Der Vergleich zwischen Python und Rust deckt jetzt auch das Anlegen, Gründen und Entfernen von Projekten ab, samt Fehlerfällen wie doppeltem Repo, voller Projektliste, überschrittenem Gesamtbudget sowie Entfernen bei laufendem Auftrag oder offener Freigabe. Es gab keine Abweichung im Verhalten.
 - Neuer Test in `tests::server`, der diese Grenzen auf der Rust-Seite festhält.
+- Der Vergleich deckt jetzt auch Fehlerfälle von KI und Protokoll ab: `ki.fragen` und `regeln.helfen` ohne Schlüssel oder bei gesperrter Kasse, andere Methoden, falsche `Content-Length`, genau 131072 und 131073 Bytes, Byte-Order-Mark, ungültiges UTF-8 und doppelte Schlüssel. Zu große Anfragen müssen auf beiden Seiten gleich beantwortet werden.
+- Behoben: PUT, DELETE, OPTIONS, PATCH und andere Methoden bekommen wie in Python die HTML-Fehlerseite mit 501, ohne Sicherheitsköpfe. Inhalte mit Byte-Order-Mark, in UTF-16 oder UTF-32 werden wie in Python gelesen (`JsonLeser::lesen_anfrage`). Tests mit Gegenprobe in `tests::server` und über `Dice` in `tests::leser`.
+- Bewusste Unterschiede bleiben und stehen in `TESTPLAN.md`: ungültige `Content-Length` (Rust 400, Python 413), abgebrochener Upload und einzelne Ersatzzeichen im JSON (Rust 400).
 
 ## 0.1.54 (2026-12-23)
 

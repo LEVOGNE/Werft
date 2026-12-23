@@ -1205,6 +1205,60 @@ impl JsonLeser {
         Ok(wert)
     }
 
+    pub(crate) fn lesen_anfrage(roh: &[u8]) -> Result<JsonWert, String> {
+        let text = Self::dekodieren(roh)?;
+        Self::lesen(text.as_bytes())
+    }
+
+    fn dekodieren(roh: &[u8]) -> Result<String, String> {
+        const BOM8: &[u8] = &[0xef, 0xbb, 0xbf];
+        let kein_utf8 = |fehler: std::string::FromUtf8Error| format!("kein UTF-8 ab Byte {}", fehler.utf8_error().valid_up_to());
+        let utf16 = |rest: &[u8], gross: bool| -> Result<String, String> {
+            let (paare, uebrig) = rest.as_chunks::<2>();
+            if !uebrig.is_empty() {
+                return Err("UTF-16 endet mitten im Zeichen".to_owned());
+            }
+            char::decode_utf16(paare.iter().map(|paar| if gross { u16::from_be_bytes(*paar) } else { u16::from_le_bytes(*paar) }))
+                .collect::<Result<String, _>>()
+                .map_err(|_| "UTF-16 mit einzelnem Ersatzzeichen".to_owned())
+        };
+        let utf32 = |rest: &[u8], gross: bool| -> Result<String, String> {
+            let (gruppen, uebrig) = rest.as_chunks::<4>();
+            if !uebrig.is_empty() {
+                return Err("UTF-32 endet mitten im Zeichen".to_owned());
+            }
+            gruppen
+                .iter()
+                .map(|gruppe| char::from_u32(if gross { u32::from_be_bytes(*gruppe) } else { u32::from_le_bytes(*gruppe) }))
+                .collect::<Option<String>>()
+                .ok_or_else(|| "UTF-32 mit ungültigem Zeichen".to_owned())
+        };
+        match roh {
+            [0xff, 0xfe, 0, 0, rest @ ..] => utf32(rest, false),
+            [0, 0, 0xfe, 0xff, rest @ ..] => utf32(rest, true),
+            [0xff, 0xfe, rest @ ..] => utf16(rest, false),
+            [0xfe, 0xff, rest @ ..] => utf16(rest, true),
+            _ if roh.starts_with(BOM8) => String::from_utf8(roh[BOM8.len()..].to_vec()).map_err(kein_utf8),
+            [0, nach, ..] if roh.len() >= 4 => {
+                if *nach != 0 {
+                    utf16(roh, true)
+                } else {
+                    utf32(roh, true)
+                }
+            }
+            [_, 0, dritte, vierte, ..] => {
+                if *dritte != 0 || *vierte != 0 {
+                    utf16(roh, false)
+                } else {
+                    utf32(roh, false)
+                }
+            }
+            [0, _] => utf16(roh, true),
+            [_, 0] => utf16(roh, false),
+            _ => String::from_utf8(roh.to_vec()).map_err(kein_utf8),
+        }
+    }
+
     pub(crate) fn fehler(&self, was: &str) -> String {
         format!("{was} an Byte {}", self.stelle)
     }
