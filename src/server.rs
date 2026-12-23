@@ -5516,6 +5516,54 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        async fn projekt_gruenden_und_entfernen_halten_die_grenzen_des_vergleichs_mit_python() {
+            let post = annahme("projekt-vergleich");
+            post.datei("srv/auftrag/tresor.json", r#"{"_:github-token": {"konto": "meister", "ok": true}}"#);
+            let falsch = |text: &str| (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", text));
+            let gruenden = |neu: &str, titel: &str, idee: &str| format!(r#"{{"neu": {neu}, "titel": "{titel}", "weg": "python", "idee": "{idee}", "budget": 1}}"#);
+            let idee = "Eine kleine Idee";
+            for neu in ["0", r#""""#, "null", "false", "[]", "{}"] {
+                assert_eq!(post.senden("/api/projekt", &gruenden(neu, "Falsch Neu", idee)).await, falsch("Das GitHub-Repo sieht aus wie BESITZER/NAME."), "neu {neu}");
+            }
+            assert!(post.briefe("srv/auftrag/entscheidung").is_empty() && post.briefe("srv/auftrag/wunsch").is_empty(), "falsches neu legt nichts an");
+            for (neu, titel) in [("true", "Bau 1"), (r#""ja""#, "Bau 2"), ("1", "Bau 3"), ("[1]", "Bau 4"), (r#"{"a": 1}"#, "Bau 5")] {
+                let soll = format!(r#"{{"kennung": "{}"}}"#, titel.to_lowercase().replace(' ', "-"));
+                assert_eq!(post.senden("/api/projekt", &gruenden(neu, titel, idee)).await, (StatusCode::OK, soll), "neu {neu}");
+            }
+            assert_eq!(post.senden("/api/projekt", &gruenden("true", "Bau 6", &"y".repeat(9))).await, falsch("Für ein neues Projekt: die Idee hat 10 bis 2000 Zeichen."));
+            assert_eq!(post.senden("/api/projekt", &gruenden("true", "  Bau 1  ", idee)).await, falsch("Dieses Repo ist schon angemeldet."));
+            assert_eq!(post.senden("/api/projekt", &gruenden("true", "bau 1", idee)).await, falsch("Dieses Repo ist schon angemeldet."));
+            assert_eq!(post.senden("/api/projekt", &gruenden("true", "Bau 6", &"y".repeat(2001))).await.0, StatusCode::OK, "Idee über 2000 Zeichen wird gekürzt");
+            let lang = liste(&post)
+                .feld("projekte")
+                .and_then(|projekte| projekte.feld("bau-6"))
+                .and_then(|eintrag| eintrag.feld("gruendung"))
+                .and_then(|gruendung| gruendung.feld("idee"))
+                .map(|idee| crate::Projektliste::wort(Some(idee)));
+            assert_eq!(lang.map(|text| text.chars().count()), Some(2000));
+            for nummer in 7..=11 {
+                assert_eq!(post.senden("/api/projekt", &gruenden("true", &format!("Bau {nummer}"), idee)).await.0, StatusCode::OK, "{nummer}");
+            }
+            let grenze = falsch("Es gibt höchstens 12 Projekte.");
+            assert_eq!(post.senden("/api/projekt", &gruenden("true", "Bau 12", idee)).await, grenze);
+            assert_eq!(post.senden("/api/projekt", r#"{"titel": "Bau 12", "github": "meister/bau-12", "budget": 1}"#).await, grenze);
+            assert_eq!(post.senden("/api/projekt", &gruenden("true", "Bau 1", idee)).await, grenze, "die Grenze steht vor dem doppelten Repo");
+            for (kennung, wert) in [("bau-1", r#"{"a": 1}"#), ("bau-2", "[1]"), ("bau-3", "true"), ("bau-4", "1"), ("bau-5", r#""x""#)] {
+                post.datei("srv/pruef/strecke/zustand.json", &format!(r#"{{"{kennung}": {{"auftrag": {wert}}}}}"#));
+                let titel = format!("Bau {}", &kennung[4..]);
+                let inhalt = format!(r#"{{"projekt": "{kennung}", "bestaetigung": "{titel}"}}"#);
+                assert_eq!(post.senden("/api/projekt/entfernen", &inhalt).await, (StatusCode::CONFLICT, fehler("busy", "Erst den laufenden Auftrag abbrechen.")), "{wert}");
+            }
+            for (nummer, wert) in ["{}", "[]", "0", r#""""#, "false", "null"].iter().enumerate() {
+                let kennung = format!("bau-{}", nummer + 6);
+                post.datei("srv/pruef/strecke/zustand.json", &format!(r#"{{"{kennung}": {{"auftrag": {wert}}}}}"#));
+                let inhalt = format!(r#"{{"projekt": "{kennung}", "bestaetigung": "Bau {}"}}"#, nummer + 6);
+                assert_eq!(post.senden("/api/projekt/entfernen", &inhalt).await, (StatusCode::OK, OK.to_owned()), "{wert}");
+            }
+            assert_eq!(post.senden("/api/projekt", &gruenden("true", "Bau 12", idee)).await.0, StatusCode::OK, "nach dem Entfernen ist wieder Platz");
+        }
+
+        #[tokio::test]
         async fn projekt_aendern_setzt_name_budget_und_schluessel() {
             let post = annahme("projekt-aendern");
             let inhalt = format!(r#"{{"projekt": "beispiel", "titel": "  Neuer Name  ", "budget": 25, "schluessel": {{"crates-token": "cio{TOKEN_NEU}"}}}}"#);
