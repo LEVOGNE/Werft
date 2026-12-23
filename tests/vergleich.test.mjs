@@ -49,6 +49,8 @@ class Vergleich {
     this.fail = [];
     this.count = 0;
     this.children = [];
+    this.secrets = [];
+    this.bodies = { python: [], rust: [] };
     this.temp = mkdtempSync(join(tmpdir(), 'werft-vergleich-'));
     this.wurzel = { python: this.tree('wurzel-python'), rust: this.tree('wurzel-rust') };
   }
@@ -59,7 +61,7 @@ class Vergleich {
     const status = join(wurzel, 'srv', 'pruef', 'projekte', 'beispiel', 'target', 'strecke');
     mkdirSync(status, { recursive: true });
     copyFileSync(join(Vergleich.root, 'tests', 'beispiele', 'lage', 'projekt-status.json'), join(status, 'status.json'));
-    for (const briefkasten of ['wunsch', 'entscheidung']) mkdirSync(join(wurzel, 'srv', 'auftrag', briefkasten), { recursive: true });
+    for (const briefkasten of ['wunsch', 'entscheidung', 'schluessel']) mkdirSync(join(wurzel, 'srv', 'auftrag', briefkasten), { recursive: true });
     return wurzel;
   }
 
@@ -479,10 +481,16 @@ class Vergleich {
   changed(before, after, wurzel) {
     const known = this.known();
     const result = {};
-    for (const [path, text] of [...after.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
-      if (before.get(path) !== text) result[path.replace(Vergleich.letterPattern, '/<brief>.json')] = this.unifyText(text, known, wurzel);
+    const letters = {};
+    const sorted = (list) => list.sort(([a], [b]) => (a < b ? -1 : 1));
+    for (const [path, text] of sorted([...after.entries()])) {
+      if (before.get(path) === text) continue;
+      const key = path.replace(Vergleich.letterPattern, '/<brief>.json');
+      if (key === path) result[key] = this.unifyText(text, known, wurzel);
+      else (letters[key] ??= []).push(this.unifyText(text, known, wurzel));
     }
     for (const path of [...before.keys()].sort()) if (!after.has(path)) result[path.replace(Vergleich.letterPattern, '/<brief>.json')] = null;
+    for (const [key, texts] of Object.entries(letters)) result[key] = texts.length === 1 ? texts[0] : `${texts.length} Briefe:\n${texts.sort().join('\n')}`;
     return result;
   }
 
@@ -661,11 +669,282 @@ class Vergleich {
     await letters('aktion, Art Liste', '/api/aktion', JSON.stringify({ projekt: 'beispiel', art: ['pruefen'] }), false);
   }
 
+  accepted(path, label, result, expected) {
+    const rust = result.answers?.rust;
+    if (!rust || rust.error) return;
+    const files = Object.keys(result.files?.rust ?? {});
+    const name = `Schreibweg ${path} (${label})`;
+    this.check(`${name}: angenommen = ${expected}`, (rust.status === 200) === expected, `Status ${rust.status} ${rust.body.toString()}`);
+    this.check(`${name}: ${expected ? 'Tagebuch geschrieben' : 'abgelehnt ohne Dateiwirkung'}`, expected ? files.includes('srv/seite/tagebuch.jsonl') : files.length === 0, files.join(', '));
+  }
+
+  firstDifference(left, right) {
+    const links = (left ?? '').split('\n');
+    const rechts = (right ?? '').split('\n');
+    const index = links.findIndex((zeile, nummer) => zeile !== rechts[nummer]);
+    return index < 0 ? '(gleich)' : `Zeile ${index + 1}\n  Python ${JSON.stringify(links[index])}\n  Rust   ${JSON.stringify(rechts[index])}`;
+  }
+
+  secretText(label, length) {
+    const value = `GEHEIM${label}`.padEnd(length, 'x');
+    this.secrets.push(value);
+    return value;
+  }
+
+  async keys(good) {
+    const letters = async (label, body, expected) => {
+      const result = await this.write(label, '/api/tresor', good, JSON.stringify(body));
+      const rust = Object.keys(result.files?.rust ?? {});
+      this.check(`Schreibweg /api/tresor (${label}): Brief eingeworfen = ${expected}`, rust.some((file) => file.includes('/<brief>.json')) === expected, rust.join(', '));
+      return result;
+    };
+    const put = (art, projekt, wert) => ({ projekt, art, wert });
+    await letters('projekt, github-token', put('github-token', 'beispiel', this.secretText('Gp', 40)), true);
+    await letters('projekt, crates-token', put('crates-token', 'beispiel', this.secretText('Cp', 40)), true);
+    await letters('projekt, anthropic-key', put('anthropic-key', 'beispiel', this.secretText('Ap', 40)), true);
+    await letters('projekt Ölmühle, github-token', put('github-token', 'oelmuehle', this.secretText('Go', 40)), true);
+    await letters('gemeinsam, github-token', put('github-token', '', this.secretText('Gg', 40)), true);
+    await letters('gemeinsam, crates-token', put('crates-token', '', this.secretText('Cg', 40)), true);
+    await letters('gemeinsam, anthropic-key', put('anthropic-key', '', this.secretText('Ag', 40)), true);
+    await letters('gemeinsam, admin-key', put('admin-key', '', this.secretText('Mg', 40)), true);
+    await letters('gemeinsam, Projekt fehlt', { art: 'github-token', wert: this.secretText('Gf', 40) }, true);
+    await letters('gemeinsam, Projekt null', { projekt: null, art: 'github-token', wert: this.secretText('Gn', 40) }, true);
+    await letters('Wert genau 20 Zeichen', put('github-token', '', this.secretText('G20', 20)), true);
+    await letters('Wert 19 Zeichen', put('github-token', '', this.secretText('G19', 19)), false);
+    await letters('Wert genau 300 Zeichen', put('github-token', '', this.secretText('G300', 300)), true);
+    await letters('Wert 301 Zeichen', put('github-token', '', this.secretText('G301', 301)), false);
+    await letters('Wert mit Leerraum außen, getrimmt', put('github-token', '', `  \n${this.secretText('Gt', 30)}\t `), true);
+    await letters('Wert mit Zeilenumbruch am Ende', put('github-token', '', `${this.secretText('Gz', 30)}\n`), true);
+    await letters('Wert mit Zeilenumbruch innen', put('github-token', '', `${this.secretText('Gi', 30)}\n${'y'.repeat(10)}`), false);
+    await letters('Wert mit Sonderzeichen . _ : -', put('github-token', '', this.secretText('Son.der_zei:chen-', 40)), true);
+    await letters('Wert mit Umlaut', put('github-token', '', `${this.secretText('Ue', 30)}Ä`), false);
+    await letters('Wert mit Schrägstrich', put('github-token', '', `${this.secretText('Sl', 30)}/`), false);
+    await letters('Wert fehlt', { projekt: '', art: 'github-token' }, false);
+    await letters('Wert null', { projekt: '', art: 'github-token', wert: null }, false);
+    await letters('Wert Zahl', { projekt: '', art: 'github-token', wert: 12345678901234567890123 }, false);
+    await letters('Wert Liste', { projekt: '', art: 'github-token', wert: [this.secretText('Gl', 40)] }, false);
+    await letters('Art fehlt', { projekt: '', wert: this.secretText('Gx', 40) }, false);
+    await letters('Art unbekannt', put('gibts-nicht', '', this.secretText('Gu', 40)), false);
+    await letters('Art Zahl', { projekt: '', art: 5, wert: this.secretText('Gy', 40) }, false);
+    await letters('Platz unbekannt', put('github-token', 'fremd', this.secretText('Gr', 40)), false);
+    await letters('Platz Zahl', put('github-token', 5, this.secretText('Gq', 40)), false);
+    await letters('Admin-Schlüssel am Projekt', put('admin-key', 'beispiel', this.secretText('Mp', 40)), false);
+    await letters('Projekt in Großschreibung', put('github-token', 'Beispiel', this.secretText('Gb', 40)), false);
+  }
+
+  restore(gesamt) {
+    this.patch('srv/seite/projekte.json', (data) => {
+      data.projekte.beispiel.budget = 25.0;
+      data.projekte.oelmuehle.budget = 12.35;
+      data.chat_budget = 10.0;
+      data.gesamt_budget = gesamt;
+    });
+  }
+
+  async budgets(good) {
+    const letters = async (label, body, expected = false) => {
+      const result = await this.write(label, '/api/budget', good, JSON.stringify(body));
+      this.accepted('/api/budget', label, result, expected);
+      return result;
+    };
+    await letters('gesamt 10000 (Grenze)', { konto: 'gesamt', budget: 10000 }, true);
+    await letters('gesamt 10000 mit Reset-Tag 1 und 00:00', { konto: 'gesamt', budget: 10000, tag: 1, uhrzeit: '00:00' }, true);
+    await letters('gesamt mit Reset-Tag 28 und 23:59', { konto: 'gesamt', budget: 10000, tag: 28, uhrzeit: '23:59' }, true);
+    await letters('gesamt, Tag 0', { konto: 'gesamt', budget: 100, tag: 0, uhrzeit: '08:30' });
+    await letters('gesamt, Tag 29', { konto: 'gesamt', budget: 100, tag: 29, uhrzeit: '08:30' });
+    await letters('gesamt, Tag negativ', { konto: 'gesamt', budget: 100, tag: -1, uhrzeit: '08:30' });
+    await letters('gesamt, Tag Text', { konto: 'gesamt', budget: 100, tag: '5', uhrzeit: '08:30' });
+    await letters('gesamt, Tag wahr', { konto: 'gesamt', budget: 100, tag: true, uhrzeit: '08:30' });
+    await letters('gesamt, Tag Kommazahl', { konto: 'gesamt', budget: 100, tag: 5.5, uhrzeit: '08:30' });
+    await letters('gesamt, Tag null ohne Reset', { konto: 'gesamt', budget: 10000, tag: null, uhrzeit: '08:30' }, true);
+    await letters('gesamt, Tag ohne Uhrzeit', { konto: 'gesamt', budget: 100, tag: 5 });
+    await letters('gesamt, Uhrzeit 24:00', { konto: 'gesamt', budget: 100, tag: 5, uhrzeit: '24:00' });
+    await letters('gesamt, Uhrzeit 8:30', { konto: 'gesamt', budget: 100, tag: 5, uhrzeit: '8:30' });
+    await letters('gesamt, Uhrzeit 08:60', { konto: 'gesamt', budget: 100, tag: 5, uhrzeit: '08:60' });
+    await letters('gesamt, Uhrzeit mit Zeilenumbruch am Ende (wie Pythons $)', { konto: 'gesamt', budget: 100, tag: 5, uhrzeit: '08:30\n' }, true);
+    await letters('gesamt, Uhrzeit mit Zeilenumbruch am Anfang', { konto: 'gesamt', budget: 100, tag: 5, uhrzeit: '\n08:30' });
+    await letters('gesamt, Uhrzeit mit zwei Zeilenumbrüchen am Ende', { konto: 'gesamt', budget: 100, tag: 5, uhrzeit: '08:30\n\n' });
+    await letters('gesamt, Uhrzeit mit Leerzeichen am Ende', { konto: 'gesamt', budget: 100, tag: 5, uhrzeit: '08:30 ' });
+    await letters('gesamt, Uhrzeit Zahl', { konto: 'gesamt', budget: 100, tag: 5, uhrzeit: 830 });
+    await letters('gesamt, Tag 2 und 23:59', { konto: 'gesamt', budget: 10000, tag: 2, uhrzeit: '23:59' }, true);
+    await letters('gesamt 10000.01', { konto: 'gesamt', budget: 10000.01 });
+    await letters('gesamt 10000.004 rundet auf 10000', { konto: 'gesamt', budget: 10000.004 }, true);
+    await letters('gesamt 0.99', { konto: 'gesamt', budget: 0.99 });
+    await letters('gesamt als Text', { konto: 'gesamt', budget: '5000' }, true);
+    await letters('gesamt als Text mit Leerraum', { konto: 'gesamt', budget: ' 5000 ' }, true);
+    await letters('gesamt als Text mit Komma', { konto: 'gesamt', budget: '5000,5' });
+    await letters('gesamt null', { konto: 'gesamt', budget: null });
+    await letters('gesamt fehlt', { konto: 'gesamt' });
+    await letters('gesamt Liste', { konto: 'gesamt', budget: [5] });
+    await letters('gesamt wahr, 1 $ für zwei Projekte', { konto: 'gesamt', budget: true });
+    await letters('gesamt NaN als Text', { konto: 'gesamt', budget: 'nan' });
+    await letters('gesamt unendlich als Text', { konto: 'gesamt', budget: 'inf' });
+    await letters('gesamt Exponent als Text', { konto: 'gesamt', budget: '1e3' }, true);
+    await letters('gesamt 10000', { konto: 'gesamt', budget: 10000 }, true);
+    this.restore(10000);
+    await letters('chat 10000 (Grenze)', { konto: 'chat', budget: 10000 }, true);
+    await letters('chat 10001', { konto: 'chat', budget: 10001 });
+    await letters('chat 1 (Grenze)', { konto: 'chat', budget: 1 }, true);
+    await letters('chat 0.99', { konto: 'chat', budget: 0.99 });
+    await letters('chat 2.5 (Rundung im Tagebuch)', { konto: 'chat', budget: 2.5 }, true);
+    await letters('chat 3.5 (Rundung im Tagebuch)', { konto: 'chat', budget: 3.5 }, true);
+    await letters('chat 1.005 (Rundung auf zwei Stellen)', { konto: 'chat', budget: 1.005 }, true);
+    await letters('chat 12.345', { konto: 'chat', budget: 12.345 }, true);
+    await letters('chat mit Teilung, wird ignoriert', { konto: 'chat', budget: 20, teilung: 'woche' }, true);
+    await letters('chat mit falscher Teilung', { konto: 'chat', budget: 20, teilung: 'jahr' });
+    await letters('chat Text', { konto: 'chat', budget: '40' }, true);
+    await letters('chat ohne Betrag', { konto: 'chat' });
+    await letters('chat Betrag null', { konto: 'chat', budget: null });
+    await letters('projekt 10000, passt nicht neben dem anderen', { konto: 'beispiel', budget: 10000 });
+    await letters('projekt 9987.65 füllt das Gesamtbudget', { konto: 'beispiel', budget: 9987.65 }, true);
+    await letters('projekt 9987.66 ein Cent zu viel', { konto: 'beispiel', budget: 9987.66 });
+    await letters('projekt Ölmühle 12.35 wie vorher', { konto: 'oelmuehle', budget: 12.35 }, true);
+    await letters('projekt 25 mit Teilung tag', { konto: 'beispiel', budget: 25, teilung: 'tag' }, true);
+    await letters('projekt 26 mit Teilung woche', { konto: 'beispiel', budget: 26, teilung: 'woche' }, true);
+    await letters('projekt 27 mit Teilung monat', { konto: 'beispiel', budget: 27, teilung: 'monat' }, true);
+    await letters('projekt 28 ohne Teilung behält die alte', { konto: 'beispiel', budget: 28 }, true);
+    await letters('projekt 29 mit leerer Teilung', { konto: 'beispiel', budget: 29, teilung: '' }, true);
+    await letters('projekt 30 mit Teilung null', { konto: 'beispiel', budget: 30, teilung: null }, true);
+    await letters('projekt 31 mit Teilung Zahl', { konto: 'beispiel', budget: 31, teilung: 5 });
+    await letters('projekt 32 mit Teilung in Großschreibung', { konto: 'beispiel', budget: 32, teilung: 'Tag' });
+    await letters('projekt 1 (Grenze)', { konto: 'beispiel', budget: 1 }, true);
+    await letters('projekt 0.5', { konto: 'beispiel', budget: 0.5 });
+    await letters('projekt 1.5 (Rundung im Tagebuch)', { konto: 'oelmuehle', budget: 1.5 }, true);
+    await letters('projekt 10001', { konto: 'oelmuehle', budget: 10001 });
+    await letters('projekt unbekannt', { konto: 'fremd', budget: 5 });
+    await letters('projekt unbekannt und Betrag falsch', { konto: 'fremd', budget: 0 });
+    await letters('Konto fehlt', { budget: 5 });
+    await letters('Konto null', { konto: null, budget: 5 });
+    await letters('Konto Zahl', { konto: 5, budget: 5 });
+    await letters('Konto in Großschreibung', { konto: 'Chat', budget: 5 });
+    await letters('Konto Gesamt in Großschreibung', { konto: 'Gesamt', budget: 5 });
+    await letters('gesamt klein, kürzt alle Projekte', { konto: 'gesamt', budget: 20 }, true);
+    await letters('gesamt klein mit Reset-Tag 7 und 06:15', { konto: 'gesamt', budget: 10, tag: 7, uhrzeit: '06:15' }, true);
+    await letters('gesamt gleich, nichts zu kürzen', { konto: 'gesamt', budget: 10 }, true);
+    await letters('gesamt 2 gleich der Zahl der Projekte', { konto: 'gesamt', budget: 2 }, true);
+    await letters('gesamt 1 weniger als Projekte', { konto: 'gesamt', budget: 1 });
+    await letters('gesamt 1.99', { konto: 'gesamt', budget: 1.99 });
+    await letters('gesamt wieder groß', { konto: 'gesamt', budget: 10000 }, true);
+    await letters('gesamt 200', { konto: 'gesamt', budget: 200 }, true);
+    await letters('gesamt 33.33 kürzt mit Abrundung', { konto: 'gesamt', budget: 33.33 }, true);
+    await letters('gesamt 7.77 kürzt auf mindestens 1', { konto: 'gesamt', budget: 7.77 }, true);
+    await letters('gesamt wieder 200', { konto: 'gesamt', budget: 200 }, true);
+    await letters('projekt 10 nach dem Kürzen', { konto: 'beispiel', budget: 10 }, true);
+    await letters('projekt Ölmühle 12.35', { konto: 'oelmuehle', budget: 12.35 }, true);
+  }
+
+  async changes(good) {
+    const letters = async (label, body, expected = false) => {
+      const result = await this.write(label, '/api/projekt/aendern', good, JSON.stringify(body));
+      this.accepted('/api/projekt/aendern', label, result, expected);
+      return result;
+    };
+    this.restore(200);
+    const change = (extra = {}) => ({ projekt: 'beispiel', titel: 'Beispiel neu', budget: 30, ...extra });
+    const lang = (anzahl, zeichen = 'ab ') => zeichen.repeat(Math.ceil(anzahl / zeichen.length)).slice(0, anzahl).replace(/ $/, 'c');
+    await letters('ohne Schlüssel', change(), true);
+    await letters('Titel mit Leerraum und Umlauten', change({ titel: '  Bäckerei Ölmühle  ' }), true);
+    await letters('Titel genau 2 Zeichen', change({ titel: 'ab' }), true);
+    await letters('Titel genau 40 Zeichen', change({ titel: lang(40) }), true);
+    await letters('Titel 41 Zeichen', change({ titel: lang(41) }));
+    await letters('Titel 1 Zeichen', change({ titel: 'a' }));
+    await letters('Titel 1 Zeichen mit Leerraum', change({ titel: '  a  ' }));
+    await letters('Titel 40 Umlaute', change({ titel: lang(40, 'äö ') }), true);
+    await letters('Titel 41 Umlaute', change({ titel: lang(41, 'äö ') }));
+    await letters('Titel 40 Zeichen außerhalb der Grundebene', change({ titel: '🚢 '.repeat(20).replace(/ $/, '⚓') }), true);
+    await letters('Titel 41 Zeichen außerhalb der Grundebene', change({ titel: `${'🚢 '.repeat(20)}⚓` }));
+    await letters('Titel mit Anführungszeichen und Schrägstrich', change({ titel: 'Der "Kahn" \\ a/b' }), true);
+    await letters('Titel fehlt', { projekt: 'beispiel', budget: 30 });
+    await letters('Titel null', change({ titel: null }));
+    await letters('Titel Zahl', change({ titel: 12345 }), true);
+    await letters('Titel Liste', change({ titel: ['abc'] }), true);
+    await letters('Budget 1 (Grenze)', change({ budget: 1 }), true);
+    await letters('Budget 10000, passt nicht', change({ budget: 10000 }));
+    await letters('Budget 187.65, füllt das Gesamtbudget', change({ budget: 187.65 }), true);
+    await letters('Budget 187.66, ein Cent zu viel', change({ budget: 187.66 }));
+    await letters('Budget 0.99', change({ budget: 0.99 }));
+    await letters('Budget 12.345 gerundet', change({ budget: 12.345 }), true);
+    await letters('Budget 2.5 (Rundung im Tagebuch)', change({ budget: 2.5 }), true);
+    await letters('Budget 3.5 (Rundung im Tagebuch)', change({ budget: 3.5 }), true);
+    await letters('Budget als Text', change({ budget: '15' }), true);
+    await letters('Budget fehlt', { projekt: 'beispiel', titel: 'Beispiel' });
+    await letters('Budget null', change({ budget: null }));
+    await letters('Budget Liste', change({ budget: [5] }));
+    await letters('Budget wahr', change({ budget: true }), true);
+    await letters('Projekt Ölmühle', { projekt: 'oelmuehle', titel: 'Ölmühle Süd', budget: 12.35 }, true);
+    await letters('Projekt unbekannt', { projekt: 'fremd', titel: 'Ab', budget: 5 });
+    await letters('Projekt fehlt', { titel: 'Ab', budget: 5 });
+    await letters('Projekt Zahl', { projekt: 5, titel: 'Ab', budget: 5 });
+    await letters('Projekt unbekannt, Titel zu kurz', { projekt: 'fremd', titel: 'a', budget: 5 });
+    await letters('Titel zu kurz, Budget falsch', change({ titel: 'a', budget: 0 }));
+    const token = (art, label, length = 40) => ({ [art]: this.secretText(label, length) });
+    const withKeys = async (label, schluessel, expected = true, extra = {}) => {
+      const result = await letters(label, change({ schluessel, ...extra }), expected);
+      const text = result.files?.rust?.['srv/auftrag/schluessel/<brief>.json'];
+      const found = text === undefined ? 0 : Number(/^([0-9]+) Briefe:/.exec(text)?.[1] ?? 1);
+      const sent = expected && schluessel && typeof schluessel === 'object' && !Array.isArray(schluessel) ? Object.entries(schluessel).filter(([art, wert]) => ['github-token', 'crates-token', 'anthropic-key'].includes(art) && typeof wert === 'string' && wert.trim()).length : 0;
+      this.check(`Schreibweg /api/projekt/aendern (${label}): Schlüsselbriefe = ${sent}`, found === sent, `${found}`);
+    };
+    await withKeys('mit GitHub-Token', token('github-token', 'Ag'));
+    await withKeys('mit crates-Token', token('crates-token', 'Ac'));
+    await withKeys('mit KI-Schlüssel', token('anthropic-key', 'Ak'));
+    await withKeys('mit allen drei Schlüsseln', { ...token('github-token', 'Bg'), ...token('crates-token', 'Bc'), ...token('anthropic-key', 'Bk') });
+    await withKeys('mit leeren Schlüsseln', { 'github-token': '', 'crates-token': '   ', 'anthropic-key': null });
+    await withKeys('ein Schlüssel neben leeren', { 'github-token': '', ...token('crates-token', 'Cc') });
+    await withKeys('Schlüssel mit Leerraum außen', { 'github-token': `  ${this.secretText('Dg', 30)}\n` });
+    await withKeys('Schlüssel genau 20 Zeichen', token('github-token', 'E20', 20));
+    await withKeys('Schlüssel 19 Zeichen', token('github-token', 'E19', 19), false);
+    await withKeys('Schlüssel genau 300 Zeichen', token('github-token', 'E300', 300));
+    await withKeys('Schlüssel 301 Zeichen', token('github-token', 'E301', 301), false);
+    await withKeys('gültiger und ungültiger Schlüssel zusammen', { ...token('github-token', 'Fg'), 'crates-token': 'kurz' }, false);
+    await withKeys('ungültiger KI-Schlüssel', { 'anthropic-key': 'kurz' }, false);
+    await withKeys('Schlüssel mit Leerzeichen innen', { 'github-token': `${'a'.repeat(15)} ${'b'.repeat(15)}` }, false);
+    await withKeys('unbekannte Schlüsselart, ignoriert', { 'admin-key': this.secretText('Gm', 40), ...token('github-token', 'Gg2') });
+    await withKeys('nur unbekannte Schlüsselart', { 'admin-key': this.secretText('Hm', 40) });
+    await withKeys('Schlüsselbund leer', {});
+    await withKeys('Schlüsselbund null', null);
+    await withKeys('Schlüsselbund Liste', [this.secretText('Il', 40)]);
+    await withKeys('Schlüsselbund Text', this.secretText('It', 40));
+    await withKeys('Schlüssel Zahl', { 'github-token': 12345678901234567890123 }, false);
+    await withKeys('Schlüssel Liste', { 'github-token': [this.secretText('Jl', 40)] }, false);
+    await withKeys('Schlüssel null', { 'github-token': null });
+    await withKeys('Schlüssel gültig, aber Titel zu kurz', token('github-token', 'Kg'), false, { titel: 'a' });
+    await withKeys('Schlüssel ungültig bei unbekanntem Projekt', { 'crates-token': 'kurz' }, false, { projekt: 'fremd' });
+    await withKeys('gültiger Schlüssel, Budget zu groß', token('github-token', 'Lg'), false, { budget: 10000 });
+    await withKeys('gültiger Schlüssel, Titel zu lang', token('github-token', 'Mq'), false, { titel: lang(41) });
+    await withKeys('Schlüssel am Ölmühle-Projekt', token('crates-token', 'Nc'), true, { projekt: 'oelmuehle', titel: 'Ölmühle Süd', budget: 12.35 });
+  }
+
+  async hidden() {
+    const sides = [['python', this.children[0]], ['rust', this.children[1]]];
+    this.check('Schlüsselwerte: es wurden Werte verschickt', this.secrets.length >= 40, `${this.secrets.length}`);
+    for (const [side, child] of sides) {
+      const leaked = this.secrets.filter((value) => child.log.includes(value));
+      this.check(`Schlüsselwerte: keiner im Protokoll (${side})`, leaked.length === 0, leaked.join(', '));
+      const files = this.capture(this.wurzel[side]);
+      const lines = [...files.entries()].filter(([path]) => /tagebuch[^/]*$/.test(path) || path.endsWith('projekte.json') || path.endsWith('zustand.json') || path.endsWith('ki-kasse.json'));
+      this.check(`Schlüsselwerte: Tagebücher (${side}) gefunden`, lines.some(([path]) => path === 'srv/seite/tagebuch.jsonl') && lines.length >= 3, lines.map(([path]) => path).join(', '));
+      for (const [path, text] of lines) {
+        const inside = this.secrets.filter((value) => text.includes(value));
+        this.check(`Schlüsselwerte: keiner in ${path} (${side})`, inside.length === 0, inside.join(', '));
+      }
+      const briefe = [...files.entries()].filter(([path, text]) => path.startsWith('srv/auftrag/schluessel/') && this.secrets.some((value) => text.includes(value)));
+      this.check(`Schlüsselwerte: Gegenprobe, die Schlüsselbriefe (${side}) tragen die Werte und das Suchen findet sie`, briefe.length >= 20, `${briefe.length}`);
+      const diary = files.get('srv/seite/tagebuch.jsonl') ?? '';
+      this.check(`Schlüsselwerte: Tagebuch ${side} nennt Hineinlegen, Budget und Änderung`, diary.includes('hineingelegt') && diary.includes('Budget') && diary.includes('geändert'));
+      const answers = this.bodies[side].filter((text) => this.secrets.some((value) => text.includes(value)));
+      this.check(`Schlüsselwerte: keiner in einer Antwort (${side})`, answers.length === 0, answers.slice(0, 2).join(' | '));
+    }
+  }
+
   async write(label, path, headers, body) {
     const sides = [['python', Vergleich.pythonPort], ['rust', Vergleich.rustPort]];
     const before = Object.fromEntries(sides.map(([side]) => [side, this.capture(this.wurzel[side])]));
     const answers = {};
-    for (const [side, port] of sides) answers[side] = await this.post(port, path, headers, body, '127.0.0.2');
+    for (const [side, port] of sides) {
+      answers[side] = await this.post(port, path, headers, body, '127.0.0.2');
+      this.bodies[side].push(answers[side].body?.toString() ?? '');
+    }
     const name = `Schreibweg ${path} (${label})`;
     const { python, rust } = answers;
     this.check(`${name}: beide Seiten antworten`, !python.error && !rust.error, `Python ${python.error}, Rust ${rust.error}`);
@@ -678,7 +957,7 @@ class Vergleich {
     const files = Object.fromEntries(sides.map(([side]) => [side, this.changed(before[side], this.capture(this.wurzel[side]), this.wurzel[side])]));
     const names = new Set([...Object.keys(files.python), ...Object.keys(files.rust)]);
     this.check(`${name}: geänderte Dateien`, JSON.stringify(Object.keys(files.python)) === JSON.stringify(Object.keys(files.rust)), `\n  Python ${Object.keys(files.python)}\n  Rust   ${Object.keys(files.rust)}`);
-    for (const file of names) this.check(`${name}: Datei ${file}`, files.python[file] === files.rust[file], `\n  Python ${JSON.stringify(files.python[file])}\n  Rust   ${JSON.stringify(files.rust[file])}`);
+    for (const file of names) this.check(`${name}: Datei ${file}`, files.python[file] === files.rust[file], this.firstDifference(files.python[file], files.rust[file]));
     return { answers, files };
   }
 
@@ -700,6 +979,10 @@ class Vergleich {
     await this.jobs(good);
     await this.rules(good);
     await this.actions(good);
+    await this.keys(good);
+    await this.budgets(good);
+    await this.changes(good);
+    await this.hidden();
   }
 
   contract() {
