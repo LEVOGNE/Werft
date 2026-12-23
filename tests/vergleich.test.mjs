@@ -61,7 +61,7 @@ class Vergleich {
     const status = join(wurzel, 'srv', 'pruef', 'projekte', 'beispiel', 'target', 'strecke');
     mkdirSync(status, { recursive: true });
     copyFileSync(join(Vergleich.root, 'tests', 'beispiele', 'lage', 'projekt-status.json'), join(status, 'status.json'));
-    for (const briefkasten of ['wunsch', 'entscheidung', 'schluessel']) mkdirSync(join(wurzel, 'srv', 'auftrag', briefkasten), { recursive: true });
+    for (const briefkasten of ['wunsch', 'entscheidung', 'schluessel', 'vorschau']) mkdirSync(join(wurzel, 'srv', 'auftrag', briefkasten), { recursive: true });
     return wurzel;
   }
 
@@ -461,7 +461,7 @@ class Vergleich {
       for (const entry of readdirSync(join(wurzel, relative), { withFileTypes: true })) {
         const inner = `${relative}/${entry.name}`;
         if (entry.isDirectory()) walk(inner);
-        else if (entry.isFile()) files.set(inner, readFileSync(join(wurzel, inner), 'utf8'));
+        else if (entry.isFile() && !entry.name.endsWith('.lock')) files.set(inner, readFileSync(join(wurzel, inner), 'utf8'));
       }
     };
     for (const folder of Vergleich.written) walk(folder);
@@ -915,6 +915,154 @@ class Vergleich {
     await withKeys('Schlüssel am Ölmühle-Projekt', token('crates-token', 'Nc'), true, { projekt: 'oelmuehle', titel: 'Ölmühle Süd', budget: 12.35 });
   }
 
+  async projects(good) {
+    const post = async (label, path, body, expected, parts = []) => {
+      const result = await this.write(label, path, good, JSON.stringify(body));
+      this.accepted(path, label, result, expected);
+      const files = Object.keys(result.files?.rust ?? {});
+      for (const part of parts) this.check(`Schreibweg ${path} (${label}): Datei ${part}`, files.includes(part), files.join(', '));
+      return result;
+    };
+    const create = (label, body, expected, parts) => post(label, '/api/projekt', body, expected, parts);
+    const remove = (label, body, expected, parts) => post(label, '/api/projekt/entfernen', body, expected, parts);
+    const mailboxes = ['wunsch', 'entscheidung', 'schluessel', 'vorschau'].map((folder) => `srv/auftrag/${folder}/<brief>.json`);
+    const list = 'srv/seite/projekte.json';
+    const diary = 'srv/seite/tagebuch.jsonl';
+    const order = (kennung, wert) => this.patch('srv/pruef/strecke/zustand.json', (data) => {
+      data[kennung] ??= {};
+      if (wert === undefined) delete data[kennung].auftrag;
+      else data[kennung].auftrag = wert;
+    });
+    const release = (kennung, eintrag) => this.patch('srv/auftrag/stand.json', (data) => {
+      if (eintrag === undefined) delete data[kennung];
+      else data[kennung] = eintrag;
+    });
+    const month = new Date().toLocaleDateString('sv', { timeZone: 'Europe/Berlin' }).slice(0, 7);
+    const account = (kennung) => {
+      for (const file of ['srv/seite/ki-kasse.json', 'srv/pruef/strecke/ki-kasse.json']) {
+        this.patch(file, (data) => { data.monat = month; data.konten[kennung] = { kosten: 1.5, tage: { '2026-12-10': 1.5 }, reparaturen: { '2026-12-10': 2 } }; });
+      }
+    };
+    this.restore(200);
+    this.patch('srv/seite/projekte.json', (data) => { data.abrechnung = { tag: 1, uhrzeit: '00:00' }; });
+    const falsy = [{}, [], 0, '', false, null, undefined];
+    const key = (label) => ({ 'github-token': this.secretText(label, 40) });
+    await create('gründen ohne GitHub-Token im Tresor', { neu: true, titel: 'Neue Mühle', weg: 'rust', idee: 'Eine Mühle, die Öl presst.', budget: 15 }, false);
+    this.patch('srv/auftrag/tresor.json', (data) => { data['_:github-token'] = { zeit: 1796730000.0, ok: true, pruefung: 'gültig', konto: 'besitzer' }; });
+    await create('anlegen mit vorhandenem Repo, GitHub-Token und Gespräch', { titel: '  Werkbank  ', github: 'besitzer/werkbank', budget: 20, schluessel: key('Pw') }, true, [list, diary, mailboxes[0], mailboxes[2]]);
+    await create('anlegen ohne Schlüssel, nur Moment und Prüfen', { titel: 'Zweite Bank', github: 'besitzer/zweite-bank', budget: 1 }, true, [list, diary, mailboxes[0]]);
+    await remove('entfernen: Name mit Leerraum außen', { projekt: 'zweite-bank', bestaetigung: ' Zweite Bank ' }, false);
+    await remove('entfernen: Zweite Bank, ohne Auftrag und Freigabe', { projekt: 'zweite-bank', bestaetigung: 'Zweite Bank' }, true, [list, diary, ...mailboxes]);
+    await create('doppelt: dasselbe Repo', { titel: 'Werkbank', github: 'besitzer/werkbank', budget: 5 }, false);
+    await create('doppelt: anderer Besitzer, gleicher Name', { titel: 'Werkbank', github: 'andere/werkbank', budget: 5 }, false);
+    await create('doppelt: Großschreibung im Repo', { titel: 'Werkbank', github: 'besitzer/Werkbank', budget: 5 }, false);
+    await create('doppelt: Beispiel-Repo', { titel: 'Beispiel', github: 'besitzer/beispiel', budget: 5 }, false);
+    await create('doppelt: andere Schreibweise mit Punkt', { titel: 'Werkbank', github: 'besitzer/Werkbank.', budget: 5 }, false);
+    await create('doppelt, dazu Name zu kurz: Name zuerst', { titel: 'w', github: 'besitzer/werkbank', budget: 5 }, false);
+    await create('doppelt, dazu Budget falsch: Budget zuerst', { titel: 'Werkbank', github: 'besitzer/werkbank', budget: 0 }, false);
+    await create('doppelt mit Schlüssel, der Schlüssel wird nicht eingelegt', { titel: 'Werkbank', github: 'besitzer/werkbank', budget: 5, schluessel: key('Pd') }, false);
+    await create('anlegen mit falschem Schlüssel vor allem anderen', { titel: 'Werkbank', github: 'besitzer/werkbank', budget: 5, schluessel: { 'github-token': 'kurz' } }, false);
+    await create('anlegen, neu falsch (0) fällt auf den Weg mit Repo', { neu: 0, titel: 'Kein Neu', github: 'besitzer/kein-neu', budget: 1 }, true, [list, mailboxes[0]]);
+    await create('anlegen, neu leer, ohne Repo', { neu: '', titel: 'Kein Neu', budget: 1 }, false);
+    await create('anlegen, neu null', { neu: null, titel: 'Kein Neu', budget: 1 }, false);
+    await create('anlegen, Titel ist ein Repo-Name mit Umlaut', { titel: 'Ölmühle Nord', github: 'besitzer/oelmuehle-nord', budget: 1 }, true, [list, mailboxes[0]]);
+    await create('anlegen, Repo mit Unterstrich wird zu Bindestrich', { titel: 'Unter Strich', github: 'besitzer/unter_strich', budget: 1 }, true, [list, mailboxes[0]]);
+    await create('anlegen, Repo nur Satzzeichen im Namen', { titel: 'Punkt', github: 'besitzer/...', budget: 1 }, false);
+    await create('anlegen, Budget als Text', { titel: 'Textbudget', github: 'besitzer/textbudget', budget: '2.5' }, true, [list, mailboxes[0]]);
+    const early = [['kein-neu', 'Kein Neu'], ['oelmuehle-nord', 'Ölmühle Nord'], ['unter-strich', 'Unter Strich'], ['textbudget', 'Textbudget']];
+    for (const [index, [kennung, titel]] of early.entries()) {
+      order(kennung, falsy[index]);
+      await remove(`entfernen: Auftrag ${JSON.stringify(falsy[index])} zählt nicht als laufend`, { projekt: kennung, bestaetigung: titel }, true, [list, diary, ...mailboxes]);
+    }
+    const founded = { neu: true, weg: 'rust', idee: 'Eine kleine Anwendung für den Vergleich.', budget: 15 };
+    await create('gründen mit Weg Rust und Idee', { ...founded, titel: 'Neue Mühle' }, true, [list, diary, mailboxes[1]]);
+    await create('gründen: dieselbe Mühle noch einmal', { ...founded, titel: 'Neue Mühle' }, false);
+    await create('gründen: Name nur anders geschrieben, gleicher Kurzname', { ...founded, titel: 'neue mühle' }, false);
+    await create('gründen: Name mit Leerraum außen, gleicher Kurzname', { ...founded, titel: '  Neue Mühle  ' }, false);
+    await create('gründen: Name aus Kurzname von Werkbank', { ...founded, titel: 'Werkbank' }, false);
+    await create('gründen: Weg fehlt', { ...founded, titel: 'Ohne Weg', weg: undefined }, false);
+    await create('gründen: Weg unbekannt', { ...founded, titel: 'Falscher Weg', weg: 'cobol' }, false);
+    await create('gründen: Weg in Großschreibung', { ...founded, titel: 'Großer Weg', weg: 'Rust' }, false);
+    await create('gründen: Weg Zahl', { ...founded, titel: 'Zahlenweg', weg: 5 }, false);
+    await create('gründen: Idee fehlt', { ...founded, titel: 'Ohne Idee', idee: undefined }, false);
+    await create('gründen: Idee 9 Zeichen', { ...founded, titel: 'Kurze Idee', idee: 'x'.repeat(9) }, false);
+    await create('gründen: Idee 9 Zeichen und Leerraum außen', { ...founded, titel: 'Kurze Idee', idee: `  ${'x'.repeat(9)}  ` }, false);
+    await create('gründen: Name zu kurz', { ...founded, titel: 'a' }, false);
+    await create('gründen: Name zu lang', { ...founded, titel: 'n'.repeat(41) }, false);
+    await create('gründen: Name mit Sonderzeichen', { ...founded, titel: 'Ab/Cd' }, false);
+    await create('gründen: Name nur Umlaute ohne Kurzname', { ...founded, titel: '...' }, false);
+    await create('gründen: Budget fehlt', { ...founded, titel: 'Ohne Geld', budget: undefined }, false);
+    await create('gründen: Budget 0', { ...founded, titel: 'Ohne Geld', budget: 0 }, false);
+    await create('gründen: Budget Text', { ...founded, titel: 'Textgeld', budget: 'viel' }, false);
+    await create('gründen: Token im Schlüsselbund bleibt unbeachtet', { ...founded, titel: 'Bund Eins', budget: 1, schluessel: key('Pg') }, true, [list, diary, mailboxes[1]]);
+    await create('gründen: Idee genau 10 Zeichen', { ...founded, titel: 'Idee Zehn', idee: 'x'.repeat(10), budget: 1 }, true, [list, mailboxes[1]]);
+    await create('gründen: Idee 2001 Zeichen wird gekürzt', { ...founded, titel: 'Idee Lang', idee: 'y'.repeat(2001), budget: 1 }, true, [list, mailboxes[1]]);
+    await create('gründen: Weg Rust + WebAssembly', { ...founded, titel: 'Weg Wasm', weg: 'rust-wasm', budget: 1 }, true, [list, mailboxes[1]]);
+    await create('gründen: Weg Python', { ...founded, titel: 'Weg Python', weg: 'python', budget: 1 }, true, [list, mailboxes[1]]);
+    await create('gründen: Weg Vanilla JS', { ...founded, titel: 'Weg JS', weg: 'javascript', budget: 1 }, true, [list, mailboxes[1]]);
+    await create('gründen: neu als Text', { ...founded, neu: 'ja', titel: 'Neu Text', budget: 1 }, true, [list, mailboxes[1]]);
+    await create('gründen: neu als Zahl 1', { ...founded, neu: 1, titel: 'Neu Eins', budget: 1 }, true, [list, mailboxes[1]]);
+    const state = JSON.parse(readFileSync(join(this.wurzel.rust, 'srv', 'seite', 'projekte.json'), 'utf8'));
+    this.check('Projekte: genau zwölf vor der Grenze', Object.keys(state.projekte).length === 12, Object.keys(state.projekte).join(', '));
+    await create('Grenze: 13. Projekt mit Repo', { titel: 'Dreizehn', github: 'besitzer/dreizehn', budget: 1 }, false);
+    await create('Grenze: 13. Projekt gründen', { ...founded, titel: 'Dreizehn', budget: 1 }, false);
+    await create('Grenze: 13. Projekt, doppelt (Grenze zuerst)', { titel: 'Werkbank', github: 'besitzer/werkbank', budget: 1 }, false);
+    const names = ['Bund Eins', 'Idee Zehn', 'Idee Lang'];
+    const slugs = ['bund-eins', 'idee-zehn', 'idee-lang'];
+    for (const [index, kennung] of slugs.entries()) {
+      order(kennung, falsy[index + 4]);
+      await remove(`entfernen: Auftrag ${JSON.stringify(falsy[index + 4]) ?? 'fehlt'} zählt nicht als laufend`, { projekt: kennung, bestaetigung: names[index] }, true, [list, diary, ...mailboxes]);
+    }
+    await create('Grenze: wieder Platz, 12. Projekt ist doppelt', { titel: 'Werkbank', github: 'besitzer/werkbank', budget: 1 }, false);
+    const rest = ['weg-wasm', 'weg-python', 'weg-js', 'neu-text', 'neu-eins'];
+    const restNames = ['Weg Wasm', 'Weg Python', 'Weg JS', 'Neu Text', 'Neu Eins'];
+    for (const [index, kennung] of rest.entries()) await remove(`entfernen: ${restNames[index]}`, { projekt: kennung, bestaetigung: restNames[index] }, true, [list, diary, ...mailboxes]);
+    await create('Budget: ein Cent mehr als frei', { titel: 'Zu Teuer', github: 'besitzer/zu-teuer', budget: 127.66 }, false);
+    await create('Budget: 10000 $', { titel: 'Zu Teuer', github: 'besitzer/zu-teuer', budget: 10000 }, false);
+    await create('Budget: gründen, ein Cent mehr als frei', { ...founded, titel: 'Zu Teuer', budget: 127.66 }, false);
+    await create('Budget: Schlüssel ändern nichts, wenn es nicht passt', { titel: 'Zu Teuer', github: 'besitzer/zu-teuer', budget: 127.66, schluessel: key('Pt') }, false);
+    await create('Budget: genau das, was frei ist', { titel: 'Voll', github: 'besitzer/voll', budget: 127.65 }, true, [list, diary, mailboxes[0]]);
+    await create('Budget: nichts mehr frei', { titel: 'Leer', github: 'besitzer/leer', budget: 1 }, false);
+    await create('Budget: nichts mehr frei beim Gründen', { ...founded, titel: 'Leer', budget: 1 }, false);
+    await remove('entfernen: Voll gibt das Budget frei', { projekt: 'voll', bestaetigung: 'Voll' }, true, [list, diary, ...mailboxes]);
+    await create('Budget: nach dem Entfernen ist es wieder frei', { titel: 'Leer', github: 'besitzer/leer', budget: 127.65 }, true, [list, mailboxes[0]]);
+    await remove('entfernen: Leer', { projekt: 'leer', bestaetigung: 'Leer' }, true, [list, ...mailboxes]);
+    await remove('entfernen: unbekanntes Projekt', { projekt: 'fremd', bestaetigung: 'Fremd' }, false);
+    await remove('entfernen: unbekanntes Projekt, Name falsch', { projekt: 'fremd', bestaetigung: '' }, false);
+    await remove('entfernen: Projekt fehlt', { bestaetigung: 'Beispiel' }, false);
+    await remove('entfernen: Projekt Zahl', { projekt: 5, bestaetigung: 'Beispiel' }, false);
+    await remove('entfernen: Projekt in Großschreibung', { projekt: 'Werkbank', bestaetigung: 'Werkbank' }, false);
+    await remove('entfernen: Bestätigung fehlt', { projekt: 'werkbank' }, false);
+    await remove('entfernen: Bestätigung null', { projekt: 'werkbank', bestaetigung: null }, false);
+    await remove('entfernen: Bestätigung Zahl', { projekt: 'werkbank', bestaetigung: 5 }, false);
+    await remove('entfernen: Bestätigung in Kleinbuchstaben', { projekt: 'werkbank', bestaetigung: 'werkbank' }, false);
+    await remove('entfernen: Bestätigung mit Leerraum innen', { projekt: 'werkbank', bestaetigung: 'Werk bank' }, false);
+    await remove('entfernen: Bestätigung ist die Kennung des anderen Projekts', { projekt: 'werkbank', bestaetigung: 'Beispiel' }, false);
+    await remove('entfernen: Beispiel mit richtigem Namen, Auftrag läuft', { projekt: 'beispiel', bestaetigung: 'Beispiel' }, false);
+    await remove('entfernen: Beispiel mit falschem Namen, Name zuerst', { projekt: 'beispiel', bestaetigung: 'falsch' }, false);
+    for (const [label, wert] of [['Text', 'x'], ['Zahl 1', 1], ['Wahrheit', true], ['Liste mit Inhalt', [1]], ['Objekt mit Inhalt', { id: 'a1' }]]) {
+      order('werkbank', wert);
+      await remove(`entfernen: Auftrag ${label} hält das Projekt fest`, { projekt: 'werkbank', bestaetigung: 'Werkbank' }, false);
+    }
+    order('werkbank', undefined);
+    const offen = [['wartet', {}], ['nacharbeit', {}], ['frage', {}], ['läuft', {}], ['gescheitert, zusammengeführt', { zusammen: true }]];
+    for (const [status, extra] of offen) {
+      release('werkbank', { status: status.split(',')[0], sha: 'abc1234', zeit: 1796810000.0, ...extra });
+      await remove(`entfernen: Freigabe ${status} ist offen`, { projekt: 'werkbank', bestaetigung: 'Werkbank' }, false);
+    }
+    order('werkbank', { id: 'a2', status: 'läuft' });
+    await remove('entfernen: Auftrag und offene Freigabe, der Auftrag zuerst', { projekt: 'werkbank', bestaetigung: 'Werkbank' }, false);
+    order('werkbank', undefined);
+    release('werkbank', { status: 'gescheitert', sha: 'abc1234', zeit: 1796810000.0, zusammen: false });
+    account('werkbank');
+    await remove('entfernen: gescheiterte Freigabe ohne Zusammenführung, mit Konto in beiden Kassen', { projekt: 'werkbank', bestaetigung: 'Werkbank' }, true, [list, diary, 'srv/pruef/strecke/ki-kasse.json', ...mailboxes]);
+    await create('anlegen: das entfernte Repo ist wieder frei', { titel: 'Werkbank', github: 'besitzer/werkbank', budget: 20 }, true, [list, diary, mailboxes[0]]);
+    await remove('entfernen: Werkbank, zweites Mal', { projekt: 'werkbank', bestaetigung: 'Werkbank' }, true, [list, diary, ...mailboxes]);
+    await remove('entfernen: Neue Mühle', { projekt: 'neue-muehle', bestaetigung: 'Neue Mühle' }, true, [list, diary, ...mailboxes]);
+    await remove('entfernen: Neue Mühle ist weg', { projekt: 'neue-muehle', bestaetigung: 'Neue Mühle' }, false);
+    release('werkbank', undefined);
+  }
+
   async hidden() {
     const sides = [['python', this.children[0]], ['rust', this.children[1]]];
     this.check('Schlüsselwerte: es wurden Werte verschickt', this.secrets.length >= 40, `${this.secrets.length}`);
@@ -982,6 +1130,7 @@ class Vergleich {
     await this.keys(good);
     await this.budgets(good);
     await this.changes(good);
+    await this.projects(good);
     await this.hidden();
   }
 

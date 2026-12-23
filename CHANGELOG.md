@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.55 (2026-12-23)
+
+- Projekte anlegen und entfernen: Ablauf, Fehlermeldungen und Grenzen (Projektanzahl, Bestätigung, laufende Aufträge) sind jetzt festgelegt.
+- Projekt neu gründen: Alle vier Gründungswege und Ideen verschiedener Länge werden gleich behandelt.
+- Projekt entfernen: Das Konto wird nur aus der Kasse des Prüfbenutzers gestrichen. Die Kopie im Seitenordner bleibt bestehen.
+
+## Unveröffentlicht
+
+- Der Vergleich zwischen Python und Rust deckt jetzt auch das Anlegen, Gründen und Entfernen von Projekten ab, samt Fehlerfällen wie doppeltem Repo, voller Projektliste, überschrittenem Gesamtbudget sowie Entfernen bei laufendem Auftrag oder offener Freigabe. Es gab keine Abweichung im Verhalten.
+- Neuer Test in `tests::server`, der diese Grenzen auf der Rust-Seite festhält.
+
 ## 0.1.54 (2026-12-23)
 
 - Behoben: Projektnamen, die als Liste oder Tafel eingegeben werden, werden jetzt wie bisher in Python-Form gespeichert, nicht mehr als JSON-Text.
