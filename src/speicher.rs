@@ -841,8 +841,54 @@ impl Projektliste {
             Some(JsonWert::Text(text)) => text.clone(),
             Some(JsonWert::Nichts) => "None".to_owned(),
             Some(JsonWert::Wahrheit(wahr)) => (if *wahr { "True" } else { "False" }).to_owned(),
+            Some(JsonWert::Liste(eintraege)) => format!("[{}]", eintraege.iter().map(Self::darstellung).collect::<Vec<_>>().join(", ")),
+            Some(JsonWert::Tafel(paare)) => {
+                let mut ohne_doppelte: Vec<(&str, &JsonWert)> = Vec::with_capacity(paare.len());
+                for (name, wert) in paare {
+                    match ohne_doppelte.iter_mut().find(|(bekannt, _)| bekannt == name) {
+                        Some(stelle) => stelle.1 = wert,
+                        None => ohne_doppelte.push((name, wert)),
+                    }
+                }
+                format!("{{{}}}", ohne_doppelte.iter().map(|(name, wert)| format!("{}: {}", Self::anfuehrung(name), Self::darstellung(wert))).collect::<Vec<_>>().join(", "))
+            }
             Some(anders) => JsonSchreiber::ZEILE.text(anders),
         }
+    }
+
+    pub(crate) fn darstellung(wert: &JsonWert) -> String {
+        match wert {
+            JsonWert::Text(text) => Self::anfuehrung(text),
+            innen => Self::wort(Some(innen)),
+        }
+    }
+
+    pub(crate) fn anfuehrung(text: &str) -> String {
+        let rahmen = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
+        let mut ergebnis = String::with_capacity(text.len() + 2);
+        ergebnis.push(rahmen);
+        for zeichen in text.chars() {
+            match zeichen {
+                '\\' => ergebnis.push_str("\\\\"),
+                '\n' => ergebnis.push_str("\\n"),
+                '\r' => ergebnis.push_str("\\r"),
+                '\t' => ergebnis.push_str("\\t"),
+                zeichen if zeichen == rahmen => {
+                    ergebnis.push('\\');
+                    ergebnis.push(zeichen);
+                }
+                zeichen if zeichen.is_control() => {
+                    let nummer = u32::from(zeichen);
+                    match nummer {
+                        0..=0xff => ergebnis.push_str(&format!("\\x{nummer:02x}")),
+                        _ => ergebnis.push_str(&format!("\\u{nummer:04x}")),
+                    }
+                }
+                zeichen => ergebnis.push(zeichen),
+            }
+        }
+        ergebnis.push(rahmen);
+        ergebnis
     }
 
     pub(crate) fn zahl(wert: &JsonWert) -> Option<f64> {

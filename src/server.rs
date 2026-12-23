@@ -5549,6 +5549,47 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        async fn projekt_aendern_schreibt_listen_und_tafeln_als_python_str() {
+            let post = annahme("projekt-aendern-darstellung");
+            for (titel, soll) in [
+                (r#"["abc"]"#, "['abc']"),
+                (r#"["it's"]"#, r#"["it's"]"#),
+                (r#"["a'b\"c"]"#, r#"['a\'b"c']"#),
+                (r#"["x\\y\nz"]"#, r"['x\\y\nz']"),
+                (r#"{"a": [1, true, null, 2.5], "a": "zwei", "b": {}}"#, "{'a': 'zwei', 'b': {}}"),
+                (r#"[1, false, null, 1.0, "ä"]"#, "[1, False, None, 1.0, 'ä']"),
+                (r#"["\u0001"]"#, r"['\x01']"),
+                (r#"true"#, "True"),
+                (r#"12345"#, "12345"),
+            ] {
+                let inhalt = format!(r#"{{"projekt": "beispiel", "titel": {titel}, "budget": 25}}"#);
+                assert_eq!(post.senden("/api/projekt/aendern", &inhalt).await, (StatusCode::OK, OK.to_owned()), "{inhalt}");
+                let projekte = liste(&post);
+                let eintrag = projekte.feld("projekte").and_then(|projekte| projekte.feld("beispiel")).expect("Eintrag");
+                assert_eq!(eintrag.feld("titel"), Some(&JsonWert::Text(soll.to_owned())), "{titel}");
+                assert!(
+                    post.tagebuch().last().is_some_and(|zeile| zeile.contains(&format!("geändert: {}, Budget", soll.replace('\\', "\\\\").replace('"', "\\\"")))),
+                    "{titel}: {:?}",
+                    post.tagebuch()
+                );
+            }
+            let inhalt = r#"{"projekt": "beispiel", "titel": "  [kein Python]  ", "budget": 25}"#;
+            assert_eq!(post.senden("/api/projekt/aendern", inhalt).await, (StatusCode::OK, OK.to_owned()));
+            let projekte = liste(&post);
+            assert_eq!(
+                projekte.feld("projekte").and_then(|projekte| projekte.feld("beispiel")).and_then(|eintrag| eintrag.feld("titel")),
+                Some(&JsonWert::Text("[kein Python]".to_owned())),
+                "Gegenprobe: ein Text bleibt ein Text"
+            );
+            let leer = r#"{"projekt": "beispiel", "titel": [], "budget": 25}"#;
+            assert_eq!(
+                post.senden("/api/projekt/aendern", leer).await,
+                (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Der Name ist 2 bis 40 Zeichen lang.")),
+                "leere Liste ist falsch wie in Python"
+            );
+        }
+
+        #[tokio::test]
         async fn budget_setzt_projekt_chat_und_teilung_wie_python() {
             let post = annahme("budget-konto");
             assert_eq!(post.senden("/api/budget", r#"{"konto": "beispiel", "budget": 30, "teilung": "monat"}"#).await, (StatusCode::OK, OK.to_owned()));

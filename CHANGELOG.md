@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.54 (2026-12-23)
+
+- Behoben: Projektnamen, die als Liste oder Tafel eingegeben werden, werden jetzt wie bisher in Python-Form gespeichert, nicht mehr als JSON-Text.
+- Tresor, Budget und Projektänderung verhalten sich in den Grenzfällen jetzt einheitlich, etwa bei Budgets um 10000 €, Reset-Tagen 28 und 29 und Teilungen bis zum Mindestbetrag von 1 $.
+- Die Tresor-, Budget- und Projektwege sind insgesamt neu geordnet und wurden in der Breite angeglichen.
+
 ## 0.1.53 (2026-12-23)
 
 - Die Schreibwege für Regeln (verbessern, übernehmen, verwerfen, speichern, auslagern, ordnen) verhalten sich auf dem Python- und dem Rust-Server jetzt gleich, auch bei veralteten, laufenden oder gescheiterten Vorschlägen.
@@ -15,6 +21,9 @@
 
 ## Unveröffentlicht
 
+- Der Vergleichstest prüft jetzt auch die Schreibwege von Tresor (`tresor.hineinlegen`), Kasse (`kasse.budget` für Projekt, Chat und Gesamtbudget) und Projektänderung (`projekt.aendern`), mit Grenzwerten (Tag 1 und 28, Budget 10000), Fehlerfällen und Dateiwirkung.
+- Der Test prüft außerdem, dass kein Schlüsselwert im Protokoll, im Tagebuch oder in einer Antwort einer der beiden Seiten steht.
+- Abweichung behoben: Ein Projektname, der als JSON-Liste oder -Tafel kommt, wird im Rust-Server wie in Python als `str()` gespeichert (`['abc']` statt `["abc"]`). Test in `tests::server` mit Gegenprobe.
 - Der Vergleichstest prüft jetzt auch die Schreibwege der Aufträge und Freigaben (`auftrag.geben`, `auftrag.abbrechen`, `auftrag.bauen`, `auftrag.verwerfen`, `freigabe.entscheiden`) auf beiden Seiten, mit Briefen, Tagebuch und Fehlerfällen.
 - Dabei fand er keine neue Abweichung im Verhalten der Wege. Rust schwärzt nur Werte im Tagebuch, die es vorher als Geheimnis kennt; Python kennt keine solche Liste.
 
