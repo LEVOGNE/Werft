@@ -96,8 +96,13 @@ Der Vergleichstest (`tests/vergleich.test.mjs`) legt Python und Rust je eine eig
 | Fund | Python | Rust vorher | Behoben | Regressionstest |
 | --- | --- | --- | --- | --- |
 | POST mit führendem `//` im Pfad (`//api/auftrag`) | `BaseHTTPRequestHandler` macht daraus `/api/auftrag` | 404 `not_found` | `Seite::annehmen` bereinigt den Pfad wie das Lesen (`src/server.rs`) | `tests::server::post_auf_unbekannten_und_noch_nicht_angeschlossenen_pfaden` (mit Gegenprobe, vorher erwartete der Test fälschlich 404) |
+| Neues Zertifikat beim Start der Seite | schreibt „Zertifikat der Seite erneuert“ als `system` ins Tagebuch (Fund im Dateivergleich, `/api/status` zeigte die Zeile nur bei Python) | schrieb nur ins Protokoll | `SeiteBefehl::zertifikat_pruefen` schreibt auch ins Tagebuch (`src/server.rs`) | `tests::server::neues_zertifikat_der_seite_steht_im_tagebuch_wie_in_python` (Gegenproben: gültiges Zertifikat und fremdes Heim schreiben nichts) |
 
 Weitere Abweichungen: keine; alle Ablehnungsfälle des Vergleichstests sind in Status, Inhalt und Köpfen gleich.
+
+### Dateivergleich der Schreibwege
+
+Nach jedem erfolgreichen POST (`Vergleich.write`) liest der Vergleichstest beide Bäume unter `srv/auftrag`, `srv/seite` und `srv/pruef/strecke` und vergleicht die geänderten Dateien: Namen, Inhalt nach Vereinheitlichung von `zeit` und neuen Kennungen, dazu Status, Inhalt und Köpfe der Antwort. Der Python-Starter läuft mit `HOME` im verschobenen `srv/seite`, Rust mit `HOME=/srv/seite`, damit beide ihr Tagebuch schreiben (vorher schrieb keiner). Stand: `anweisung.merken`, `anweisung.loeschen` (Kennung aus dem Beispiel und frisch gemerkte) und `ki.neu`: keine weitere Abweichung. Noch offen: die übrigen Schreibwege (Briefkästen für Aufträge, Regeln, Entscheidungen, Tresor, Projekt, Budget) und die Fehlerfälle mit Dateiwirkung.
 
 ## Offen
 
