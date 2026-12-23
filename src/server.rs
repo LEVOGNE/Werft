@@ -2521,11 +2521,13 @@ impl Annahme {
     const REGELN_MINDEST: usize = 20;
     const VORSCHAU: usize = 160;
 
+    fn tagebuch_fuer(ort: &Ort) -> Tagebuch {
+        let unter = |datei: &Path| ort.wurzel().join(datei.strip_prefix("/").unwrap_or(datei));
+        Tagebuch { ziel: ort.tagebuch().map(unter), quellen: Ort::TAGEBUECHER.iter().map(|(_, datei)| unter(Path::new(datei))).collect() }
+    }
+
     fn fuer(ort: &Ort) -> Self {
-        let wurzel = ort.wurzel().to_path_buf();
-        let unter = |datei: &Path| wurzel.join(datei.strip_prefix("/").unwrap_or(datei));
-        let tagebuch = Tagebuch { ziel: ort.tagebuch().map(unter), quellen: Ort::TAGEBUECHER.iter().map(|(_, datei)| unter(Path::new(datei))).collect() };
-        Self::mit(wurzel.clone(), tagebuch, Uhr::jetzt)
+        Self::mit(ort.wurzel().to_path_buf(), Self::tagebuch_fuer(ort), Uhr::jetzt)
     }
 
     fn mit(wurzel: PathBuf, tagebuch: Tagebuch, jetzt: fn() -> f64) -> Self {
@@ -4105,15 +4107,21 @@ impl SeiteBefehl {
         umgebung != Some(Self::OHNE_WERT)
     }
 
+    fn zertifikat_pruefen(ort: &Ort, zertifikat: &Zertifikat) -> Result<(), String> {
+        if zertifikat.sicherstellen().map_err(|fehler| format!("Zertifikat konnte nicht erneuert werden: {fehler}"))? {
+            Self::log("zertifikat", &[("ergebnis", "Zertifikat der Seite erneuert")]);
+            Annahme::tagebuch_fuer(ort).schreiben("system", "Zertifikat der Seite erneuert", "").map_err(|fehler| format!("Tagebuch nicht geschrieben: {fehler}"))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn run(args: &[String], _: &mut dyn io::Write) -> Result<i32, String> {
         if !args.is_empty() {
             return Err(Self::USAGE.into());
         }
         let ort = Ort::umgebung()?;
         let zertifikat = Zertifikat::fuer(&ort);
-        if zertifikat.sicherstellen().map_err(|fehler| format!("Zertifikat konnte nicht erneuert werden: {fehler}"))? {
-            Self::log("zertifikat", &[("ergebnis", "Zertifikat der Seite erneuert")]);
-        }
+        Self::zertifikat_pruefen(&ort, &zertifikat)?;
         let lage = Arc::new(Lage::fuer(&ort));
         let (ordner, fuer_status, fuer_chat) = (ort.seite(), lage.clone(), lage.clone());
         let einstellungen = Einstellungen::lesen(&ort.wurzel().join(Ort::EINSTELLUNGEN.trim_start_matches('/')));
@@ -6122,6 +6130,28 @@ pub(crate) mod tests {
             let fehler = SeiteBefehl::run(&["x".into()], &mut Vec::new()).expect_err("Argument");
             assert_eq!(fehler, "Aufruf: werft seite");
             assert!(Werft.broken().is_empty());
+        }
+
+        #[test]
+        fn neues_zertifikat_der_seite_steht_im_tagebuch_wie_in_python() {
+            let (wurzel, tls) = {
+                let (seite, tls) = aufbauen("server-zertifikat-tagebuch");
+                (seite.parent().expect("Wurzel").to_path_buf(), tls)
+            };
+            fs::create_dir_all(wurzel.join("srv/seite")).expect("Heim");
+            let ort = |heim: &str| Ort::aus(Some(heim.into()), None, PathBuf::from("/x")).expect("Ort").mit_wurzel(Some(wurzel.clone().into_os_string()));
+            let buch = wurzel.join("srv/seite/tagebuch.jsonl");
+            let zertifikat = Zertifikat::mit(tls.clone(), "127.0.0.1", Prozesse);
+            SeiteBefehl::zertifikat_pruefen(&ort("/srv/seite"), &zertifikat).expect("erneuern");
+            let text = fs::read_to_string(&buch).expect("Tagebuch");
+            assert_eq!(text.lines().count(), 1, "{text}");
+            assert!(text.contains(r#""art": "system""#) && text.contains(r#""text": "Zertifikat der Seite erneuert""#), "{text}");
+            SeiteBefehl::zertifikat_pruefen(&ort("/srv/seite"), &zertifikat).expect("gültig");
+            assert_eq!(fs::read_to_string(&buch).expect("Tagebuch"), text, "Gegenprobe: ein gültiges Zertifikat schreibt nichts");
+            fs::remove_file(tls.join("server.crt")).expect("löschen");
+            SeiteBefehl::zertifikat_pruefen(&ort("/srv/fremd"), &zertifikat).expect("ohne Tagebuch");
+            assert_eq!(fs::read_to_string(&buch).expect("Tagebuch"), text, "Gegenprobe: ohne Tagebuch des Heims bleibt die Datei unberührt");
+            fs::remove_dir_all(&wurzel).expect("aufräumen");
         }
 
         #[test]

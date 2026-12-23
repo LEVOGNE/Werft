@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -104,7 +104,7 @@ class Vergleich {
     const wrapper = join(this.temp, 'python-start.py');
     writeFileSync(wrapper, Vergleich.wrapper);
     mkdirSync(join(this.temp, 'python-tls'));
-    return this.start('python3', ['-B', wrapper, join(Vergleich.root, 'strecke', 'strecke.py'), join(this.temp, 'python-tls'), this.wurzel.python], { WERFT_PORT: String(Vergleich.pythonPort) }, 'Python-Seite');
+    return this.start('python3', ['-B', wrapper, join(Vergleich.root, 'strecke', 'strecke.py'), join(this.temp, 'python-tls'), this.wurzel.python], { WERFT_PORT: String(Vergleich.pythonPort), HOME: join(this.wurzel.python, 'srv', 'seite') }, 'Python-Seite');
   }
 
   startRust(program) {
@@ -114,7 +114,7 @@ class Vergleich {
     try { linkSync(program, copy); } catch { copyFileSync(program, copy); }
     symlinkSync(join(Vergleich.root, 'strecke', 'seite'), join(folder, 'seite'));
     mkdirSync(join(this.temp, 'rust-tls'));
-    return this.start(copy, ['seite'], { WERFT_PORT: String(Vergleich.rustPort), WERFT_TLS: join(this.temp, 'rust-tls'), WERFT_WURZEL: this.wurzel.rust, WERFT_OHNE_ANMELDUNG: 'nur-vergleichstest' }, 'Rust-Seite');
+    return this.start(copy, ['seite'], { HOME: '/srv/seite', WERFT_PORT: String(Vergleich.rustPort), WERFT_TLS: join(this.temp, 'rust-tls'), WERFT_WURZEL: this.wurzel.rust, WERFT_OHNE_ANMELDUNG: 'nur-vergleichstest' }, 'Rust-Seite');
   }
 
   paths() {
@@ -447,6 +447,82 @@ class Vergleich {
     this.check('Ablehnungen erreichen die tieferen Regeln (127.0.0.2 liegt im Heimnetz des Beispielbaums)', spoof && tief.status === 404, `Absender 127.0.0.2 ${spoof ? '' : 'nicht verfügbar, '}Status ${tief.status}`);
   }
 
+  static written = ['srv/auftrag', 'srv/seite', 'srv/pruef/strecke'];
+  static idPattern = /"id": "[0-9a-f]{10}"/g;
+  static timePattern = /"zeit": [0-9.]+/g;
+
+  capture(wurzel) {
+    const files = new Map();
+    const walk = (relative) => {
+      if (!existsSync(join(wurzel, relative))) return;
+      for (const entry of readdirSync(join(wurzel, relative), { withFileTypes: true })) {
+        const inner = `${relative}/${entry.name}`;
+        if (entry.isDirectory()) walk(inner);
+        else if (entry.isFile()) files.set(inner, readFileSync(join(wurzel, inner), 'utf8'));
+      }
+    };
+    for (const folder of Vergleich.written) walk(folder);
+    return files;
+  }
+
+  known() {
+    this.base ??= new Set([...this.capture(join(Vergleich.root, 'tests', 'beispiele', 'lage', 'wurzel')).values()].flatMap((text) => text.match(Vergleich.idPattern) ?? []));
+    return this.base;
+  }
+
+  unifyText(text, known, wurzel = '') {
+    const plain = wurzel ? text.replaceAll(wurzel, '<wurzel>') : text;
+    return plain.replace(Vergleich.timePattern, '"zeit": "~"').replace(Vergleich.idPattern, (match) => (known.has(match) ? match : '"id": "<neu>"'));
+  }
+
+  changed(before, after, wurzel) {
+    const known = this.known();
+    const result = {};
+    for (const [path, text] of [...after.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      if (before.get(path) !== text) result[path] = this.unifyText(text, known, wurzel);
+    }
+    for (const path of [...before.keys()].sort()) if (!after.has(path)) result[path] = null;
+    return result;
+  }
+
+  async write(label, path, headers, body) {
+    const sides = [['python', Vergleich.pythonPort], ['rust', Vergleich.rustPort]];
+    const before = Object.fromEntries(sides.map(([side]) => [side, this.capture(this.wurzel[side])]));
+    const answers = {};
+    for (const [side, port] of sides) answers[side] = await this.post(port, path, headers, body, '127.0.0.2');
+    const name = `Schreibweg ${path} (${label})`;
+    const { python, rust } = answers;
+    this.check(`${name}: beide Seiten antworten`, !python.error && !rust.error, `Python ${python.error}, Rust ${rust.error}`);
+    if (python.error || rust.error) return { answers };
+    const text = Object.fromEntries(sides.map(([side]) => [side, this.unifyText(answers[side].body.toString(), this.known())]));
+    this.check(`${name}: Status`, python.status === rust.status, `Python ${python.status}, Rust ${rust.status}`);
+    this.check(`${name}: Inhalt`, text.python === text.rust, `\n  Python ${text.python}\n  Rust   ${text.rust}`);
+    const heads = Object.fromEntries(sides.map(([side]) => [side, JSON.stringify(this.visible(answers[side].headers)).replace(/"content-length":"[0-9]+",?/, '')]));
+    this.check(`${name}: Köpfe`, heads.python === heads.rust, `\n  Python ${heads.python}\n  Rust   ${heads.rust}`);
+    const files = Object.fromEntries(sides.map(([side]) => [side, this.changed(before[side], this.capture(this.wurzel[side]), this.wurzel[side])]));
+    const names = new Set([...Object.keys(files.python), ...Object.keys(files.rust)]);
+    this.check(`${name}: geänderte Dateien`, JSON.stringify(Object.keys(files.python)) === JSON.stringify(Object.keys(files.rust)), `\n  Python ${Object.keys(files.python)}\n  Rust   ${Object.keys(files.rust)}`);
+    for (const file of names) this.check(`${name}: Datei ${file}`, files.python[file] === files.rust[file], `\n  Python ${JSON.stringify(files.python[file])}\n  Rust   ${JSON.stringify(files.rust[file])}`);
+    return { answers, files };
+  }
+
+  async writes() {
+    const good = { origin: this.origin(), 'content-type': 'application/json' };
+    const first = await this.write('merken', '/api/anweisung', good, '{"text": "  Immer Tests schreiben  "}');
+    const rustFiles = Object.keys(first.files?.rust ?? {});
+    this.check('Schreibweg merken: Anweisungen und Tagebuch geändert', rustFiles.includes('srv/seite/anweisungen.json') && rustFiles.includes('srv/seite/tagebuch.jsonl'), rustFiles.join(', '));
+    await this.write('löschen, vorhandene Kennung', '/api/anweisung/loeschen', good, '{"id": "a1b2c3d4e5"}');
+    for (const side of ['python', 'rust']) {
+      const port = side === 'python' ? Vergleich.pythonPort : Vergleich.rustPort;
+      const id = JSON.parse(first.answers[side].body.toString()).id;
+      const before = this.capture(this.wurzel[side]);
+      const answer = await this.post(port, '/api/anweisung/loeschen', good, JSON.stringify({ id }), '127.0.0.2');
+      const after = this.changed(before, this.capture(this.wurzel[side]), this.wurzel[side]);
+      this.check(`Schreibweg anweisung.loeschen (eben gemerkte Kennung, ${side})`, answer.status === 200 && after['srv/seite/anweisungen.json'] !== undefined && !after['srv/seite/anweisungen.json'].includes(id), `${answer.status}`);
+    }
+    await this.write('neues Gespräch', '/api/chat/neu', good, '{}');
+  }
+
   contract() {
     return new Promise((done) => {
       const child = spawn(process.execPath, [join(Vergleich.root, 'tests', 'vertrag.test.mjs'), `https://127.0.0.1:${Vergleich.rustPort}`, 'seite'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, VERTRAG_SPUR: '1', NODE_TLS_REJECT_UNAUTHORIZED: '0' } });
@@ -470,6 +546,7 @@ class Vergleich {
       await this.status();
       await this.liveChannel();
       await this.rejections();
+      await this.writes();
       const vertrag = await this.contract();
       this.check('Vertragstest, Teil Seite, gegen die Rust-Seite', vertrag.status === 0, vertrag.output.split('\n').slice(-12).join('\n'));
       const index = await this.fetch(Vergleich.rustPort, true, 'GET', '/');

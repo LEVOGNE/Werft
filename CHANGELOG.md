@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.51 (2026-12-23)
+
+- Der Rust-Server schreibt beim Start „Zertifikat der Seite erneuert“ jetzt ins Tagebuch, wie der Python-Server.
+- Dadurch erscheint der Eintrag auch in `/api/status` der Rust-Version.
+- Bei den einfachen Schreibwegen (Anweisungen merken und löschen, KI neu) schreiben beide Server jetzt dieselben Dateien und Einträge.
+
 ## 0.1.50 (2026-12-23)
 
 - Die Einstellungen liegen jetzt im Wurzelverzeichnis unter `etc/werft/einstellungen.json`, und `WERFT_WURZEL` bestimmt auch ihren Ort.
