@@ -445,7 +445,12 @@ class Vergleich {
       this.check(`${name}: Content-Length stimmt`, Number(rust.headers['content-length']) === rust.body.length);
     }
     const oversize = [await this.post(Vergleich.pythonPort, '/api/auftrag', good, big, '127.0.0.2'), await this.post(Vergleich.rustPort, '/api/auftrag', good, big, '127.0.0.2')];
-    this.check('POST über 131072 Bytes: 413 oder abgebrochene Verbindung auf beiden Seiten', oversize.every((answer) => answer.status === 413 || answer.status === 403 || answer.error), oversize.map((answer) => answer.status ?? answer.error).join(', '));
+    this.check('POST über 131072 Bytes: beide Seiten antworten', oversize.every((answer) => !answer.error), oversize.map((answer) => answer.status ?? answer.error).join(', '));
+    if (oversize.every((answer) => !answer.error)) {
+      this.check('POST über 131072 Bytes: Status 413 auf beiden Seiten', oversize.every((answer) => answer.status === 413), oversize.map((answer) => answer.status).join(', '));
+      this.check('POST über 131072 Bytes: gleicher Inhalt', oversize[0].body.equals(oversize[1].body), `\n  Python ${oversize[0].body}\n  Rust   ${oversize[1].body}`);
+      this.check('POST über 131072 Bytes: gleiche Köpfe', JSON.stringify(this.visible(oversize[0].headers)) === JSON.stringify(this.visible(oversize[1].headers)));
+    }
     const tief = await this.post(Vergleich.pythonPort, '/api/gibtsnicht', good, '{}', '127.0.0.2');
     this.check('Ablehnungen erreichen die tieferen Regeln (127.0.0.2 liegt im Heimnetz des Beispielbaums)', spoof && tief.status === 404, `Absender 127.0.0.2 ${spoof ? '' : 'nicht verfügbar, '}Status ${tief.status}`);
   }
@@ -1131,7 +1136,220 @@ class Vergleich {
     await this.budgets(good);
     await this.changes(good);
     await this.projects(good);
+    await this.refusals();
     await this.hidden();
+    await this.methods();
+    await this.framing();
+  }
+
+  raw(port, bytes, from, close) {
+    return new Promise((done) => {
+      const chunks = [];
+      let finished = false;
+      const finish = (extra) => { if (!finished) { finished = true; done({ data: Buffer.concat(chunks), ...extra }); } };
+      const socket = tls.connect({ host: '127.0.0.1', port, rejectUnauthorized: false, localAddress: from });
+      socket.setTimeout(10000, () => { socket.destroy(); finish({ timeout: true }); });
+      socket.on('secureConnect', () => (close ? socket.end(bytes) : socket.write(bytes)));
+      socket.on('data', (chunk) => chunks.push(chunk));
+      socket.on('error', (error) => finish({ error: error.code ?? error.message }));
+      socket.on('close', () => finish({}));
+    });
+  }
+
+  responses(data) {
+    const list = [];
+    let rest = data;
+    while (rest.length) {
+      const end = rest.indexOf('\r\n\r\n');
+      if (end < 0) { list.push({ broken: rest.toString('latin1') }); break; }
+      const lines = rest.subarray(0, end).toString('latin1').split('\r\n');
+      const headers = {};
+      for (const line of lines.slice(1)) {
+        const colon = line.indexOf(':');
+        headers[line.slice(0, colon).toLowerCase()] = line.slice(colon + 1).trim();
+      }
+      const status = Number(lines[0].split(' ')[1]);
+      const length = headers['content-length'] === undefined ? rest.length - end - 4 : Number(headers['content-length']);
+      list.push({ status, headers: this.visible(headers), body: rest.subarray(end + 4, end + 4 + length).toString('latin1') });
+      rest = rest.subarray(end + 4 + length);
+    }
+    return list;
+  }
+
+  request(method, path, headers, body = Buffer.alloc(0), length = body.length) {
+    const lines = [`${method} ${path} HTTP/1.1`, 'Host: vergleich', 'Connection: close'];
+    for (const [name, value] of Object.entries(headers)) lines.push(`${name}: ${value}`);
+    if (length !== null) lines.push(`Content-Length: ${length}`);
+    return Buffer.concat([Buffer.from(`${lines.join('\r\n')}\r\n\r\n`, 'latin1'), Buffer.from(body)]);
+  }
+
+  async protocolCase(label, bytes, from = '127.0.0.2', close = false, known = null) {
+    const sides = [['python', Vergleich.pythonPort], ['rust', Vergleich.rustPort]];
+    const result = {};
+    const before = Object.fromEntries(sides.map(([side]) => [side, this.capture(this.wurzel[side])]));
+    for (const [side, port] of sides) {
+      let answer = await this.raw(port, bytes, from, close);
+      if (answer.error === 'EADDRNOTAVAIL') answer = await this.raw(port, bytes, undefined, close);
+      result[side] = answer;
+    }
+    const name = `Protokoll ${label}`;
+    const files = Object.fromEntries(sides.map(([side]) => [side, this.changed(before[side], this.capture(this.wurzel[side]), this.wurzel[side])]));
+    for (const file of new Set([...Object.keys(files.python), ...Object.keys(files.rust)])) this.check(`${name}: Datei ${file}`, files.python[file] === files.rust[file], this.firstDifference(files.python[file], files.rust[file]));
+    result.files = files;
+    const { python, rust } = result;
+    this.check(`${name}: beide Seiten antworten ohne Fehler und Zeitüberschreitung`, !python.error && !rust.error && !python.timeout && !rust.timeout, `Python ${python.error ?? python.timeout}, Rust ${rust.error ?? rust.timeout}`);
+    if (python.error || rust.error || python.timeout || rust.timeout) return result;
+    const left = this.responses(python.data);
+    const right = this.responses(rust.data);
+    if (known) {
+      this.check(`${name}: bewusste Abweichung bleibt wie festgehalten (Python ${known.python}, Rust ${known.rust})`, left.length === 1 && right.length === 1 && left[0].status === known.python && right[0].status === known.rust, `Python ${left.map((answer) => answer.status)}, Rust ${right.map((answer) => answer.status)}`);
+      return result;
+    }
+    this.check(`${name}: Anzahl der Antworten`, left.length === right.length, `Python ${left.length}, Rust ${right.length}`);
+    for (let index = 0; index < Math.min(left.length, right.length); index += 1) {
+      this.check(`${name}: Status`, left[index].status === right[index].status, `Python ${left[index].status}, Rust ${right[index].status}`);
+      this.check(`${name}: Köpfe`, JSON.stringify(left[index].headers) === JSON.stringify(right[index].headers), `\n  Python ${JSON.stringify(left[index].headers)}\n  Rust   ${JSON.stringify(right[index].headers)}`);
+      this.check(`${name}: Inhalt`, left[index].body === right[index].body, `\n  Python ${left[index].body}\n  Rust   ${right[index].body}`);
+    }
+    result.parsed = { python: left, rust: right };
+    return result;
+  }
+
+  async methods() {
+    const origin = this.origin();
+    const good = { Origin: origin, 'Content-Type': 'application/json' };
+    const paths = ['/', '/index.html', '/app.js', '/styles.css', '/manifest.webmanifest', '/tower-ca.crt', '/fehlt.css', '/kunden/42', '/api', '/api/', '/api/status', '/api/live', '/api/gibtsnicht', '/api/auftrag', '/api/chat/neu', '/api/bericht/beispiel-20261209-101010', '/api/auftrag?x=1'];
+    for (const method of ['PUT', 'DELETE', 'OPTIONS', 'PATCH', 'TRACE', 'CONNECT', 'FOO']) {
+      for (const path of paths) {
+        const result = await this.protocolCase(`${method} ${path}`, this.request(method, path, {}, Buffer.alloc(0), method === 'PUT' || method === 'PATCH' ? 0 : null));
+        const rust = result.parsed?.rust?.[0];
+        if (rust && path === '/api/live') this.check(`Protokoll ${method} ${path}: kein Live-Kanal`, rust.headers['content-type'] !== 'text/event-stream');
+      }
+    }
+    for (const method of ['PUT', 'DELETE', 'OPTIONS', 'PATCH']) {
+      for (const path of ['/api/auftrag', '/api/anweisung', '/app.js', '/gibtsnicht']) {
+        await this.protocolCase(`${method} ${path} mit JSON, aus dem Heimnetz`, this.request(method, path, good, Buffer.from('{"text": "Immer Tests schreiben"}')));
+        await this.protocolCase(`${method} ${path} mit JSON, vom Tower`, this.request(method, path, good, Buffer.from('{}')), '127.0.0.1');
+        await this.protocolCase(`${method} ${path} mit fremder Herkunft`, this.request(method, path, { Origin: 'https://fremd.example', 'Content-Type': 'application/json' }, Buffer.from('{}')));
+      }
+    }
+    for (const method of ['PUT', 'DELETE', 'OPTIONS', 'PATCH']) {
+      const before = Object.fromEntries([['python', this.wurzel.python], ['rust', this.wurzel.rust]].map(([side, wurzel]) => [side, this.capture(wurzel)]));
+      await this.protocolCase(`${method} /api/anweisung ohne Dateiwirkung`, this.request(method, '/api/anweisung', good, Buffer.from('{"text": "Diese Anweisung darf nicht entstehen"}')));
+      for (const side of ['python', 'rust']) {
+        const changes = this.changed(before[side], this.capture(this.wurzel[side]), this.wurzel[side]);
+        this.check(`Protokoll ${method} /api/anweisung: ${side} schreibt nichts`, Object.keys(changes).length === 0, Object.keys(changes).join(', '));
+      }
+    }
+  }
+
+  static deliberate = {
+    'Content-Length keine Zahl': { python: 413, rust: 400 },
+    'Content-Length negativ': { python: 413, rust: 400 },
+    'Content-Length mit Plus': { python: 422, rust: 400 },
+    'Content-Length mit Unterstrich': { python: 422, rust: 400 },
+    'Content-Length riesig': { python: 413, rust: 400 },
+    'Content-Length zu groß, Verbindung bricht ab': { python: 422, rust: 400 },
+    'Content-Length 131072, nur ein Teil': { python: 422, rust: 400 },
+    'Ersatzzeichen als UTF-8': { python: 422, rust: 400 },
+    'einzelnes Ersatzzeichen als Escape': { python: 422, rust: 400 }
+  };
+
+  async framing() {
+    const origin = this.origin();
+    const good = { Origin: origin, 'Content-Type': 'application/json' };
+    const path = '/api/moment';
+    const pad = (size) => {
+      const head = '{"projekt": "fremd", "fuell": "';
+      const tail = '"}';
+      return Buffer.from(head + 'f'.repeat(size - head.length - tail.length) + tail);
+    };
+    const exact = pad(131072);
+    const over = pad(131073);
+    this.check('Rahmen: Füllung hat genau 131072 und 131073 Bytes', exact.length === 131072 && over.length === 131073);
+    const body = Buffer.from('{"projekt": "fremd"}');
+    const cases = [
+      ['Content-Length fehlt', this.request('POST', path, good, body, null)],
+      ['Content-Length 0 mit Inhalt', this.request('POST', path, good, body, 0)],
+      ['Content-Length 0 ohne Inhalt', this.request('POST', path, good, Buffer.alloc(0), 0)],
+      ['Content-Length keine Zahl', this.request('POST', path, good, body, 'abc')],
+      ['Content-Length negativ', this.request('POST', path, good, body, -5)],
+      ['Content-Length mit Plus', this.request('POST', path, good, body, `+${body.length}`)],
+      ['Content-Length mit Leerraum', this.request('POST', path, good, body, ` ${body.length} `)],
+      ['Content-Length mit Unterstrich', this.request('POST', path, good, body, '2_0')],
+      ['Content-Length mit führender Null', this.request('POST', path, good, body, `0${body.length}`)],
+      ['Content-Length riesig', this.request('POST', path, good, body, '99999999999999999999999')],
+      ['Content-Length zu klein', this.request('POST', path, good, body, 5)],
+      ['Content-Length zu klein, Rest ergibt gültiges JSON', this.request('POST', path, good, Buffer.from('{}xxxxxxxxxxxxxxxx'), 2)],
+      ['Content-Length zu groß, Verbindung bricht ab', this.request('POST', path, good, body, body.length + 50), true],
+      ['Content-Length 131073 ohne Inhalt', this.request('POST', path, good, Buffer.alloc(0), 131073)],
+      ['Content-Length 131072 ohne Inhalt', this.request('POST', path, good, Buffer.alloc(0), 131072), true],
+      ['Content-Length 131072, nur ein Teil', this.request('POST', path, good, body, 131072), true],
+      ['genau 131072 Bytes', this.request('POST', path, good, exact)],
+      ['131073 Bytes', this.request('POST', path, good, over)],
+      ['131073 Bytes, Auftrag', this.request('POST', '/api/auftrag', good, over)],
+      ['131072 Bytes, Auftrag', this.request('POST', '/api/auftrag', good, exact)],
+      ['131073 Bytes, unbekannter Pfad', this.request('POST', '/api/gibtsnicht', good, over)],
+      ['131073 Bytes, fremde Herkunft', this.request('POST', path, { Origin: 'https://fremd.example', 'Content-Type': 'application/json' }, over)],
+      ['131073 Bytes, ohne Inhaltstyp', this.request('POST', path, { Origin: origin }, over)],
+      ['Transfer-Encoding chunked ohne Content-Length', this.request('POST', path, { ...good, 'Transfer-Encoding': 'chunked' }, Buffer.from(`${body.length.toString(16)}\r\n${body}\r\n0\r\n\r\n`), null)],
+      ['Inhalt mit Byte-Order-Mark', this.request('POST', path, good, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]))],
+      ['Byte-Order-Mark allein', this.request('POST', path, good, Buffer.from([0xef, 0xbb, 0xbf]))],
+      ['UTF-16 mit Byte-Order-Mark', this.request('POST', path, good, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('{"projekt": "fremd"}', 'utf16le')]))],
+      ['UTF-16 ohne Byte-Order-Mark', this.request('POST', path, good, Buffer.from('{"projekt": "fremd"}', 'utf16le'))],
+      ['ungültiges UTF-8 in einem Wert', this.request('POST', path, good, Buffer.concat([Buffer.from('{"projekt": "'), Buffer.from([0xff, 0xfe]), Buffer.from('"}')]))],
+      ['ungültiges UTF-8 in einem Schlüssel', this.request('POST', path, good, Buffer.concat([Buffer.from('{"'), Buffer.from([0xc3]), Buffer.from('": 1}')]))],
+      ['abgeschnittenes UTF-8 am Ende', this.request('POST', path, good, Buffer.concat([Buffer.from('{"projekt": "fremd"} '), Buffer.from([0xe2, 0x82])]))],
+      ['Überlang kodiertes UTF-8', this.request('POST', path, good, Buffer.concat([Buffer.from('{"projekt": "'), Buffer.from([0xc0, 0x80]), Buffer.from('"}')]))],
+      ['Ersatzzeichen als UTF-8', this.request('POST', path, good, Buffer.concat([Buffer.from('{"projekt": "'), Buffer.from([0xed, 0xa0, 0x80]), Buffer.from('"}')]))],
+      ['gültiges UTF-8 mit Umlauten und Emoji', this.request('POST', path, good, Buffer.from('{"projekt": "fremd Ölmühle 😀"}'))],
+      ['einzelnes Ersatzzeichen als Escape', this.request('POST', path, good, Buffer.from('{"projekt": "\\ud800"}'))],
+      ['doppelte Schlüssel, letzter gilt', this.request('POST', path, good, Buffer.from('{"projekt": "fremd", "projekt": "beispiel"}'))],
+      ['doppelte Schlüssel, erster wäre gültig', this.request('POST', path, good, Buffer.from('{"projekt": "beispiel", "projekt": "fremd"}'))],
+      ['doppelter Schlüssel mit Escape', this.request('POST', path, good, Buffer.from('{"projekt": "beispiel", "proje\\u006bt": "fremd"}'))],
+      ['NaN als Wert', this.request('POST', path, good, Buffer.from('{"projekt": NaN}'))],
+      ['Leerraum um das Objekt', this.request('POST', path, good, Buffer.from(' \n\t{"projekt": "fremd"}\r\n '))],
+      ['zwei Objekte hintereinander', this.request('POST', path, good, Buffer.from('{}{}'))],
+      ['Komma am Ende', this.request('POST', path, good, Buffer.from('{"projekt": "fremd",}'))],
+      ['NUL im Inhalt', this.request('POST', path, good, Buffer.from('{"projekt": "a\u0000b"}'))],
+      ['Steuerzeichen in einem Text', this.request('POST', path, good, Buffer.from('{"projekt": "a\nb"}'))]
+    ];
+    for (const [label, bytes, close, known] of cases) await this.protocolCase(label, bytes, '127.0.0.2', close === true, known ?? Vergleich.deliberate[label] ?? null);
+  }
+
+  async refusals() {
+    const good = { origin: this.origin(), 'content-type': 'application/json' };
+    const reply = (label, path, result) => {
+      const rust = result.answers?.rust;
+      if (!rust || rust.error) return;
+      this.check(`Schreibweg ${path} (${label}): 503 mit Code ki`, rust.status === 503 && JSON.parse(rust.body.toString()).error?.code === 'ki', `${rust.status} ${rust.body}`);
+      this.check(`Schreibweg ${path} (${label}): ohne Dateiwirkung`, Object.keys(result.files?.rust ?? {}).length === 0, Object.keys(result.files?.rust ?? {}).join(', '));
+    };
+    const key = 'srv/pruef/.config/pruef/anthropic-key';
+    const month = new Date().toISOString().slice(0, 7);
+    this.restore(200);
+    for (const file of ['srv/pruef/strecke/ki-kasse.json', 'srv/seite/ki-kasse.json']) this.patch(file, (data) => { data.monat = month; });
+    const asks = [
+      ['Frage', '/api/chat', JSON.stringify({ text: 'Was läuft gerade?' })],
+      ['Frage mit Umlauten', '/api/chat', JSON.stringify({ text: 'Wie viel kostet die Ölmühle?' })],
+      ['Frage mit 2000 Zeichen', '/api/chat', JSON.stringify({ text: 'f'.repeat(2000) })],
+      ['Regelhilfe', '/api/regeln/helfer', JSON.stringify({ projekt: 'beispiel', text: 'Neue Regel bitte' })],
+      ['Regelhilfe mit Verlauf', '/api/regeln/helfer', JSON.stringify({ projekt: 'beispiel', text: 'Neue Regel bitte', verlauf: [{ wer: 'du', text: 'Hallo' }, 'kein Objekt', { wer: 'ki' }] })],
+      ['Regelhilfe mit 1000 Zeichen', '/api/regeln/helfer', JSON.stringify({ projekt: 'beispiel', text: 'r'.repeat(1000) })],
+      ['Regelhilfe für das zweite Projekt', '/api/regeln/helfer', JSON.stringify({ projekt: 'oelmuehle', text: 'Neue Regel bitte' })]
+    ];
+    this.patch('srv/seite/projekte.json', (data) => { data.gesamt_budget = 1; });
+    for (const [label, path, body] of asks) reply(`Kasse gesperrt, ${label}`, path, await this.write(`Kasse gesperrt, ${label}`, path, good, body));
+    this.restore(200);
+    for (const side of ['python', 'rust']) rmSync(join(this.wurzel[side], key));
+    for (const [label, path, body] of asks) reply(`ohne Schlüssel, ${label}`, path, await this.write(`ohne Schlüssel, ${label}`, path, good, body));
+    this.patch('srv/seite/projekte.json', (data) => { data.gesamt_budget = 1; });
+    for (const [label, path, body] of [asks[0], asks[3]]) reply(`ohne Schlüssel und gesperrt, ${label}`, path, await this.write(`ohne Schlüssel und gesperrt, ${label}`, path, good, body));
+    this.restore(200);
+    for (const side of ['python', 'rust']) {
+      mkdirSync(dirname(join(this.wurzel[side], key)), { recursive: true });
+      writeFileSync(join(this.wurzel[side], key), 'sk-ant-vergleich\n');
+    }
   }
 
   contract() {

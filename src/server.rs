@@ -2393,7 +2393,7 @@ impl Herkunft {
                 return Err(unlesbar());
             }
         };
-        match JsonLeser::lesen(&roh) {
+        match JsonLeser::lesen_anfrage(&roh) {
             Ok(daten @ JsonWert::Tafel(_)) => Ok(daten),
             _ => Err(unlesbar()),
         }
@@ -3961,6 +3961,26 @@ impl Seitenanfrage {
         ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
     ];
 
+    const FEHLERSEITE: &'static str = "<!DOCTYPE HTML>\n<html lang=\"en\">\n    <head>\n        <meta charset=\"utf-8\">\n        <style type=\"text/css\">\n            :root {\n                color-scheme: light dark;\n            }\n        </style>\n        <title>Error response</title>\n    </head>\n    <body>\n        <h1>Error response</h1>\n        <p>Error code: 501</p>\n        <p>Message: {nachricht}.</p>\n        <p>Error code explanation: 501 - Server does not support this operation.</p>\n    </body>\n</html>\n";
+
+    fn unterstuetzt(methode: &Method) -> bool {
+        matches!(*methode, Method::GET | Method::HEAD | Method::POST)
+    }
+
+    fn nicht_unterstuetzt(methode: &Method) -> Response {
+        let name = methode.as_str();
+        let darstellung = if name.contains('\'') { format!("\"{name}\"") } else { format!("'{name}'") };
+        let nachricht = format!("Unsupported method ({darstellung})").replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let inhalt = Self::FEHLERSEITE.replace("{nachricht}", &nachricht);
+        let laenge = inhalt.len();
+        let mut antwort = Response::new(Body::from(inhalt));
+        *antwort.status_mut() = StatusCode::NOT_IMPLEMENTED;
+        let kopf = antwort.headers_mut();
+        kopf.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html;charset=utf-8"));
+        kopf.insert(header::CONTENT_LENGTH, HeaderValue::from(laenge));
+        antwort
+    }
+
     fn senden(methode: &Method, (status, typ, inhalt, cache): Teile) -> Response {
         let laenge = inhalt.len();
         let mut antwort = Response::new(if *methode == Method::HEAD { Body::empty() } else { Body::from(inhalt) });
@@ -4014,7 +4034,7 @@ impl Seitenanfrage {
         let pfad = request.uri().path().to_string();
         let mut antwort = next.run(request).await;
         let kopf = antwort.headers_mut();
-        for (name, wert) in Self::KOPF {
+        for (name, wert) in Self::KOPF.iter().filter(|_| Self::unterstuetzt(&methode)) {
             kopf.insert(HeaderName::from_static(name), HeaderValue::from_static(wert));
         }
         kopf.insert(header::SERVER, HeaderValue::from_static(Self::SERVER));
@@ -4050,6 +4070,9 @@ impl Bedienung {
         if *request.method() == Method::POST && seite.angenommen() {
             let adresse = Seitenanfrage::adresse(&request);
             return Seitenanfrage::zustellen(&Method::POST, seite.annehmen(request, &adresse).await);
+        }
+        if !Seitenanfrage::unterstuetzt(request.method()) {
+            return Seitenanfrage::nicht_unterstuetzt(request.method());
         }
         let teile = seite.ausliefern(request.method(), request.uri().path()).await;
         Seitenanfrage::senden(request.method(), teile)
@@ -4611,12 +4634,21 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn andere_methoden_werden_nicht_ausgeliefert() {
             let (router, _, _) = router("server-methoden");
-            for methode in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH, Method::OPTIONS] {
+            let (status, kopf, koerper) = holen(&router, Method::POST, "/app.js").await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+            assert!(String::from_utf8_lossy(&koerper).contains(r#""code": "not_implemented""#));
+            assert_eq!(wert(&kopf, "cache-control"), "no-store");
+            sicherheitskoepfe(&kopf);
+            for methode in [Method::PUT, Method::DELETE, Method::PATCH, Method::OPTIONS, Method::TRACE] {
                 let (status, kopf, koerper) = holen(&router, methode.clone(), "/app.js").await;
                 assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{methode}");
-                assert!(String::from_utf8_lossy(&koerper).contains(r#""code": "not_implemented""#), "{methode}");
-                assert_eq!(wert(&kopf, "cache-control"), "no-store");
-                sicherheitskoepfe(&kopf);
+                assert_eq!(wert(&kopf, "content-type"), "text/html;charset=utf-8", "{methode}");
+                assert_eq!(wert(&kopf, "content-length"), koerper.len().to_string(), "{methode}");
+                assert!(String::from_utf8_lossy(&koerper).contains(&format!("<p>Message: Unsupported method ('{methode}').</p>")), "{methode}");
+                assert!(!String::from_utf8_lossy(&koerper).contains("not_implemented"), "{methode}");
+                for name in ["cache-control", "content-security-policy", "strict-transport-security", "x-content-type-options", "x-frame-options"] {
+                    assert!(kopf.get(name).is_none(), "{methode}: {name}");
+                }
             }
         }
 
@@ -4666,12 +4698,12 @@ pub(crate) mod tests {
         }
 
         impl Postfach {
-            async fn roh(&self, pfad: &str, adresse: Option<&str>, kopf: &[(&str, &str)], inhalt: &str) -> (StatusCode, HeaderMap, String) {
+            async fn roh(&self, pfad: &str, adresse: Option<&str>, kopf: &[(&str, &str)], inhalt: impl AsRef<[u8]>) -> (StatusCode, HeaderMap, String) {
                 let mut anfrage = Request::builder().method(Method::POST).uri(pfad);
                 for (name, wert) in kopf {
                     anfrage = anfrage.header(*name, *wert);
                 }
-                let mut anfrage = anfrage.body(Body::from(inhalt.to_owned())).expect("Anfrage");
+                let mut anfrage = anfrage.body(Body::from(inhalt.as_ref().to_vec())).expect("Anfrage");
                 if let Some(adresse) = adresse {
                     anfrage.extensions_mut().insert(ConnectInfo(SocketAddr::new(adresse.parse().expect("Adresse"), 50_000)));
                 }
@@ -4680,8 +4712,8 @@ pub(crate) mod tests {
                 (kopf.status, kopf.headers, String::from_utf8(koerper.collect().await.expect("Körper").to_bytes().to_vec()).expect("UTF-8"))
             }
 
-            async fn von(&self, adresse: &str, pfad: &str, inhalt: &str) -> (StatusCode, String) {
-                let laenge = inhalt.len().to_string();
+            async fn von(&self, adresse: &str, pfad: &str, inhalt: impl AsRef<[u8]>) -> (StatusCode, String) {
+                let laenge = inhalt.as_ref().len().to_string();
                 let kopf = [("origin", HERKUNFT), ("content-type", "application/json"), ("content-length", laenge.as_str())];
                 let (status, antwort_kopf, text) = self.roh(pfad, Some(adresse), &kopf, inhalt).await;
                 sicherheitskoepfe(&antwort_kopf);
@@ -4690,7 +4722,7 @@ pub(crate) mod tests {
                 (status, text)
             }
 
-            async fn senden(&self, pfad: &str, inhalt: &str) -> (StatusCode, String) {
+            async fn senden(&self, pfad: &str, inhalt: impl AsRef<[u8]>) -> (StatusCode, String) {
                 self.von(HEIMNETZ, pfad, inhalt).await
             }
 
@@ -4942,6 +4974,68 @@ pub(crate) mod tests {
             assert!(post.briefe("srv/auftrag/wunsch").is_empty());
             assert_eq!(post.senden("/api/moment", "{}").await, (StatusCode::UNPROCESSABLE_ENTITY, fehler("invalid", "Dieses Projekt gibt es nicht.")));
             assert_eq!(post.senden("/api/moment", "{\"projekt\": \"beispiel\", \"projekt\": \"fremd\"}").await.0, StatusCode::UNPROCESSABLE_ENTITY, "letzter Wert gewinnt wie in Python");
+        }
+
+        #[tokio::test]
+        async fn post_liest_die_kodierungen_wie_json_loads_von_python() {
+            let post = annahme("post-kodierung");
+            let text = r#"{"projekt": "beispiel", "text": "Ölmühle"}"#;
+            let utf16 = |gross: bool, mit_bom: bool| {
+                let mut bytes: Vec<u8> = match (mit_bom, gross) {
+                    (false, _) => Vec::new(),
+                    (true, true) => vec![0xfe, 0xff],
+                    (true, false) => vec![0xff, 0xfe],
+                };
+                for einheit in text.encode_utf16() {
+                    bytes.extend(if gross { einheit.to_be_bytes() } else { einheit.to_le_bytes() });
+                }
+                bytes
+            };
+            let utf32 = |gross: bool, mit_bom: bool| {
+                let mut bytes: Vec<u8> = match (mit_bom, gross) {
+                    (false, _) => Vec::new(),
+                    (true, true) => vec![0, 0, 0xfe, 0xff],
+                    (true, false) => vec![0xff, 0xfe, 0, 0],
+                };
+                for zeichen in text.chars() {
+                    bytes.extend(if gross { u32::from(zeichen).to_be_bytes() } else { u32::from(zeichen).to_le_bytes() });
+                }
+                bytes
+            };
+            let mut mit_bom = vec![0xef, 0xbb, 0xbf];
+            mit_bom.extend(text.as_bytes());
+            let angenommen = [
+                ("UTF-8 mit Byte-Order-Mark", mit_bom.clone()),
+                ("UTF-16 mit Byte-Order-Mark, klein", utf16(false, true)),
+                ("UTF-16 mit Byte-Order-Mark, groß", utf16(true, true)),
+                ("UTF-16 ohne Byte-Order-Mark, klein", utf16(false, false)),
+                ("UTF-16 ohne Byte-Order-Mark, groß", utf16(true, false)),
+                ("UTF-32 mit Byte-Order-Mark, klein", utf32(false, true)),
+                ("UTF-32 mit Byte-Order-Mark, groß", utf32(true, true)),
+                ("UTF-32 ohne Byte-Order-Mark, klein", utf32(false, false)),
+                ("UTF-32 ohne Byte-Order-Mark, groß", utf32(true, false)),
+            ];
+            for (name, bytes) in &angenommen {
+                assert_eq!(post.senden("/api/moment", bytes).await, (StatusCode::OK, OK.to_owned()), "{name}");
+            }
+            assert_eq!(post.briefe("srv/auftrag/wunsch").len(), angenommen.len());
+            let mut zwei_boms = vec![0xef, 0xbb, 0xbf];
+            zwei_boms.extend(&mit_bom);
+            let mut ungerade = utf16(false, true);
+            ungerade.pop();
+            let abgelehnt = [
+                ("zwei Byte-Order-Marks", zwei_boms),
+                ("Byte-Order-Mark allein", vec![0xef, 0xbb, 0xbf]),
+                ("UTF-16 endet mitten im Zeichen", ungerade),
+                ("UTF-16 mit einzelnem Ersatzzeichen", vec![0xff, 0xfe, 0x00, 0xd8, 0x7b, 0x00, 0x7d, 0x00]),
+                ("UTF-32 mit ungültigem Zeichen", vec![0xff, 0xfe, 0, 0, 0x00, 0xd8, 0, 0]),
+                ("UTF-8 mit Ersatzzeichen", vec![b'{', b'"', 0xed, 0xa0, 0x80, b'"', b':', b'1', b'}']),
+                ("kein UTF-8", vec![b'{', b'"', 0xff, b'"', b':', b'1', b'}']),
+            ];
+            for (name, bytes) in abgelehnt {
+                assert_eq!(post.senden("/api/moment", &bytes).await, (StatusCode::BAD_REQUEST, FEHLER_FORMAT.to_owned()), "{name}");
+            }
+            assert_eq!(post.briefe("srv/auftrag/wunsch").len(), angenommen.len());
         }
 
         #[tokio::test]

@@ -1836,6 +1836,57 @@ pub(crate) mod tests {
             assert!(gekuerzt > 0, "kein Text war lang genug zum Kürzen");
         }
 
+        fn kodiert(text: &str, art: u64) -> Vec<u8> {
+            let utf16 =
+                |gross: bool, bom: &[u8]| -> Vec<u8> { bom.iter().copied().chain(text.encode_utf16().flat_map(|einheit| if gross { einheit.to_be_bytes() } else { einheit.to_le_bytes() })).collect() };
+            let utf32 = |gross: bool, bom: &[u8]| -> Vec<u8> {
+                bom.iter().copied().chain(text.chars().flat_map(|zeichen| if gross { u32::from(zeichen).to_be_bytes() } else { u32::from(zeichen).to_le_bytes() })).collect()
+            };
+            match art {
+                0 => text.as_bytes().to_vec(),
+                1 => [&[0xef, 0xbb, 0xbf][..], text.as_bytes()].concat(),
+                2 => utf16(false, &[0xff, 0xfe]),
+                3 => utf16(true, &[0xfe, 0xff]),
+                4 => utf16(false, &[]),
+                5 => utf16(true, &[]),
+                6 => utf32(false, &[0xff, 0xfe, 0, 0]),
+                7 => utf32(true, &[0, 0, 0xfe, 0xff]),
+                8 => utf32(false, &[]),
+                _ => utf32(true, &[]),
+            }
+        }
+
+        #[test]
+        fn anfragen_in_jeder_kodierung_lesen_sich_wie_utf8() {
+            let mut dice = Dice::new(0x5EED_0105);
+            for _ in 0..Dice::rounds(2_000) {
+                let soll = wert(&mut dice, 0);
+                let text = FORMEN[dice.bis(3) as usize].text(&JsonWert::Tafel(vec![("a".into(), soll)]));
+                let erwartet = JsonLeser::lesen(text.as_bytes()).map(|wert| JsonSchreiber::ZEILE.text(&wert));
+                for art in 0..10 {
+                    let roh = kodiert(&text, art);
+                    let gelesen = JsonLeser::lesen_anfrage(&roh).map(|wert| JsonSchreiber::ZEILE.text(&wert));
+                    assert_eq!(gelesen, erwartet, "Kodierung {art}: {text:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn verdorbene_anfragen_bringen_die_kodierungserkennung_nie_in_panik() {
+            let mut dice = Dice::new(0x5EED_0106);
+            for _ in 0..Dice::rounds(6_000) {
+                let text = FORMEN[dice.bis(3) as usize].text(&wert(&mut dice, 0));
+                let art = dice.bis(10);
+                let kaputt = verderben(&mut dice, kodiert(&text, art));
+                match JsonLeser::lesen_anfrage(&kaputt) {
+                    Ok(wert) => stabil(&wert),
+                    Err(fehler) => assert!(!fehler.is_empty()),
+                }
+                let kurz: Vec<u8> = (0..dice.bis(6)).map(|_| dice.bis(256) as u8).collect();
+                let _ = JsonLeser::lesen_anfrage(&kurz);
+            }
+        }
+
         #[test]
         fn zufaellig_tiefe_eingaben_bleiben_ein_fehler() {
             let mut dice = Dice::new(0x5EED_0104);
