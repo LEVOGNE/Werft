@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -448,7 +448,7 @@ class Vergleich {
     this.check('Ablehnungen erreichen die tieferen Regeln (127.0.0.2 liegt im Heimnetz des Beispielbaums)', spoof && tief.status === 404, `Absender 127.0.0.2 ${spoof ? '' : 'nicht verfügbar, '}Status ${tief.status}`);
   }
 
-  static written = ['srv/auftrag', 'srv/seite', 'srv/pruef/strecke'];
+  static written = ['srv/auftrag', 'srv/seite', 'srv/pruef/strecke', 'srv/pruef/projekte'];
   static idPattern = /"id": "[0-9a-f]{10}"/g;
   static timePattern = /"zeit": [0-9.]+/g;
 
@@ -575,6 +575,92 @@ class Vergleich {
     }
   }
 
+  proposal(status, text, age) {
+    const regelwerk = 'srv/pruef/projekte/beispiel/CLAUDE.md';
+    const proposal = 'srv/pruef/strecke/regeln/beispiel.json';
+    const base = Date.now() / 1000 - 3600;
+    for (const side of ['python', 'rust']) {
+      const file = join(this.wurzel[side], proposal);
+      if (status === null) { rmSync(file, { force: true }); continue; }
+      writeFileSync(file, JSON.stringify({ zeit: 1796813000.0, text, status, hinweis: 'kürzer' }, null, 1));
+      utimesSync(join(this.wurzel[side], regelwerk), base, base);
+      utimesSync(file, base + age, base + age);
+    }
+  }
+
+  async rules(good) {
+    const rules = (art, extra = {}) => JSON.stringify({ projekt: 'beispiel', art, ...extra });
+    const text = '# Neu\n\n## Verboten\n\n- Kein Raten.\n';
+    const letters = async (label, path, body, expected) => {
+      const result = await this.write(label, path, good, body);
+      const rust = Object.keys(result.files?.rust ?? {});
+      this.check(`Schreibweg ${path} (${label}): Brief eingeworfen = ${expected}`, rust.some((file) => file.includes('/<brief>.json')) === expected, rust.join(', '));
+      this.check(`Schreibweg ${path} (${label}): Vorschlag und CLAUDE.md unberührt`, !rust.some((file) => file.endsWith('/regeln/beispiel.json') || file.endsWith('/CLAUDE.md')), rust.join(', '));
+      return result;
+    };
+    const states = [['kein Vorschlag', null, 0], ['offener Vorschlag, neuer als die CLAUDE.md', 'vorschlag', 60], ['veralteter Vorschlag, älter als die CLAUDE.md', 'vorschlag', -60], ['Vorschlag läuft', 'läuft', 60], ['Vorschlag gescheitert', 'gescheitert', -60], ['Vorschlag ohne Text', 'vorschlag', 60]];
+    for (const [index, [state, status, age]] of states.entries()) {
+      this.proposal(status, index === 5 ? '' : text, age);
+      await letters(`regeln verbessern, ${state}`, '/api/regeln', rules('regeln', { hinweis: '  Bitte kürzer, mit Ümlauten\nund Zeilenumbruch  ' }), true);
+      await letters(`regeln übernehmen, ${state}`, '/api/regeln/uebernehmen', rules('regeln-uebernehmen'), true);
+      await letters(`regeln übernehmen mit eigenem Text, ${state}`, '/api/regeln/uebernehmen', rules('regeln-uebernehmen', { text: `  ${text}  ` }), true);
+      await letters(`regeln verwerfen, ${state}`, '/api/regeln/verwerfen', rules('regeln-verwerfen'), true);
+      await letters(`regeln auslagern, ${state}`, '/api/regeln/auslagern', rules('regeln-auslagern'), true);
+      await letters(`regeln ordnen, ${state}`, '/api/regeln/ordnen', rules('regeln-ordnen', { hinweis: 'wird überschrieben' }), true);
+      await letters(`regeln speichern, ${state}`, '/api/regeln/speichern', rules('regeln-speichern', { text }), true);
+    }
+    this.proposal(null);
+    await letters('regeln verbessern, Hinweis auf 2000 Zeichen gekürzt', '/api/regeln', rules('regeln', { hinweis: 'h'.repeat(2500) }), true);
+    await letters('regeln verbessern, Hinweis kein Text', '/api/regeln', rules('regeln', { hinweis: 5 }), true);
+    await letters('regeln verbessern, ohne Hinweis', '/api/regeln', rules('regeln'), true);
+    await letters('regeln speichern, 19 Zeichen', '/api/regeln/speichern', rules('regeln-speichern', { text: 'x'.repeat(19) }), false);
+    await letters('regeln speichern, 20 Zeichen', '/api/regeln/speichern', rules('regeln-speichern', { text: 'x'.repeat(20) }), true);
+    await letters('regeln speichern, 19 Zeichen mit Leerraum', '/api/regeln/speichern', rules('regeln-speichern', { text: `  ${'x'.repeat(19)}  ` }), false);
+    await letters('regeln speichern, 60000 Zeichen', '/api/regeln/speichern', rules('regeln-speichern', { text: 'x'.repeat(60000) }), true);
+    await letters('regeln speichern, 60001 Zeichen', '/api/regeln/speichern', rules('regeln-speichern', { text: 'x'.repeat(60001) }), false);
+    await letters('regeln übernehmen, 60001 Zeichen', '/api/regeln/uebernehmen', rules('regeln-uebernehmen', { text: 'x'.repeat(60001) }), false);
+    await letters('regeln speichern, ohne Text', '/api/regeln/speichern', rules('regeln-speichern'), false);
+    await letters('regeln speichern, Text null', '/api/regeln/speichern', rules('regeln-speichern', { text: null }), false);
+    await letters('regeln verbessern, unbekanntes Projekt', '/api/regeln', JSON.stringify({ projekt: 'gibtsnicht', art: 'regeln' }), false);
+    await letters('regeln verbessern, Projekt fehlt', '/api/regeln', JSON.stringify({ art: 'regeln' }), false);
+    await letters('regeln verbessern, Projekt kein Text', '/api/regeln', JSON.stringify({ projekt: 5, art: 'regeln' }), false);
+    await letters('regeln verbessern, falsche Art', '/api/regeln', rules('roadmap'), false);
+    await letters('regeln verbessern, Art fehlt', '/api/regeln', JSON.stringify({ projekt: 'beispiel' }), false);
+    await letters('regeln, Art einer anderen Route', '/api/regeln/verwerfen', rules('regeln-speichern', { text }), true);
+  }
+
+  async actions(good) {
+    const one = (art, extra = {}) => JSON.stringify({ projekt: 'beispiel', art, ...extra });
+    const letters = async (label, path, body, expected) => {
+      const result = await this.write(label, path, good, body);
+      const rust = Object.keys(result.files?.rust ?? {});
+      this.check(`Schreibweg ${path} (${label}): Brief eingeworfen = ${expected}`, rust.some((file) => file.includes('/<brief>.json')) === expected, rust.join(', '));
+      return result;
+    };
+    await letters('moment aufnehmen', '/api/moment', JSON.stringify({ projekt: 'beispiel' }), true);
+    await letters('moment aufnehmen, Art ignoriert', '/api/moment', one('egal'), true);
+    await letters('moment aufnehmen, unbekanntes Projekt', '/api/moment', JSON.stringify({ projekt: 'gibtsnicht' }), false);
+    await letters('moment aufnehmen, Projekt fehlt', '/api/moment', '{}', false);
+    await letters('moment aufnehmen, Projekt null', '/api/moment', '{"projekt": null}', false);
+    await letters('roadmap pflegen', '/api/roadmap', one('roadmap'), true);
+    await letters('roadmap pflegen, unbekanntes Projekt', '/api/roadmap', JSON.stringify({ projekt: 'gibtsnicht', art: 'roadmap' }), false);
+    await letters('roadmap pflegen, Art der Nachbarroute', '/api/roadmap', one('chronik'), true);
+    await letters('roadmap pflegen, falsche Art', '/api/roadmap', one('moment'), false);
+    await letters('roadmap pflegen, Art fehlt', '/api/roadmap', JSON.stringify({ projekt: 'beispiel' }), false);
+    await letters('chronik einrichten', '/api/chronik', one('chronik'), true);
+    await letters('chronik einrichten, unbekanntes Projekt', '/api/chronik', JSON.stringify({ projekt: 'gibtsnicht', art: 'chronik' }), false);
+    await letters('chronik einrichten, Art der Nachbarroute', '/api/chronik', one('roadmap'), true);
+    await letters('chronik einrichten, falsche Art', '/api/chronik', one('moment'), false);
+    await letters('chronik einrichten, Art kein Text', '/api/chronik', JSON.stringify({ projekt: 'beispiel', art: 7 }), false);
+    await letters('aktion prüfen', '/api/aktion', one('pruefen'), true);
+    await letters('aktion reparieren', '/api/aktion', one('reparieren'), true);
+    await letters('aktion, unbekannte Art', '/api/aktion', one('veroeffentlichen'), false);
+    await letters('aktion, Art fehlt', '/api/aktion', JSON.stringify({ projekt: 'beispiel' }), false);
+    await letters('aktion, unbekanntes Projekt', '/api/aktion', JSON.stringify({ projekt: 'gibtsnicht', art: 'pruefen' }), false);
+    await letters('aktion, Projekt fehlt', '/api/aktion', JSON.stringify({ art: 'pruefen' }), false);
+    await letters('aktion, Art Liste', '/api/aktion', JSON.stringify({ projekt: 'beispiel', art: ['pruefen'] }), false);
+  }
+
   async write(label, path, headers, body) {
     const sides = [['python', Vergleich.pythonPort], ['rust', Vergleich.rustPort]];
     const before = Object.fromEntries(sides.map(([side]) => [side, this.capture(this.wurzel[side])]));
@@ -612,6 +698,8 @@ class Vergleich {
     }
     await this.write('neues Gespräch', '/api/chat/neu', good, '{}');
     await this.jobs(good);
+    await this.rules(good);
+    await this.actions(good);
   }
 
   contract() {

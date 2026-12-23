@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.53 (2026-12-23)
+
+- Die Schreibwege für Regeln (verbessern, übernehmen, verwerfen, speichern, auslagern, ordnen) verhalten sich auf dem Python- und dem Rust-Server jetzt gleich, auch bei veralteten, laufenden oder gescheiterten Vorschlägen.
+- Momentaufnahmen, Roadmap, Chronik und KI-Aktionen (prüfen, reparieren) verhalten sich auf beiden Servern gleich, auch in den Fehlerfällen bei unbekanntem Projekt, falscher Art oder falschem Typ.
+- Die Grenzen der Eingabelängen bei Regeltexten (ab 19, 20, 60000 und 60001 Zeichen) werden auf beiden Servern gleich behandelt.
+
 ## 0.1.52 (2026-12-23)
 
 - Aufträge (geben, abbrechen, bauen, verwerfen) und Freigaben (entscheiden) verhalten sich jetzt im Python- und im Rust-Server gleich, inklusive Grenzfällen und Fehlerfällen.
