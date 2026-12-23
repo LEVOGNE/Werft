@@ -3809,7 +3809,7 @@ impl Seite {
             Ok(daten) => daten,
             Err(abgelehnt) => return (abgelehnt, None),
         };
-        let pfad = kopf.uri.path();
+        let pfad = Self::bereinigt(kopf.uri.path());
         let sitzung = Cookies::get(&kopf.headers, Sitzungen::COOKIE);
         if let Some(befehl) = Einlass::befehl(pfad) {
             let Some(einlass) = &self.einlass else { return nicht_angeschlossen() };
@@ -4116,7 +4116,7 @@ impl SeiteBefehl {
         }
         let lage = Arc::new(Lage::fuer(&ort));
         let (ordner, fuer_status, fuer_chat) = (ort.seite(), lage.clone(), lage.clone());
-        let einstellungen = Einstellungen::laden();
+        let einstellungen = Einstellungen::lesen(&ort.wurzel().join(Ort::EINSTELLUNGEN.trim_start_matches('/')));
         let passkeys = ort.wurzel().join(Ort::PASSKEYS.trim_start_matches('/'));
         let sitzungen = Arc::new(Sitzungen::neu());
         let registrierung = Registrierung::aus(&einstellungen, Passkeys::an(&passkeys), Arc::clone(&sitzungen));
@@ -4939,9 +4939,14 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn post_auf_unbekannten_und_noch_nicht_angeschlossenen_pfaden() {
             let post = annahme("post-pfade");
-            for pfad in ["/api/gibtsnicht", "/", "/app.js", "/api/auftrag/", "//api/auftrag", "/api/Auftrag", "/api/status", "/api/live"] {
+            for pfad in ["/api/gibtsnicht", "/", "/app.js", "/api/auftrag/", "/api/Auftrag", "/api/status", "/api/live", "//api/gibtsnicht"] {
                 assert_eq!(post.senden(pfad, "{}").await, (StatusCode::NOT_FOUND, fehler("not_found", "Unbekannte Anfrage.")), "{pfad}");
             }
+            for pfad in ["//api/auftrag", "///api/auftrag", "//api/auftrag?x=1"] {
+                assert_eq!(post.senden(pfad, "{}").await, post.senden("/api/auftrag", "{}").await, "{pfad}: führende Schrägstriche zählen wie in Python als einer");
+            }
+            assert_ne!(post.senden("/api/auftrag", "{}").await.0, StatusCode::NOT_FOUND, "Gegenprobe: die Route selbst ist da");
+            assert_eq!(post.senden("/api//auftrag", "{}").await.0, StatusCode::NOT_FOUND, "Schrägstriche in der Mitte bleiben");
             for pfad in ["/api/chat", "/api/regeln/helfer", "/api/projekt/pruefen"] {
                 let (status, text) = post.senden(pfad, r#"{"projekt": "beispiel", "text": "Hallo"}"#).await;
                 assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{pfad}: ohne Dienste nicht angeschlossen");
