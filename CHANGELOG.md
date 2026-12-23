@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.52 (2026-12-23)
+
+- Aufträge (geben, abbrechen, bauen, verwerfen) und Freigaben (entscheiden) verhalten sich jetzt im Python- und im Rust-Server gleich, inklusive Grenzfällen und Fehlerfällen.
+- Die Schreibwege für Aufträge und Freigaben sind damit gegen beide Server abgesichert.
+- Bekannte Abweichung: Der Rust-Server schwärzt im Tagebuch jeden Geheimwert, den er kennt, der Python-Server nicht in jedem Fall.
+- Die übrigen Schreibwege (Regeln, Tresor, Projekt, Budget) sind noch nicht abgedeckt.
+
+## Unveröffentlicht
+
+- Der Vergleichstest prüft jetzt auch die Schreibwege der Aufträge und Freigaben (`auftrag.geben`, `auftrag.abbrechen`, `auftrag.bauen`, `auftrag.verwerfen`, `freigabe.entscheiden`) auf beiden Seiten, mit Briefen, Tagebuch und Fehlerfällen.
+- Dabei fand er keine neue Abweichung im Verhalten der Wege. Rust schwärzt nur Werte im Tagebuch, die es vorher als Geheimnis kennt; Python kennt keine solche Liste.
+
 ## 0.1.51 (2026-12-23)
 
 - Der Rust-Server schreibt beim Start „Zertifikat der Seite erneuert“ jetzt ins Tagebuch, wie der Python-Server.
