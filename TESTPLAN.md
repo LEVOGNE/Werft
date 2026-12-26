@@ -72,6 +72,7 @@ Ein Bereich ohne Test (Ergebnis `leer`) gilt nie als grün, bleibt fällig und w
 | `full` | alle Bereiche, unabhängig vom Status | 180 Minuten | 60 Minuten | eigener `git worktree` auf `HEAD` |
 
 - Alle Läufe bauen in `pruefstand/target`, nie in den `target/` der Entwicklung.
+- Vor dem ersten `cargo test` eines Bereichs baut `cargo test --no-run` mit eigener Zeitgrenze von 60 Minuten; die Zeitgrenze des Profils misst nur die Tests. Grund (2026-12-26): Ein kalter Bau in leerem `pruefstand/target` dauerte unter Plattenlast 18 Minuten und brach `server` nach 600 s ab, obwohl die Tests in 2 Sekunden grün sind. Regressionstest im Selbsttest mit Gegenprobe.
 - Nur ein rechenintensiver Schwerpunkt gleichzeitig: Die Bereiche laufen nacheinander, die Sperre verhindert parallele Läufe.
 - Zufall: Der Bereich `leser` bekommt `WERFT_FUZZ_ROUNDS` (quick 1, nightly 16, full 4). In `nightly` und `full` kommt `WERFT_FUZZ_SEED` dazu; das Skript zählt den Startwert nach jedem grünen Lauf fort, so wird auch unveränderter Code weiter untersucht. `Dice` (nur im Testbau, `#[cfg(test)]`) liest beide Werte: `Dice::new(basis)` startet ohne `WERFT_FUZZ_SEED` bitgleich bei `basis`, `Dice::rounds(basis)` multipliziert mit `WERFT_FUZZ_ROUNDS` (Standard 1). Ungültige Werte oder 0 Runden lassen den Test scheitern, nie still überspringen.
 - Benches gibt es noch nicht. Sie laufen getrennt, nie in diesen Profilen.

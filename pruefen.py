@@ -86,6 +86,8 @@ class Pruefen:
         "nightly": {"budget": 90 * 60, "zeitgrenze": 30 * 60, "runden": "16", "isoliert": True},
         "full": {"budget": 180 * 60, "zeitgrenze": 60 * 60, "runden": "4", "isoliert": True},
     }
+    BAU = ("cargo", "test", "--no-run")
+    BAUGRENZE = 60 * 60
     ZAEHLER = (re.compile(r"test result: \w+\. (\d+) passed"), re.compile(r"^OK: (\d+)/\d+ ", re.M))
     ROT = ("rot", "abgebrochen", "unsicher", "nicht möglich")
 
@@ -259,6 +261,14 @@ class Pruefen:
                 umgebung["WERFT_FUZZ_SEED"] = str(self.status["zufall"]["seed"])
         return umgebung
 
+    def schritte(self, name: str, profil: dict) -> list[tuple[tuple[str, ...], float]]:
+        schritte: list[tuple[tuple[str, ...], float]] = []
+        for befehl in self.BEREICHE[name]["befehle"]:
+            if befehl[:2] == self.BAU[:2] and (self.BAU, self.BAUGRENZE) not in schritte:
+                schritte.append((self.BAU, self.BAUGRENZE))
+            schritte.append((befehl, profil["zeitgrenze"]))
+        return schritte
+
     def ausfuehren(self, wurzel: Path, name: str, abdruck: str, grund: str, profil: dict) -> float:
         bereich = self.BEREICHE[name]
         logs = self.stand / "logs"
@@ -268,11 +278,10 @@ class Pruefen:
         versuch = self.jetzt()
         ergebnis, tests, text = "grün", 0, grund
         with log.open("w", encoding="utf-8") as ausgabe:
-            for befehl in bereich["befehle"]:
+            for befehl, grenze in self.schritte(name, profil):
                 if shutil.which(befehl[0]) is None:
                     ergebnis, text = "nicht möglich", f"Werkzeug {befehl[0]} fehlt"
                     break
-                grenze = profil["zeitgrenze"]
                 ausgabe.write(f"$ {' '.join(befehl)}\n")
                 ausgabe.flush()
                 try:
@@ -428,6 +437,11 @@ class Pruefen:
             if not probe.faellig("fundament", probe.abdruck(wurzel, "fundament"))[0]:
                 fehler.append("nightly übersieht abgelaufenes Höchstalter")
             probe.profil = "quick"
+            schnell = self.PROFILE["quick"]
+            if probe.schritte("server", schnell)[:2] != [(self.BAU, self.BAUGRENZE), (("cargo", "test", "--", "tests::server::"), schnell["zeitgrenze"])]:
+                fehler.append("kalter Bau zählt zur Zeitgrenze der Tests")
+            if [befehl for befehl, _ in probe.schritte("ordnung", schnell)] != list(self.BEREICHE["ordnung"]["befehle"]):
+                fehler.append("Bereich ohne cargo test bekommt einen Bauschritt")
             (probe.stand / self.STATUS).write_text("{kaputt")
             probe.bericht = []
             if probe.lesen()["bereiche"] or [wert for wert, _, _ in probe.bericht] != ["beschädigt"]:
