@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.57 (2026-12-26)
+
+- Behoben: Der Server-Test brach bei einem leeren Build ohne Fehlermeldung nach der Zeitgrenze ab, weil das Übersetzen mitgezählt wurde.
+- Neu: Das Übersetzen läuft jetzt als eigener Schritt mit eigener Zeitgrenze von 60 Minuten, bevor die Tests starten.
+- Geändert: Die Zeitgrenze der Prüfprofile (quick 10 Minuten) misst nur noch die Tests selbst.
+- Geändert: Bereiche ohne Rust-Tests bekommen keinen Übersetzungsschritt, und die Regel mit ihrem Grund steht in `TESTPLAN.md`.
+
 ## 0.1.56 (2026-12-23)
 
 - Übergroße Anfragen über 131072 Bytes werden in Python und Rust jetzt gleich beantwortet: Status 413 mit identischem Inhalt und identischen Kopfzeilen.
