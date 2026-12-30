@@ -3736,6 +3736,18 @@ pub(crate) mod tests {
 
     pub(crate) const TAGEBUCH: &[u8] = include_bytes!("../tests/beispiele/tagebuch.jsonl");
 
+    pub(crate) struct Quelle;
+
+    impl Quelle {
+        pub(crate) fn wurzel() -> std::path::PathBuf {
+            Self::aus(std::env::var_os("CARGO_MANIFEST_DIR"))
+        }
+
+        pub(crate) fn aus(laufzeit: Option<std::ffi::OsString>) -> std::path::PathBuf {
+            laufzeit.map_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")), std::path::PathBuf::from)
+        }
+    }
+
     pub(crate) mod fundament {
         use std::{
             env,
@@ -4384,8 +4396,15 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn quelle_folgt_der_wurzel_der_laufzeit_und_nicht_der_der_uebersetzung() {
+            assert_eq!(super::Quelle::aus(Some(OsString::from("/anderswo"))), PathBuf::from("/anderswo"));
+            assert_eq!(super::Quelle::aus(None), PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+            assert!(super::Quelle::wurzel().join("Cargo.toml").is_file());
+        }
+
+        #[test]
         fn einstellungen_befehl_gibt_die_gelesenen_einstellungen_aus() {
-            let beispiel = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/beispiele/einstellungen.json");
+            let beispiel = super::Quelle::wurzel().join("tests/beispiele/einstellungen.json");
             let text = EinstellungenBefehl::run(&[beispiel.to_string_lossy().into_owned()]).expect("Ausgabe");
             assert_eq!(text.as_bytes(), fs::read(&beispiel).expect("Beispiel"));
             let gelesen = Einstellungen::lesen(&beispiel);
