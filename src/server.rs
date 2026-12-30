@@ -4438,12 +4438,12 @@ pub(crate) mod tests {
         }
 
         fn seite_lesen(datei: &str) -> String {
-            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("strecke/seite").join(datei)).unwrap_or_else(|fehler| panic!("{datei}: {fehler}"))
+            fs::read_to_string(crate::fundament::tests::Quelle::wurzel().join("strecke/seite").join(datei)).unwrap_or_else(|fehler| panic!("{datei}: {fehler}"))
         }
 
         #[test]
         fn die_seite_im_repo_hat_alle_ausgelieferten_dateien() {
-            let seite = Path::new(env!("CARGO_MANIFEST_DIR")).join("strecke/seite");
+            let seite = crate::fundament::tests::Quelle::wurzel().join("strecke/seite");
             for (url, datei, _) in Seite::DATEIEN.iter().chain(Seite::DIENSTE) {
                 assert!(seite.join(datei).is_file(), "{url} wird ausgeliefert, aber {datei} fehlt in strecke/seite");
             }
@@ -4517,7 +4517,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn typen_wie_in_python() {
-            let python = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("strecke/strecke.py")).expect("strecke.py");
+            let python = fs::read_to_string(crate::fundament::tests::Quelle::wurzel().join("strecke/strecke.py")).expect("strecke.py");
             for (url, datei, typ) in Seite::DATEIEN {
                 assert!(python.contains(&format!("\"{url}\": (\"{datei}\", \"{typ}\")")), "{url} weicht von strecke.py ab");
             }
@@ -6050,7 +6050,7 @@ pub(crate) mod tests {
 
         #[test]
         fn befehle_der_seite_haben_dieselben_pfade_und_namen_wie_python() {
-            let python = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("strecke/strecke.py")).expect("strecke.py");
+            let python = fs::read_to_string(crate::fundament::tests::Quelle::wurzel().join("strecke/strecke.py")).expect("strecke.py");
             let anfang = python.find("self.routen = {").expect("Routentafel");
             let tafel = &python[anfang..anfang + python[anfang..].find("        }\n").expect("Ende")];
             for (pfad, befehl) in Annahme::BEFEHLE {
@@ -6673,7 +6673,7 @@ pub(crate) mod tests {
         }
 
         fn beispiel() -> PathBuf {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/beispiele/lage")
+            crate::fundament::tests::Quelle::wurzel().join("tests/beispiele/lage")
         }
 
         fn kopieren(von: &Path, nach: &Path) {

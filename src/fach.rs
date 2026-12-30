@@ -8983,7 +8983,7 @@ pub(crate) mod tests {
         }
 
         mod moment {
-            use std::{cell::RefCell, fs, path::Path, rc::Rc};
+            use std::{cell::RefCell, fs, rc::Rc};
 
             use super::super::{Kiattrappe, ordner};
             use crate::{
@@ -9107,7 +9107,7 @@ pub(crate) mod tests {
             }
 
             fn beispiel(name: &str) -> String {
-                fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/beispiele/ki-moment").join(name)).expect("Beispiel")
+                fs::read_to_string(crate::fundament::tests::Quelle::wurzel().join("tests/beispiele/ki-moment").join(name)).expect("Beispiel")
             }
 
             fn json(text: &str) -> JsonWert {

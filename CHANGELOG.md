@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.58 (2026-12-30)
+
+- Behoben: Die Server-Beispieldateien werden jetzt zur Laufzeit am tatsächlichen Projektort gesucht, nicht an einem beim Übersetzen fest eingebauten Pfad.
+- Behoben: Ein veralteter Pfad aus einem gelöschten Arbeitsbaum im gemeinsamen Zielordner führt nicht mehr zu fehlenden Dateien.
+
 ## 0.1.57 (2026-12-26)
 
 - Behoben: Der Server-Test brach bei einem leeren Build ohne Fehlermeldung nach der Zeitgrenze ab, weil das Übersetzen mitgezählt wurde.
